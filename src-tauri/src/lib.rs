@@ -1,4 +1,5 @@
 mod launcher;
+mod translation_runtime;
 
 use launcher::{
     attach_running_process, launch_game_entry, LaunchLogEntry, LaunchResult,
@@ -41,6 +42,10 @@ pub struct AppState {
     ws_bridge: AsyncMutex<Option<WsBridgeServer>>,
     boot_mappings: Arc<Mutex<Vec<BootConfigMapping>>>,
     launch_logs: Arc<Mutex<Vec<LaunchLogEntry>>>,
+    translation: Arc<translation_runtime::TranslationRuntime>,
+    last_launched_game: Arc<
+        Mutex<Option<(String, String, Option<String>, okm_protocol::TranslationLaunchMode)>>,
+    >,
 }
 
 impl AppState {
@@ -56,6 +61,8 @@ impl AppState {
             ws_bridge: AsyncMutex::new(None),
             boot_mappings: Arc::new(Mutex::new(Vec::new())),
             launch_logs: Arc::new(Mutex::new(Vec::new())),
+            translation: Arc::new(translation_runtime::TranslationRuntime::new()),
+            last_launched_game: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -195,23 +202,57 @@ fn uninstall_game_proxy(game_dir: String) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn preview_glossary_file(
+async fn preview_glossary_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
     path: String,
     mode: GlossaryDisplayMode,
     query: String,
 ) -> Result<GlossaryPreview, String> {
     let store = GlossaryStore::load_file(Path::new(&path)).map_err(|e| e.to_string())?;
-    Ok(store.preview(mode, &query, 200))
+    let preview = store.preview(mode, &query, 200);
+    state.translation.set_external_glossary(store.into_map());
+    let _ = state
+        .translation
+        .push_external_glossary_to_active_sessions(&app, &state.sessions)
+        .await;
+    Ok(preview)
 }
 
 #[tauri::command]
-fn preview_glossary_text(
+async fn preview_glossary_text(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
     raw_json: String,
     mode: GlossaryDisplayMode,
     query: String,
 ) -> Result<GlossaryPreview, String> {
     let store = GlossaryStore::from_json_str(&raw_json).map_err(|e| e.to_string())?;
-    Ok(store.preview(mode, &query, 200))
+    let preview = store.preview(mode, &query, 200);
+    state.translation.set_external_glossary(store.into_map());
+    let _ = state
+        .translation
+        .push_external_glossary_to_active_sessions(&app, &state.sessions)
+        .await;
+    Ok(preview)
+}
+
+#[tauri::command]
+fn get_full_external_glossary(
+    state: State<'_, AppState>,
+) -> std::collections::HashMap<String, String> {
+    state.translation.get_external_glossary()
+}
+
+#[tauri::command]
+async fn apply_glossary_to_running_games(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    state
+        .translation
+        .push_external_glossary_to_active_sessions(&app, &state.sessions)
+        .await
 }
 
 #[tauri::command]
@@ -221,7 +262,53 @@ async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionSummary>
 
 #[tauri::command]
 async fn disconnect_session(state: State<'_, AppState>, session_id: String) -> Result<bool, String> {
-    Ok(state.sessions.disconnect_session(&session_id).await)
+    state.translation.stop_session(&session_id).await;
+    let _ = state
+        .sessions
+        .call(
+            &session_id,
+            "translation.configure",
+            serde_json::json!({ "enabled": false, "captureUntranslated": false }),
+            Duration::from_millis(400),
+        )
+        .await;
+    let ok = state.sessions.disconnect_session(&session_id).await;
+    let remaining = state.sessions.list_sessions().await;
+    if !remaining.iter().any(|s| s.ready.is_some()) {
+        state.sessions.disconnect_unready_sessions().await;
+    }
+    launcher::push_log(
+        &state.launch_logs,
+        "info",
+        format!("Disconnected session {session_id}"),
+    );
+    Ok(ok)
+}
+
+#[tauri::command]
+async fn disconnect_all_sessions(state: State<'_, AppState>) -> Result<usize, String> {
+    let list = state.sessions.list_sessions().await;
+    for s in &list {
+        state.translation.stop_session(&s.session_id).await;
+        if s.ready.is_some() {
+            let _ = state
+                .sessions
+                .call(
+                    &s.session_id,
+                    "translation.configure",
+                    serde_json::json!({ "enabled": false, "captureUntranslated": false }),
+                    Duration::from_millis(300),
+                )
+                .await;
+        }
+    }
+    let count = state.sessions.disconnect_all_sessions().await;
+    launcher::push_log(
+        &state.launch_logs,
+        "info",
+        format!("Disconnected all sessions ({count})"),
+    );
+    Ok(count)
 }
 
 #[tauri::command]
@@ -362,6 +449,15 @@ async fn launch_game(
         }
         guard.games[idx].clone()
     };
+
+    if let Ok(mut last_g) = state.last_launched_game.lock() {
+        *last_g = Some((
+            game.id.clone(),
+            game.title.clone(),
+            game.config.glossary_path.clone(),
+            game.config.translation_launch_mode,
+        ));
+    }
 
     let mut ws_guard = state.ws_bridge.lock().await;
     if ws_guard.is_none() {
@@ -636,6 +732,687 @@ async fn pick_game_exe() -> Result<Option<String>, String> {
     Ok(None)
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TranslationEntriesPage {
+    summary: okm_core::translation::TranslationProjectSummary,
+    source_lang: String,
+    target_lang: String,
+    term_glossary: std::collections::HashMap<String, String>,
+    total_matched: usize,
+    entries: Vec<okm_core::translation::TranslationEntry>,
+}
+
+#[tauri::command]
+fn list_ai_provider_presets() -> Vec<okm_core::ai_providers::AiProviderPreset> {
+    okm_core::ai_providers::builtin_provider_presets()
+}
+
+#[tauri::command]
+fn list_prompt_presets() -> Vec<okm_core::ai_providers::PromptPreset> {
+    okm_core::ai_providers::builtin_prompt_presets()
+}
+
+#[tauri::command]
+fn get_ai_provider_settings(
+    state: State<'_, AppState>,
+) -> Result<okm_core::ai_providers::AiProviderSettingsPublic, String> {
+    state.translation.get_ai_settings_public()
+}
+
+#[tauri::command]
+fn save_ai_provider(
+    state: State<'_, AppState>,
+    input: okm_core::ai_providers::SaveAiProviderInput,
+) -> Result<okm_core::ai_providers::AiProviderSettingsPublic, String> {
+    state.translation.save_ai_provider(input)
+}
+
+#[tauri::command]
+fn delete_ai_provider(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<okm_core::ai_providers::AiProviderSettingsPublic, String> {
+    state.translation.delete_ai_provider(&id)
+}
+
+#[tauri::command]
+fn set_active_ai_provider(
+    state: State<'_, AppState>,
+    id: Option<String>,
+) -> Result<okm_core::ai_providers::AiProviderSettingsPublic, String> {
+    state.translation.set_active_ai_provider(id)
+}
+
+#[tauri::command]
+fn save_ai_global_prefs(
+    state: State<'_, AppState>,
+    default_source_lang: String,
+    default_target_lang: String,
+    prompt_preset: String,
+    custom_system_prompt: String,
+) -> Result<okm_core::ai_providers::AiProviderSettingsPublic, String> {
+    state.translation.save_ai_global_prefs(
+        default_source_lang,
+        default_target_lang,
+        prompt_preset,
+        custom_system_prompt,
+    )
+}
+
+#[tauri::command]
+async fn test_ai_provider(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<okm_core::ai_client::ProviderTestResult, String> {
+    state.translation.test_provider(&provider_id).await
+}
+
+#[tauri::command]
+async fn fetch_ai_provider_models(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<Vec<String>, String> {
+    state.translation.fetch_models(&provider_id).await
+}
+
+#[tauri::command]
+async fn list_translation_projects(
+    state: State<'_, AppState>,
+) -> Result<Vec<okm_core::translation::TranslationProjectSummary>, String> {
+    let _io = state.translation.project_io_lock.lock().await;
+    okm_core::translation::list_projects().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_translation_project(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<bool, String> {
+    state.translation.cancel_batch(&project_id).await;
+    let _io = state.translation.project_io_lock.lock().await;
+    okm_core::translation::delete_project(&project_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn query_translation_entries(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    query: String,
+    status_filter: String,
+    offset: usize,
+    limit: usize,
+    sort_by: Option<String>,
+) -> Result<TranslationEntriesPage, String> {
+    let _io = state.translation.project_io_lock.lock().await;
+    let proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    let q = query.trim().to_ascii_lowercase();
+    let mut matched: Vec<okm_core::translation::TranslationEntry> = proj
+        .entries
+        .iter()
+        .filter(|e| {
+            let status_ok = match status_filter.as_str() {
+                "untranslated" => e.translated.trim().is_empty(),
+                "machine" => {
+                    e.status == okm_core::translation::TranslationStatus::Machine
+                        && !e.translated.trim().is_empty()
+                }
+                "reviewed" => e.status == okm_core::translation::TranslationStatus::Reviewed,
+                "warning" => e.warning.is_some(),
+                _ => true,
+            };
+            if !status_ok {
+                return false;
+            }
+            if q.is_empty() {
+                return true;
+            }
+            e.original.to_ascii_lowercase().contains(&q)
+                || e.translated.to_ascii_lowercase().contains(&q)
+                || e.context.to_ascii_lowercase().contains(&q)
+        })
+        .cloned()
+        .collect();
+    if sort_by.as_deref() == Some("recent") {
+        matched.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    }
+    let total_matched = matched.len();
+    let lim = limit.clamp(1, 500);
+    let page: Vec<_> = matched.drain(..).skip(offset).take(lim).collect();
+    Ok(TranslationEntriesPage {
+        summary: proj.summary(),
+        source_lang: proj.source_lang,
+        target_lang: proj.target_lang,
+        term_glossary: proj.term_glossary,
+        total_matched,
+        entries: page,
+    })
+}
+
+#[tauri::command]
+async fn extract_game_text(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    game_dir: Option<String>,
+    engine_id: Option<EngineId>,
+    session_id: Option<String>,
+) -> Result<okm_core::translation::ExtractReport, String> {
+    let mut all_items: Vec<(String, String)> = Vec::new();
+    let mut static_found = 0usize;
+    let mut runtime_found = 0usize;
+    let mut notes = Vec::new();
+
+    let mut krkr_known_storages: Vec<String> = Vec::new();
+    let mut krkr_encrypted_count = 0usize;
+
+    if let (Some(dir), Some(eng)) = (game_dir.as_deref(), engine_id) {
+        if !dir.trim().is_empty() {
+            match okm_core::translation::extract_static_game_text(Path::new(dir), eng) {
+                Ok(items) => {
+                    static_found = items.len();
+                    all_items.extend(items);
+                }
+                Err(e) => notes.push(format!("静态提取提示: {e}")),
+            }
+            if eng == EngineId::Krkr {
+                let (known, enc_cnt) = okm_core::extractors::inspect_krkr_xp3_scripts(Path::new(dir));
+                krkr_known_storages = known;
+                krkr_encrypted_count = enc_cnt;
+            }
+        }
+    }
+
+    if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if engine_id == Some(EngineId::WolfRpg) {
+            for db_kind in ["sys", "user", "cdata"] {
+                if let Ok(types_val) = state
+                    .sessions
+                    .call(
+                        sid,
+                        "wolf.db.listTypes",
+                        serde_json::json!({ "dbKind": db_kind }),
+                        Duration::from_secs(8),
+                    )
+                    .await
+                {
+                    if let Some(arr) = types_val.as_array() {
+                        for (tidx, t_obj) in arr.iter().take(20).enumerate() {
+                            if let Some(tname) = t_obj["name"].as_str() {
+                                if okm_core::translation::is_translatable_text(tname) {
+                                    all_items.push((
+                                        tname.to_string(),
+                                        format!("WOLF.{db_kind}.Type#{tidx}"),
+                                    ));
+                                    runtime_found += 1;
+                                }
+                            }
+                            let type_idx = t_obj["index"].as_u64().unwrap_or(tidx as u64);
+                            if let Ok(data_val) = state
+                                .sessions
+                                .call(
+                                    sid,
+                                    "wolf.db.listData",
+                                    serde_json::json!({ "dbKind": db_kind, "typeIndex": type_idx }),
+                                    Duration::from_secs(8),
+                                )
+                                .await
+                            {
+                                if let Some(d_arr) = data_val.as_array() {
+                                    for (didx, d_obj) in d_arr.iter().enumerate() {
+                                        if let Some(dname) = d_obj["name"].as_str() {
+                                            if okm_core::translation::is_translatable_text(dname) {
+                                                all_items.push((
+                                                    dname.to_string(),
+                                                    format!("WOLF.{db_kind}.T{type_idx}.D{didx}"),
+                                                ));
+                                                runtime_found += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let rt_params = if engine_id == Some(EngineId::Krkr) {
+                serde_json::json!({ "knownStorages": krkr_known_storages })
+            } else {
+                serde_json::json!({})
+            };
+            match state
+                .sessions
+                .call(
+                    sid,
+                    "translation.extractRuntime",
+                    rt_params,
+                    Duration::from_secs(30),
+                )
+                .await
+            {
+                Ok(val) => {
+                    if let Some(arr) = val["items"].as_array() {
+                        for it in arr {
+                            if let Some(orig) = it["original"].as_str() {
+                                let ctx = it["context"].as_str().unwrap_or("runtime").to_string();
+                                all_items.push((orig.to_string(), ctx));
+                                runtime_found += 1;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("运行时提取失败: {e}");
+                    okm_core::logging::append_default_log("warn", "ai-extract", &msg);
+                    notes.push(msg);
+                }
+            }
+        }
+    } else if static_found == 0 {
+        if engine_id == Some(EngineId::Krkr) && krkr_encrypted_count > 0 {
+            notes.push(format!(
+                "检测到加密 XP3 封包（共 {krkr_encrypted_count} 个加密脚本），请先启动游戏后再点击「提取游戏文本」，将自动通过 KiriKiri 引擎解密提取。"
+            ));
+        } else {
+            notes.push("未在目录中找到明文脚本（游戏可能已封包/加密），请先启动游戏后再点击提取以执行运行时提取。".into());
+        }
+    }
+
+    let _io = state.translation.project_io_lock.lock().await;
+    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    let pruned = okm_core::translation::prune_garbled_untranslated_entries(&mut proj, engine_id);
+    if pruned > 0 {
+        notes.push(format!("已自动清理 {pruned} 条历史乱码未译条目"));
+    }
+    let added = okm_core::translation::merge_extracted_items(&mut proj, &all_items);
+    okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    if added > 0 || pruned > 0 {
+        state.translation.emit_project_updated(
+            &app,
+            &proj.project_id,
+            added,
+            0,
+            proj.entries.len(),
+        );
+    }
+
+    Ok(okm_core::translation::ExtractReport {
+        static_found,
+        runtime_found,
+        added,
+        total_entries: proj.entries.len(),
+        note: if notes.is_empty() {
+            None
+        } else {
+            Some(notes.join("; "))
+        },
+    })
+}
+
+#[tauri::command]
+async fn upsert_translation_entry(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    original: String,
+    translated: String,
+    context: Option<String>,
+    locked: Option<bool>,
+    status: Option<okm_core::translation::TranslationStatus>,
+) -> Result<okm_core::translation::TranslationEntry, String> {
+    let _io = state.translation.project_io_lock.lock().await;
+    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    let now = okm_core::translation::now_unix_secs();
+    let warning = if translated.trim().is_empty() {
+        None
+    } else {
+        okm_core::ai_client::check_control_token_mismatch(&original, &translated)
+    };
+    let next_status = status.unwrap_or_else(|| {
+        if translated.trim().is_empty() {
+            okm_core::translation::TranslationStatus::Untranslated
+        } else {
+            okm_core::translation::TranslationStatus::Reviewed
+        }
+    });
+
+    let updated = if let Some(entry) = proj.entries.iter_mut().find(|e| e.original == original) {
+        entry.translated = translated;
+        if let Some(c) = context {
+            entry.context = c;
+        }
+        if let Some(lk) = locked {
+            entry.locked = lk;
+        }
+        entry.status = next_status;
+        entry.warning = warning;
+        entry.updated_at = now;
+        entry.clone()
+    } else {
+        let entry = okm_core::translation::TranslationEntry {
+            original,
+            translated,
+            context: context.unwrap_or_default(),
+            status: next_status,
+            locked: locked.unwrap_or(false),
+            warning,
+            updated_at: now,
+        };
+        proj.entries.push(entry.clone());
+        entry
+    };
+    proj.updated_at = now;
+    okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    state
+        .translation
+        .emit_project_updated(&app, &proj.project_id, 0, 1, proj.entries.len());
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn delete_translation_entries(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    originals: Vec<String>,
+) -> Result<usize, String> {
+    let del_set: std::collections::HashSet<String> = originals.into_iter().collect();
+    let _io = state.translation.project_io_lock.lock().await;
+    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    let before = proj.entries.len();
+    proj.entries.retain(|e| !del_set.contains(&e.original));
+    let removed = before - proj.entries.len();
+    if removed > 0 {
+        proj.updated_at = okm_core::translation::now_unix_secs();
+        okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+async fn save_term_glossary(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    term_glossary: std::collections::HashMap<String, String>,
+) -> Result<okm_core::translation::TranslationProjectSummary, String> {
+    let _io = state.translation.project_io_lock.lock().await;
+    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    proj.term_glossary = term_glossary
+        .into_iter()
+        .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+        .collect();
+    proj.updated_at = okm_core::translation::now_unix_secs();
+    okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    Ok(proj.summary())
+}
+
+#[tauri::command]
+async fn translate_single_entry(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    original: String,
+    provider_id: Option<String>,
+) -> Result<okm_core::translation::TranslationEntry, String> {
+    state
+        .translation
+        .translate_single_entry(&app, &project_id, &title, &original, provider_id.as_deref())
+        .await
+}
+
+#[tauri::command]
+async fn get_project_dictionary(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let _io = state.translation.project_io_lock.lock().await;
+    let proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    Ok(okm_core::translation::to_dictionary_map(&proj))
+}
+
+#[tauri::command]
+async fn export_translation_file(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    file_path: String,
+    format: okm_core::translation::ExportFormat,
+    only_translated: bool,
+) -> Result<String, String> {
+    let _io = state.translation.project_io_lock.lock().await;
+    let proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    let content = okm_core::translation::export_project_text(&proj, format, only_translated)
+        .map_err(|e| e.to_string())?;
+    std::fs::write(&file_path, content.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(file_path)
+}
+
+#[tauri::command]
+async fn export_translation_raw(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    format: okm_core::translation::ExportFormat,
+    only_translated: bool,
+) -> Result<String, String> {
+    let _io = state.translation.project_io_lock.lock().await;
+    let proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    okm_core::translation::export_project_text(&proj, format, only_translated)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_translation_file(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    file_path: String,
+    format: okm_core::translation::ImportFormat,
+    merge_mode: okm_core::translation::ImportMergeMode,
+    add_missing: bool,
+) -> Result<okm_core::translation::ImportReport, String> {
+    let raw = std::fs::read_to_string(&file_path).map_err(|e| e.to_string())?;
+    let _io = state.translation.project_io_lock.lock().await;
+    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    let rep = okm_core::translation::import_project_text(
+        &mut proj,
+        &raw,
+        format,
+        merge_mode,
+        add_missing,
+    )
+    .map_err(|e| e.to_string())?;
+    okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    if rep.added > 0 || rep.updated > 0 {
+        state.translation.emit_project_updated(
+            &app,
+            &proj.project_id,
+            rep.added,
+            rep.updated,
+            proj.entries.len(),
+        );
+    }
+    Ok(rep)
+}
+
+#[tauri::command]
+async fn import_translation_raw(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    raw_text: String,
+    format: okm_core::translation::ImportFormat,
+    merge_mode: okm_core::translation::ImportMergeMode,
+    add_missing: bool,
+) -> Result<okm_core::translation::ImportReport, String> {
+    let _io = state.translation.project_io_lock.lock().await;
+    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    let rep = okm_core::translation::import_project_text(
+        &mut proj,
+        &raw_text,
+        format,
+        merge_mode,
+        add_missing,
+    )
+    .map_err(|e| e.to_string())?;
+    okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    if rep.added > 0 || rep.updated > 0 {
+        state.translation.emit_project_updated(
+            &app,
+            &proj.project_id,
+            rep.added,
+            rep.updated,
+            proj.entries.len(),
+        );
+    }
+    Ok(rep)
+}
+
+#[tauri::command]
+async fn pick_open_translation_file() -> Result<Option<String>, String> {
+    translation_runtime::pick_open_translation_file_dialog().await
+}
+
+#[tauri::command]
+async fn pick_save_translation_file(
+    default_name: String,
+    default_ext: String,
+) -> Result<Option<String>, String> {
+    translation_runtime::pick_save_translation_file_dialog(default_name, default_ext).await
+}
+
+#[tauri::command]
+async fn start_batch_translation(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    provider_id: Option<String>,
+    scope: translation_runtime::BatchScope,
+    selected_originals: Vec<String>,
+) -> Result<translation_runtime::BatchJobStatus, String> {
+    state
+        .translation
+        .start_batch_translation(
+            app,
+            Arc::clone(&state.sessions),
+            project_id,
+            title,
+            provider_id,
+            scope,
+            selected_originals,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn cancel_batch_translation(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<bool, String> {
+    Ok(state.translation.cancel_batch(&project_id).await)
+}
+
+#[tauri::command]
+async fn get_batch_translation_status(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Option<translation_runtime::BatchJobStatus>, String> {
+    Ok(state.translation.get_batch_status(&project_id).await)
+}
+
+#[tauri::command]
+async fn set_session_translation(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    project_id: String,
+    title: String,
+    mode: translation_runtime::RealtimeMode,
+    provider_id: Option<String>,
+) -> Result<translation_runtime::RealtimeTranslationStatus, String> {
+    let extra_glossary_path = state
+        .library
+        .lock()
+        .ok()
+        .and_then(|lib| {
+            lib.games
+                .iter()
+                .find(|g| g.id == project_id)
+                .and_then(|g| g.config.glossary_path.clone())
+        });
+    state
+        .translation
+        .set_session_translation(
+            app,
+            Arc::clone(&state.sessions),
+            session_id,
+            project_id,
+            title,
+            mode,
+            provider_id,
+            extra_glossary_path,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn get_session_translation_status(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Option<translation_runtime::RealtimeTranslationStatus>, String> {
+    Ok(state.translation.get_realtime_status(&session_id).await)
+}
+
+#[tauri::command]
+async fn sync_session_translation_dict(
+    state: State<'_, AppState>,
+    session_id: String,
+    project_id: String,
+    title: String,
+) -> Result<usize, String> {
+    let extra_glossary_path = state
+        .library
+        .lock()
+        .ok()
+        .and_then(|lib| {
+            lib.games
+                .iter()
+                .find(|g| g.id == project_id)
+                .and_then(|g| g.config.glossary_path.clone())
+        });
+    state
+        .translation
+        .sync_session_dict(
+            &state.sessions,
+            &session_id,
+            &project_id,
+            &title,
+            extra_glossary_path.as_deref(),
+        )
+        .await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -643,10 +1420,19 @@ pub fn run() {
         .setup(|app| {
             let app_handle = app.handle().clone();
             let mut rx = app.state::<AppState>().sessions.subscribe();
+            let translation_rt = Arc::clone(&app.state::<AppState>().translation);
+            let sessions_arc = Arc::clone(&app.state::<AppState>().sessions);
+            let last_launched = Arc::clone(&app.state::<AppState>().last_launched_game);
             tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
                         Ok(SessionEvent::Ready { session_id, params }) => {
+                            let supports_trans = params
+                                .capabilities
+                                .iter()
+                                .any(|c| c == okm_protocol::capability::TRANSLATION);
+                            let sid_clone = session_id.clone();
+                            let title_clone = params.game_title.clone();
                             let _ = app_handle.emit(
                                 "okm:session-event",
                                 FrontendSessionEvent::Ready {
@@ -654,8 +1440,110 @@ pub fn run() {
                                     game_title: params.game_title,
                                 },
                             );
+                            if supports_trans {
+                                let app_c = app_handle.clone();
+                                let rt_c = Arc::clone(&translation_rt);
+                                let sess_c = Arc::clone(&sessions_arc);
+                                let (proj_id, proj_title, gloss_path, launch_mode) = last_launched
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.clone())
+                                    .unwrap_or_else(|| {
+                                        (
+                                            title_clone.clone(),
+                                            title_clone.clone(),
+                                            None,
+                                            okm_protocol::TranslationLaunchMode::Original,
+                                        )
+                                    });
+                                tauri::async_runtime::spawn(async move {
+                                    match launch_mode {
+                                        okm_protocol::TranslationLaunchMode::Original => {
+                                            okm_core::logging::append_default_log(
+                                                "info",
+                                                "ai-trans",
+                                                &format!(
+                                                    "Launch translation mode=Original; skipping auto-translation for session {sid_clone}"
+                                                ),
+                                            );
+                                        }
+                                        okm_protocol::TranslationLaunchMode::Local => {
+                                            if let Ok(st) = rt_c
+                                                .set_session_translation(
+                                                    app_c,
+                                                    sess_c,
+                                                    sid_clone.clone(),
+                                                    proj_id,
+                                                    proj_title,
+                                                    translation_runtime::RealtimeMode::LocalOnly,
+                                                    None,
+                                                    gloss_path,
+                                                )
+                                                .await
+                                            {
+                                                okm_core::logging::append_default_log(
+                                                    "info",
+                                                    "ai-trans",
+                                                    &format!(
+                                                        "Auto-applied {} translation entries (Local) to session {sid_clone}",
+                                                        st.dict_size
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        okm_protocol::TranslationLaunchMode::LocalPlusAi => {
+                                            match rt_c
+                                                .set_session_translation(
+                                                    app_c.clone(),
+                                                    Arc::clone(&sess_c),
+                                                    sid_clone.clone(),
+                                                    proj_id.clone(),
+                                                    proj_title.clone(),
+                                                    translation_runtime::RealtimeMode::LocalPlusAi,
+                                                    None,
+                                                    gloss_path.clone(),
+                                                )
+                                                .await
+                                            {
+                                                Ok(st) => {
+                                                    okm_core::logging::append_default_log(
+                                                        "info",
+                                                        "ai-trans",
+                                                        &format!(
+                                                            "Auto-started LocalPlusAi (dict={}) on session {sid_clone}",
+                                                            st.dict_size
+                                                        ),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    okm_core::logging::append_default_log(
+                                                        "warn",
+                                                        "ai-trans",
+                                                        &format!(
+                                                            "LocalPlusAi init failed ({e}); falling back to LocalOnly on session {sid_clone}"
+                                                        ),
+                                                    );
+                                                    let _ = rt_c
+                                                        .set_session_translation(
+                                                            app_c,
+                                                            sess_c,
+                                                            sid_clone,
+                                                            proj_id,
+                                                            proj_title,
+                                                            translation_runtime::RealtimeMode::LocalOnly,
+                                                            None,
+                                                            gloss_path,
+                                                        )
+                                                        .await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
                         }
                         Ok(SessionEvent::Closed { session_id }) => {
+                            translation_rt.stop_session(&session_id).await;
                             let _ = app_handle.emit(
                                 "okm:session-event",
                                 FrontendSessionEvent::Closed { session_id },
@@ -684,8 +1572,11 @@ pub fn run() {
             uninstall_game_proxy,
             preview_glossary_file,
             preview_glossary_text,
+            get_full_external_glossary,
+            apply_glossary_to_running_games,
             list_sessions,
             disconnect_session,
+            disconnect_all_sessions,
             rpc_call,
             start_demo_session,
             start_lan_webui,
@@ -708,6 +1599,36 @@ pub fn run() {
             open_game_backups_dir,
             save_lock_preset,
             load_lock_preset,
+            list_ai_provider_presets,
+            list_prompt_presets,
+            get_ai_provider_settings,
+            save_ai_provider,
+            delete_ai_provider,
+            set_active_ai_provider,
+            save_ai_global_prefs,
+            test_ai_provider,
+            fetch_ai_provider_models,
+            list_translation_projects,
+            delete_translation_project,
+            query_translation_entries,
+            extract_game_text,
+            upsert_translation_entry,
+            delete_translation_entries,
+            save_term_glossary,
+            translate_single_entry,
+            get_project_dictionary,
+            export_translation_file,
+            export_translation_raw,
+            import_translation_file,
+            import_translation_raw,
+            pick_open_translation_file,
+            pick_save_translation_file,
+            start_batch_translation,
+            cancel_batch_translation,
+            get_batch_translation_status,
+            set_session_translation,
+            get_session_translation_status,
+            sync_session_translation_dict,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gemikami Atelier Tauri application");

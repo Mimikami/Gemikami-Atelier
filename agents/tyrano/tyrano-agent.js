@@ -8,6 +8,163 @@
 
   var startedAt = Date.now();
   var locks = [];
+  var transState = {
+    enabled: false,
+    captureUntranslated: false,
+    maxCaptured: 2000,
+    dict: Object.create(null),
+    numTemplates: Object.create(null),
+    outputs: Object.create(null),
+    captured: [],
+    capturedSet: Object.create(null),
+    hitCount: 0,
+    missCount: 0,
+    hooksInstalled: false,
+    inHook: false,
+  };
+
+  function registerNumTemplate(orig, tr) {
+    if (!/\d/.test(orig) || /^\s*\d+\s*$/.test(orig)) return;
+    var oNums = orig.match(/\d+/g);
+    var tNums = tr.match(/\d+/g);
+    if (!oNums || !tNums || oNums.length !== tNums.length) return;
+    transState.numTemplates[orig.replace(/\d+/g, "\u0000N\u0000")] = tr.replace(/\d+/g, "\u0000N\u0000");
+  }
+
+  function tryNumTemplate(raw) {
+    if (!/\d/.test(raw)) return null;
+    var tpl = transState.numTemplates[raw.replace(/\d+/g, "\u0000N\u0000")];
+    if (typeof tpl !== "string" || !tpl) return null;
+    var nums = raw.match(/\d+/g) || [];
+    var idx = 0;
+    var out = tpl.replace(/\u0000N\u0000/g, function () {
+      return idx < nums.length ? nums[idx++] : "";
+    });
+    transState.outputs[out] = true;
+    return out;
+  }
+
+  function translateStr(raw, ctx) {
+    if (!transState.enabled || typeof raw !== "string") return raw;
+    var trimmed = raw.replace(/^\s+|\s+$/g, "");
+    if (!trimmed || /^\d+$/.test(trimmed) || transState.outputs[raw]) return raw;
+    if (trimmed.length === 1 && /^[\x21-\x7e]$/.test(trimmed)) return raw;
+    var direct = transState.dict[raw];
+    if (typeof direct === "string" && direct !== "") {
+      transState.hitCount++;
+      return direct;
+    }
+    var tplHit = tryNumTemplate(raw);
+    if (tplHit !== null) {
+      transState.hitCount++;
+      return tplHit;
+    }
+    transState.missCount++;
+    if (transState.captureUntranslated && transState.captured.length < transState.maxCaptured && !transState.capturedSet[raw]) {
+      transState.capturedSet[raw] = true;
+      transState.captured.push({ original: raw, context: ctx || "tyrano" });
+    }
+    return raw;
+  }
+
+  function syncTransFontStyle(enabled) {
+    try {
+      if (typeof document === "undefined" || !document.head) return;
+      var id = "okm-trans-font-style";
+      var existing = document.getElementById(id);
+      if (!enabled) {
+        if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+        return;
+      }
+      if (!existing) {
+        existing = document.createElement("style");
+        existing.id = id;
+        existing.textContent =
+          '.message_inner, .chara_name_area, .glink_button, .menu_item, .log_body { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "SimHei", sans-serif !important; }';
+        document.head.appendChild(existing);
+      }
+    } catch (_) {}
+  }
+
+  function refreshTyranoDom(newlyAddedMap) {
+    try {
+      var docs = [];
+      if (typeof document !== "undefined" && document.querySelectorAll) docs.push(document);
+      if (typeof document !== "undefined" && document.querySelectorAll) {
+        var frames = document.querySelectorAll("iframe");
+        for (var fi = 0; fi < frames.length; fi++) {
+          try {
+            if (frames[fi].contentDocument && frames[fi].contentDocument.querySelectorAll) {
+              docs.push(frames[fi].contentDocument);
+            }
+          } catch (_) {}
+        }
+      }
+      var sel = ".message_inner, .chara_name_area, .glink_button, .menu_item, .current_span";
+      for (var di = 0; di < docs.length; di++) {
+        var els = docs[di].querySelectorAll(sel);
+        for (var ei = 0; ei < els.length; ei++) {
+          var el = els[ei];
+          if (!el) continue;
+          var txt = (el.textContent || "").replace(/^\s+|\s+$/g, "");
+          if (!txt) continue;
+          var tr = (newlyAddedMap && newlyAddedMap[txt]) || transState.dict[txt] || tryNumTemplate(txt);
+          if (typeof tr === "string" && tr !== "" && tr !== txt) {
+            el.textContent = tr;
+            transState.outputs[tr] = true;
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  function installTranslationHooks() {
+    if (transState.hooksInstalled) return;
+    var tyrano = getTyranoRoot();
+    if (!tyrano || !tyrano.kag || !tyrano.kag.tag) return;
+    transState.hooksInstalled = true;
+    var tags = tyrano.kag.tag;
+    if (tags.text && typeof tags.text.start === "function") {
+      var origTextStart = tags.text.start;
+      tags.text.start = function (pm) {
+        if (transState.enabled && !transState.inHook && pm && typeof pm.val === "string") {
+          transState.inHook = true;
+          try { pm.val = translateStr(pm.val, "tyrano.text"); } finally { transState.inHook = false; }
+        }
+        return origTextStart.apply(this, arguments);
+      };
+    }
+    if (tags.glink && typeof tags.glink.start === "function") {
+      var origGlinkStart = tags.glink.start;
+      tags.glink.start = function (pm) {
+        if (transState.enabled && !transState.inHook && pm && typeof pm.text === "string") {
+          transState.inHook = true;
+          try { pm.text = translateStr(pm.text, "tyrano.glink"); } finally { transState.inHook = false; }
+        }
+        return origGlinkStart.apply(this, arguments);
+      };
+    }
+    if (tags.chara_ptext && typeof tags.chara_ptext.start === "function") {
+      var origPtextStart = tags.chara_ptext.start;
+      tags.chara_ptext.start = function (pm) {
+        if (transState.enabled && !transState.inHook && pm && typeof pm.name === "string") {
+          transState.inHook = true;
+          try { pm.name = translateStr(pm.name, "tyrano.speaker"); } finally { transState.inHook = false; }
+        }
+        return origPtextStart.apply(this, arguments);
+      };
+    }
+    if (tags.ptext && typeof tags.ptext.start === "function") {
+      var origPtextTag = tags.ptext.start;
+      tags.ptext.start = function (pm) {
+        if (transState.enabled && !transState.inHook && pm && typeof pm.text === "string") {
+          transState.inHook = true;
+          try { pm.text = translateStr(pm.text, "tyrano.ptext"); } finally { transState.inHook = false; }
+        }
+        return origPtextTag.apply(this, arguments);
+      };
+    }
+  }
 
   function bufAlloc(n) {
     return typeof Buffer !== "undefined" && typeof Buffer.alloc === "function"
@@ -497,6 +654,130 @@
       locks = locks.filter(function (l) { return l.id !== params.id; });
       return { removed: true };
     }
+    if (method === "translation.configure") {
+      if (params.enabled !== undefined) transState.enabled = Boolean(params.enabled);
+      if (params.captureUntranslated !== undefined) transState.captureUntranslated = Boolean(params.captureUntranslated);
+      if (params.maxCaptured !== undefined) transState.maxCaptured = Math.max(100, Number(params.maxCaptured) || 2000);
+      if (transState.enabled) installTranslationHooks();
+      syncTransFontStyle(transState.enabled);
+      return {
+        enabled: transState.enabled,
+        captureUntranslated: transState.captureUntranslated,
+        dictSize: Object.keys(transState.dict).length,
+        hitCount: transState.hitCount,
+        missCount: transState.missCount,
+        capturedCount: transState.captured.length,
+        hooksInstalled: transState.hooksInstalled,
+      };
+    }
+    if (method === "translation.setEntries") {
+      if (params.replace) {
+        transState.dict = Object.create(null);
+        transState.numTemplates = Object.create(null);
+        transState.outputs = Object.create(null);
+      }
+      var incoming = params.entries || {};
+      var tKeys = Object.keys(incoming);
+      var tAdded = 0;
+      for (var ti = 0; ti < tKeys.length; ti++) {
+        var tk = tKeys[ti];
+        var tv = incoming[tk];
+        if (typeof tk === "string" && typeof tv === "string" && tv !== "") {
+          transState.dict[tk] = tv;
+          registerNumTemplate(tk, tv);
+          transState.outputs[tv] = true;
+          tAdded++;
+        }
+      }
+      if (tAdded > 0 && transState.enabled) {
+        refreshTyranoDom(incoming);
+      }
+      return { ok: true, added: tAdded, dictSize: Object.keys(transState.dict).length };
+    }
+    if (method === "translation.pollCaptured") {
+      var lim = Math.max(1, Math.min(500, Number(params.limit || 100)));
+      var batch = transState.captured.splice(0, lim);
+      for (var ci = 0; ci < batch.length; ci++) {
+        delete transState.capturedSet[batch[ci].original];
+      }
+      return {
+        items: batch,
+        remaining: transState.captured.length,
+        hitCount: transState.hitCount,
+        missCount: transState.missCount,
+        dictSize: Object.keys(transState.dict).length,
+      };
+    }
+    if (method === "translation.extractRuntime") {
+      var extItems = [];
+      var extSeen = Object.create(null);
+      function pushTyrano(s, ctx) {
+        if (typeof s !== "string") return;
+        var tr = s.replace(/^\s+|\s+$/g, "");
+        if (!tr || /^\d+$/.test(tr)) return;
+        if (!extSeen[s]) {
+          extSeen[s] = true;
+          extItems.push({ original: s, context: ctx });
+        }
+      }
+      var rootT = getTyranoRoot();
+      if (rootT && rootT.kag && rootT.kag.cache_scenario) {
+        var cs = rootT.kag.cache_scenario;
+        var scKeys = Object.keys(cs);
+        for (var sci = 0; sci < scKeys.length; sci++) {
+          var scName = scKeys[sci];
+          var arrS = cs[scName] && cs[scName].array_s;
+          if (!Array.isArray(arrS)) continue;
+          for (var ai = 0; ai < arrS.length; ai++) {
+            var tag = arrS[ai];
+            if (!tag) continue;
+            var pm = tag.pm || {};
+            if (tag.name === "text" && typeof pm.val === "string") pushTyrano(pm.val, scName);
+            else if ((tag.name === "glink" || tag.name === "button" || tag.name === "ptext") && typeof pm.text === "string") pushTyrano(pm.text, scName + " " + tag.name);
+            else if (tag.name === "chara_ptext" && typeof pm.name === "string") pushTyrano(pm.name, scName + " speaker");
+            else if (tag.name === "chara_new" && typeof pm.jname === "string") pushTyrano(pm.jname, scName + " chara");
+          }
+        }
+      }
+      try {
+        var tReq = typeof require === "function" ? require : null;
+        if (tReq) {
+          var fsMod = tReq("fs");
+          var pathMod = tReq("path");
+          var baseDir = typeof process !== "undefined" && typeof process.cwd === "function" ? process.cwd() : "";
+          var scanKsDir = function (dir) {
+            if (!dir || !fsMod.existsSync(dir)) return;
+            var list = fsMod.readdirSync(dir);
+            for (var li = 0; li < list.length && extItems.length < 15000; li++) {
+              var fp = pathMod.join(dir, list[li]);
+              var st = fsMod.statSync(fp);
+              if (st.isDirectory()) scanKsDir(fp);
+              else if (/\.ks$/i.test(list[li])) {
+                var rawKs = fsMod.readFileSync(fp, "utf8");
+                var linesKs = rawKs.split(/\r?\n/);
+                for (var lki = 0; lki < linesKs.length; lki++) {
+                  var lt = linesKs[lki].replace(/^\s+|\s+$/g, "");
+                  if (!lt || lt.charAt(0) === ";" || lt.charAt(0) === "*" || lt.charAt(0) === "@") continue;
+                  var tm = lt.match(/\btext="([^"]+)"/);
+                  if (tm) pushTyrano(tm[1], list[li]);
+                  if (lt.charAt(0) !== "[" && /[\u3040-\u30FF\u4E00-\u9FFF]/.test(lt)) pushTyrano(lt, list[li]);
+                }
+              }
+            }
+          };
+          if (baseDir) {
+            scanKsDir(pathMod.join(baseDir, "data", "scenario"));
+            scanKsDir(pathMod.join(baseDir, "resources", "app", "data", "scenario"));
+          }
+        }
+      } catch (_) {}
+      for (var ci2 = 0; ci2 < transState.captured.length; ci2++) {
+        if (transState.captured[ci2] && transState.captured[ci2].original) {
+          pushTyrano(transState.captured[ci2].original, transState.captured[ci2].context || "captured");
+        }
+      }
+      return { items: extItems };
+    }
     throw new Error("Method not found: " + method);
   }
 
@@ -595,6 +876,7 @@
             "scripts.custom",
             "data.inspector",
             "locks",
+            "translation.runtime",
           ],
         },
       });

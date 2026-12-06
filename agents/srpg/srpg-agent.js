@@ -8,6 +8,74 @@
 
   var startedAt = new Date().getTime();
   var locks = [];
+  var transState = {
+    enabled: false,
+    captureUntranslated: false,
+    maxCaptured: 2000,
+    dict: {},
+    outputs: {},
+    captured: [],
+    capturedSet: {},
+    hitCount: 0,
+    missCount: 0,
+    hooksInstalled: false,
+    inHook: false
+  };
+
+  function translateStr(raw, ctx) {
+    if (!transState.enabled || typeof raw !== "string") return raw;
+    var trimmed = raw.replace(/^\s+|\s+$/g, "");
+    if (!trimmed || /^\d+$/.test(trimmed) || transState.outputs[raw]) return raw;
+    if (trimmed.length === 1 && /^[\x21-\x7e]$/.test(trimmed)) return raw;
+    var direct = transState.dict[raw];
+    if (typeof direct === "string" && direct !== "") {
+      transState.hitCount++;
+      return direct;
+    }
+    transState.missCount++;
+    if (transState.captureUntranslated && transState.captured.length < transState.maxCaptured && !transState.capturedSet[raw]) {
+      transState.capturedSet[raw] = true;
+      transState.captured.push({ original: raw, context: ctx || "srpg" });
+    }
+    return raw;
+  }
+
+  function installTranslationHooks() {
+    if (transState.hooksInstalled) return;
+    transState.hooksInstalled = true;
+    if (typeof globalScope.MessageAnalyzer !== "undefined" && globalScope.MessageAnalyzer && globalScope.MessageAnalyzer.setMessageAnalyzerText) {
+      var origMsg = globalScope.MessageAnalyzer.setMessageAnalyzerText;
+      globalScope.MessageAnalyzer.setMessageAnalyzerText = function (text) {
+        if (transState.enabled && !transState.inHook && typeof text === "string") {
+          transState.inHook = true;
+          try { arguments[0] = translateStr(text, "srpg.message"); } finally { transState.inHook = false; }
+        }
+        return origMsg.apply(this, arguments);
+      };
+    }
+    if (typeof globalScope.TextRenderer !== "undefined" && globalScope.TextRenderer) {
+      if (globalScope.TextRenderer.drawText) {
+        var origDraw = globalScope.TextRenderer.drawText;
+        globalScope.TextRenderer.drawText = function (x, y, text) {
+          if (transState.enabled && !transState.inHook && typeof text === "string") {
+            transState.inHook = true;
+            try { arguments[2] = translateStr(text, "srpg.drawText"); } finally { transState.inHook = false; }
+          }
+          return origDraw.apply(this, arguments);
+        };
+      }
+      if (globalScope.TextRenderer.drawKeywordText) {
+        var origKw = globalScope.TextRenderer.drawKeywordText;
+        globalScope.TextRenderer.drawKeywordText = function (x, y, text) {
+          if (transState.enabled && !transState.inHook && typeof text === "string") {
+            transState.inHook = true;
+            try { arguments[2] = translateStr(text, "srpg.keyword"); } finally { transState.inHook = false; }
+          }
+          return origKw.apply(this, arguments);
+        };
+      }
+    }
+  }
 
   function canCall(obj, prop) {
     if (!obj) return false;
@@ -283,7 +351,8 @@
         "switches",
         "variables",
         "scripts.custom",
-        "locks"
+        "locks",
+        "translation.runtime"
       ]
     });
   }
@@ -531,6 +600,122 @@
         }
         locks = nextLocks;
         res = { removed: true };
+      } else if (method === "translation.configure") {
+        if (params.enabled !== undefined) transState.enabled = Boolean(params.enabled);
+        if (params.captureUntranslated !== undefined) transState.captureUntranslated = Boolean(params.captureUntranslated);
+        if (params.maxCaptured !== undefined) transState.maxCaptured = Math.max(100, Number(params.maxCaptured) || 2000);
+        if (transState.enabled) installTranslationHooks();
+        var dCount = 0;
+        for (var dk in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dk)) dCount++; }
+        res = {
+          enabled: transState.enabled,
+          captureUntranslated: transState.captureUntranslated,
+          dictSize: dCount,
+          hitCount: transState.hitCount,
+          missCount: transState.missCount,
+          capturedCount: transState.captured.length,
+          hooksInstalled: transState.hooksInstalled
+        };
+      } else if (method === "translation.setEntries") {
+        if (params.replace) {
+          transState.dict = {};
+          transState.outputs = {};
+        }
+        var incoming = params.entries || {};
+        var tAdded = 0;
+        for (var tk in incoming) {
+          if (!Object.prototype.hasOwnProperty.call(incoming, tk)) continue;
+          var tv = incoming[tk];
+          if (typeof tk === "string" && typeof tv === "string" && tv !== "") {
+            transState.dict[tk] = tv;
+            transState.outputs[tv] = true;
+            tAdded++;
+          }
+        }
+        var dSize = 0;
+        for (var dk2 in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dk2)) dSize++; }
+        res = { ok: true, added: tAdded, dictSize: dSize };
+      } else if (method === "translation.pollCaptured") {
+        var lim = Math.max(1, Math.min(500, Number(params.limit || 100)));
+        var batch = transState.captured.splice(0, lim);
+        for (var ci = 0; ci < batch.length; ci++) {
+          delete transState.capturedSet[batch[ci].original];
+        }
+        var dSize2 = 0;
+        for (var dk3 in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dk3)) dSize2++; }
+        res = {
+          items: batch,
+          remaining: transState.captured.length,
+          hitCount: transState.hitCount,
+          missCount: transState.missCount,
+          dictSize: dSize2
+        };
+      } else if (method === "translation.extractRuntime") {
+        var extItems = [];
+        var extSeen = {};
+        function pushSrpg(s, ctx) {
+          if (typeof s !== "string") return;
+          var tr = s.replace(/^\s+|\s+$/g, "");
+          if (!tr || /^\d+$/.test(tr)) return;
+          if (!extSeen[s]) {
+            extSeen[s] = true;
+            extItems.push({ original: s, context: ctx });
+          }
+        }
+        if (active && r && canCall(r, "getBaseData")) {
+          var bd = r.getBaseData();
+          var listNames = [
+            ["Weapon", "getWeaponList"],
+            ["Item", "getItemList"],
+            ["Skill", "getSkillList"],
+            ["Class", "getClassList"],
+            ["Unit", "getPlayerList"],
+            ["State", "getStateList"],
+            ["Terrain", "getTerrainList"],
+            ["Npc", "getNpcList"],
+            ["Difficulty", "getDifficultyList"],
+            ["Map", "getMapList"],
+            ["Quest", "getQuestList"],
+            ["RestArea", "getRestAreaList"],
+            ["WeaponType", "getWeaponTypeList"],
+            ["Recollection", "getRecollectionEventList"]
+          ];
+          for (var lni = 0; lni < listNames.length; lni++) {
+            var lbl = listNames[lni][0];
+            var getter = listNames[lni][1];
+            if (!bd || !canCall(bd, getter)) continue;
+            try {
+              var dl = bd[getter]();
+              if (!dl || !canCall(dl, "getCount")) continue;
+              var cnt = dl.getCount();
+              for (var di = 0; di < cnt; di++) {
+                var obj = dl.getData(di);
+                if (!obj) continue;
+                if (canCall(obj, "getName")) {
+                  pushSrpg(String(obj.getName()), "SRPG." + lbl + ".name");
+                }
+                if (canCall(obj, "getDescription")) {
+                  pushSrpg(String(obj.getDescription()), "SRPG." + lbl + ".desc");
+                }
+              }
+            } catch (e) {}
+          }
+        }
+        try {
+          if (typeof StringTable === "object" && StringTable !== null) {
+            for (var stk in StringTable) {
+              if (Object.prototype.hasOwnProperty.call(StringTable, stk) && typeof StringTable[stk] === "string") {
+                pushSrpg(StringTable[stk], "SRPG.StringTable." + stk);
+              }
+            }
+          }
+        } catch (e) {}
+        for (var ci2 = 0; ci2 < transState.captured.length; ci2++) {
+          if (transState.captured[ci2] && transState.captured[ci2].original) {
+            pushSrpg(transState.captured[ci2].original, transState.captured[ci2].context || "captured");
+          }
+        }
+        res = { items: extItems };
       } else {
         return jsonStringify({ ok: false, code: -32601, message: "Method not found: " + method });
       }

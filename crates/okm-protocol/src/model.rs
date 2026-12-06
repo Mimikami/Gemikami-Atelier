@@ -143,6 +143,15 @@ pub enum LocaleMode {
     Off,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TranslationLaunchMode {
+    #[default]
+    Original,
+    Local,
+    LocalPlusAi,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchMode {
@@ -193,6 +202,7 @@ pub mod capability {
     pub const SRPG_PANEL: &str = "srpg.panel";
     pub const STORE_KV: &str = "store.kv";
     pub const ADV_CONTROL: &str = "adv.control";
+    pub const TRANSLATION: &str = "translation.runtime";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -195,4 +195,11 @@ const vmStatus = JSON.parse(vm.runInContext('__okmSrpgDispatch("srpg.status", "{
 assert.equal(vmStatus.ok, true);
 assert.equal(vmStatus.result.gold, 9999);
 
+// Runtime translation tests
+assert.ok(ready.capabilities.includes("translation.runtime"));
+callRpc("translation.configure", { enabled: true, captureUntranslated: true });
+callRpc("translation.setEntries", { entries: { "Iron Sword": "铁剑" }, replace: true });
+const ext = callRpc("translation.extractRuntime");
+assert.ok(ext.items.some((it) => it.original === "Iron Sword"));
+
 console.log("srpg-agent.test.mjs: ALL TESTS PASSED");

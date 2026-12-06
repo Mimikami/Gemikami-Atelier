@@ -34,6 +34,14 @@ globalThis.TYRANO = {
         this.quickSaved += 1;
       },
     },
+    tag: {
+      text: {
+        lastVal: "",
+        start(pm) {
+          this.lastVal = pm.val;
+        },
+      },
+    },
   },
 };
 
@@ -103,5 +111,36 @@ assert.equal(snap.sf.cleared_endings, 7);
 
 handleRpc("data.applyPatch", { path: "f.affection", value: 333 });
 assert.equal(globalThis.TYRANO.kag.stat.f.affection, 333);
+
+// Runtime translation tests
+handleRpc("translation.configure", { enabled: true, captureUntranslated: true });
+handleRpc("translation.setEntries", { entries: { "こんにちは": "你好", "残り5日": "剩余5天" }, replace: true });
+globalThis.TYRANO.kag.tag.text.start({ val: "こんにちは" });
+assert.equal(globalThis.TYRANO.kag.tag.text.lastVal, "你好");
+globalThis.TYRANO.kag.tag.text.start({ val: "残り9日" });
+assert.equal(globalThis.TYRANO.kag.tag.text.lastVal, "剩余9天");
+globalThis.TYRANO.kag.cache_scenario["first.ks"] = {
+  array_s: [
+    { name: "text", pm: { val: "ティラノ台詞" } },
+    { name: "glink", pm: { text: "選択肢A" } },
+  ],
+};
+const extTyrano = handleRpc("translation.extractRuntime", {});
+assert.ok(extTyrano.items.some((it) => it.original === "ティラノ台詞"));
+assert.ok(extTyrano.items.some((it) => it.original === "選択肢A"));
+globalThis.TYRANO.kag.tag.text.start({ val: "新しい台詞" });
+const polled = handleRpc("translation.pollCaptured", { limit: 50 });
+assert.equal(polled.items.length, 1);
+assert.equal(polled.items[0].original, "新しい台詞");
+
+// Tyrano DOM instant redraw on translation.setEntries
+const mockDomEl = { textContent: "画面の台詞" };
+globalThis.document = {
+  head: null,
+  querySelectorAll: (sel) => (sel.includes(".message_inner") ? [mockDomEl] : []),
+};
+handleRpc("translation.setEntries", { entries: { "画面の台詞": "屏幕上的台词" }, replace: false });
+assert.equal(mockDomEl.textContent, "屏幕上的台词");
+delete globalThis.document;
 
 console.log("tyrano-agent.test.mjs: ALL TESTS PASSED");

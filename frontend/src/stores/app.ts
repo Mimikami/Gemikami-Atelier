@@ -5,15 +5,22 @@ import {
   addGameToLibrary,
   attachProcess,
   clearLaunchLogs,
+  disconnectAllSessions,
   disconnectSession,
   getAppInfo,
+  getAiProviderSettings,
+  getFullExternalGlossary,
   getLanWebUiStatus,
   getLaunchLogs,
+  getProjectDictionary,
   launchGame,
+  listAiProviderPresets,
   listEngines,
   listLibrary,
   listProcesses,
+  listPromptPresets,
   listSessions,
+  listTranslationProjects,
   previewGlossaryFile,
   previewGlossaryText,
   removeGameFromLibrary,
@@ -22,7 +29,10 @@ import {
   startLanWebUi,
   stopLanWebUi,
   updateGameConfig,
+  type AiProviderPreset,
+  type AiProviderSettingsPublic,
   type AppInfo,
+  type BatchJobStatus,
   type EngineMetadata,
   type GameConfig,
   type GameEntry,
@@ -31,8 +41,12 @@ import {
   type LanWebUiStatus,
   type LaunchLogEntry,
   type ProcessInfo,
+  type PromptPreset,
+  type RealtimeTranslationStatus,
   type SelftestReport,
   type SessionSummary,
+  type TranslationProjectSummary,
+  type TranslationProjectUpdatedPayload,
 } from "../api/tauri";
 import type { SupportedLocale } from "../i18n";
 
@@ -74,6 +88,16 @@ export const useAppStore = defineStore("app", () => {
   const glossaryPreview = ref<GlossaryPreview | null>(null);
   const glossaryError = ref<string | null>(null);
 
+  const aiSettings = ref<AiProviderSettingsPublic | null>(null);
+  const aiPresets = ref<AiProviderPreset[]>([]);
+  const promptPresets = ref<PromptPreset[]>([]);
+  const translationProjects = ref<TranslationProjectSummary[]>([]);
+  const activeTranslationProjectId = ref<string>("custom-default");
+  const batchProgressMap = ref<Record<string, BatchJobStatus>>({});
+  const realtimeStatusMap = ref<Record<string, RealtimeTranslationStatus>>({});
+  const projectRevisionMap = ref<Record<string, number>>({});
+  let refreshMetaTimer: ReturnType<typeof setTimeout> | null = null;
+
   const selectedGame = computed(() =>
     library.value.find((g) => g.id === selectedGameId.value) ?? null
   );
@@ -112,23 +136,64 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function bootstrap() {
-    const [info, eng, lib, sess, lan] = await Promise.all([
+    const [info, eng, lib, sess, lan, aiSet, aiPre, prmPre, trProjs] = await Promise.all([
       getAppInfo(),
       listEngines(),
       listLibrary(),
       listSessions(),
       getLanWebUiStatus(),
+      getAiProviderSettings(),
+      listAiProviderPresets(),
+      listPromptPresets(),
+      listTranslationProjects(),
     ]);
     appInfo.value = info;
     engines.value = eng;
     library.value = lib;
     sessions.value = sess;
     lanStatus.value = lan;
+    aiSettings.value = aiSet;
+    aiPresets.value = aiPre;
+    promptPresets.value = prmPre;
+    translationProjects.value = trProjs;
+    if (lib.length > 0 && activeTranslationProjectId.value === "custom-default") {
+      activeTranslationProjectId.value = lib[0].id;
+    }
     syncSessionWatcher();
 
     if (!sessionListenerBound) {
       sessionListenerBound = true;
       try {
+        await listen<BatchJobStatus>("okm:translation-progress", (ev) => {
+          if (ev.payload?.projectId) {
+            batchProgressMap.value = {
+              ...batchProgressMap.value,
+              [ev.payload.projectId]: ev.payload,
+            };
+          }
+        });
+        await listen<RealtimeTranslationStatus>("okm:realtime-translation", (ev) => {
+          if (ev.payload?.sessionId) {
+            realtimeStatusMap.value = {
+              ...realtimeStatusMap.value,
+              [ev.payload.sessionId]: ev.payload,
+            };
+          }
+        });
+        await listen<TranslationProjectUpdatedPayload>("okm:translation-project-updated", (ev) => {
+          if (ev.payload?.projectId) {
+            const pid = ev.payload.projectId;
+            projectRevisionMap.value = {
+              ...projectRevisionMap.value,
+              [pid]: (projectRevisionMap.value[pid] ?? 0) + 1,
+            };
+            if (refreshMetaTimer !== null) clearTimeout(refreshMetaTimer);
+            refreshMetaTimer = setTimeout(() => {
+              refreshMetaTimer = null;
+              void refreshTranslationMeta();
+            }, 600);
+          }
+        });
         await listen<{ kind: string; sessionId?: string; pid?: number }>(
           "okm:session-event",
           (ev) => {
@@ -267,6 +332,7 @@ export const useAppStore = defineStore("app", () => {
     if (g) {
       activeGameId.value = g.id;
       activeGameDir.value = g.workDir;
+      activeTranslationProjectId.value = g.id;
     }
     try {
       await launchGame(gameId);
@@ -303,13 +369,36 @@ export const useAppStore = defineStore("app", () => {
   async function closeSession(sessionId: string) {
     manualClosingIds.add(sessionId);
     try {
+      const nextRt = { ...realtimeStatusMap.value };
+      delete nextRt[sessionId];
+      realtimeStatusMap.value = nextRt;
       await disconnectSession(sessionId);
       await refreshSessions();
       if (activeSessionId.value === sessionId) {
         activeSessionId.value = readySessions.value[0]?.sessionId ?? null;
       }
+      if (sessions.value.length === 0) {
+        activeGameId.value = null;
+        activeGameDir.value = null;
+      }
     } finally {
       manualClosingIds.delete(sessionId);
+    }
+  }
+
+  async function closeAllSessions() {
+    for (const s of sessions.value) {
+      manualClosingIds.add(s.sessionId);
+    }
+    try {
+      realtimeStatusMap.value = {};
+      await disconnectAllSessions();
+      await refreshSessions();
+      activeSessionId.value = null;
+      activeGameId.value = null;
+      activeGameDir.value = null;
+    } finally {
+      manualClosingIds.clear();
     }
   }
 
@@ -337,9 +426,14 @@ export const useAppStore = defineStore("app", () => {
     try {
       const res = await previewGlossaryFile(path, glossaryMode.value, query);
       glossaryPreview.value = res;
-      const map: Record<string, string> = {};
-      for (const r of res.rows) map[r.original] = r.translated;
-      glossaryMap.value = map;
+      const fullMap = await getFullExternalGlossary();
+      if (Object.keys(fullMap).length > 0) {
+        glossaryMap.value = fullMap;
+      } else {
+        const map: Record<string, string> = {};
+        for (const r of res.rows) map[r.original] = r.translated;
+        glossaryMap.value = map;
+      }
     } catch (err) {
       glossaryError.value = err instanceof Error ? err.message : String(err);
     }
@@ -350,12 +444,31 @@ export const useAppStore = defineStore("app", () => {
     try {
       const res = await previewGlossaryText(rawJson, glossaryMode.value, query);
       glossaryPreview.value = res;
-      const map: Record<string, string> = {};
-      for (const r of res.rows) map[r.original] = r.translated;
-      glossaryMap.value = map;
+      const fullMap = await getFullExternalGlossary();
+      if (Object.keys(fullMap).length > 0) {
+        glossaryMap.value = fullMap;
+      } else {
+        const map: Record<string, string> = {};
+        for (const r of res.rows) map[r.original] = r.translated;
+        glossaryMap.value = map;
+      }
     } catch (err) {
       glossaryError.value = err instanceof Error ? err.message : String(err);
     }
+  }
+
+  async function refreshTranslationMeta() {
+    const [aiSet, projs] = await Promise.all([
+      getAiProviderSettings(),
+      listTranslationProjects(),
+    ]);
+    aiSettings.value = aiSet;
+    translationProjects.value = projs;
+  }
+
+  async function applyTranslationProjectToGlossary(projectId: string, title: string) {
+    const dict = await getProjectDictionary(projectId, title);
+    glossaryMap.value = dict;
   }
 
   async function triggerSelftest() {
@@ -400,6 +513,16 @@ export const useAppStore = defineStore("app", () => {
     glossaryMode,
     glossaryPreview,
     glossaryError,
+    aiSettings,
+    aiPresets,
+    promptPresets,
+    translationProjects,
+    activeTranslationProjectId,
+    batchProgressMap,
+    realtimeStatusMap,
+    projectRevisionMap,
+    refreshTranslationMeta,
+    applyTranslationProjectToGlossary,
     bootstrap,
     addGame,
     saveGameConfig,
@@ -412,6 +535,7 @@ export const useAppStore = defineStore("app", () => {
     attachToPid,
     launchDemoSession,
     closeSession,
+    closeAllSessions,
     refreshLanStatus,
     toggleLanWebUi,
     formatWithGlossary,

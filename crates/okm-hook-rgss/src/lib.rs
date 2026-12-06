@@ -408,7 +408,8 @@ fn bootstrap_worker() {
                 capability::SAVE_BACKUP,
                 capability::DEBUG_EVENTS,
                 capability::DATA_INSPECTOR,
-                capability::COMMON_EVENTS
+                capability::COMMON_EVENTS,
+                capability::TRANSLATION
             ]
         }),
     );

@@ -2,12 +2,28 @@
 from __future__ import print_function, unicode_literals
 
 import json
+import re
 import sys
 import time
 
 _STARTED_AT = time.time()
 _LOCKS = []
 _PY2 = sys.version_info[0] < 3
+_TRANS = {
+    "enabled": False,
+    "capture": False,
+    "max_captured": 2000,
+    "dict": {},
+    "num_tpl": {},
+    "outputs": set(),
+    "captured": [],
+    "captured_set": set(),
+    "hits": 0,
+    "misses": 0,
+    "hooked": False,
+    "in_hook": False,
+}
+_NUM_RE = re.compile(r"\d+")
 
 try:
     _TEXT_TYPE = unicode  # Python 2
@@ -34,6 +50,86 @@ def _to_wire(s):
     if _PY2 and isinstance(s, _TEXT_TYPE):
         return s.encode("utf-8")
     return s
+
+
+def _register_num_template(orig, tr):
+    if not _NUM_RE.search(orig) or orig.strip().isdigit():
+        return
+    onums = _NUM_RE.findall(orig)
+    tnums = _NUM_RE.findall(tr)
+    if not onums or len(onums) != len(tnums):
+        return
+    okey = _NUM_RE.sub("\x00N\x00", orig)
+    tval = _NUM_RE.sub("\x00N\x00", tr)
+    _TRANS["num_tpl"][okey] = tval
+
+
+def _translate_text(raw, ctx="renpy"):
+    if not _TRANS["enabled"]:
+        return raw
+    txt = _safe_text(raw)
+    stripped = txt.strip()
+    if not stripped or stripped.isdigit() or txt in _TRANS["outputs"]:
+        return raw
+    hit = _TRANS["dict"].get(txt)
+    if hit:
+        _TRANS["hits"] += 1
+        return hit
+    if _NUM_RE.search(txt):
+        okey = _NUM_RE.sub("\x00N\x00", txt)
+        tpl = _TRANS["num_tpl"].get(okey)
+        if tpl:
+            nums = _NUM_RE.findall(txt)
+            it = iter(nums)
+            out = _TEXT_TYPE(tpl)
+            while "\x00N\x00" in out:
+                out = out.replace("\x00N\x00", next(it, ""), 1)
+            _TRANS["outputs"].add(out)
+            _TRANS["hits"] += 1
+            return out
+    _TRANS["misses"] += 1
+    if _TRANS["capture"] and len(_TRANS["captured"]) < _TRANS["max_captured"] and txt not in _TRANS["captured_set"]:
+        _TRANS["captured_set"].add(txt)
+        _TRANS["captured"].append({"original": txt, "context": ctx})
+    return raw
+
+
+def _install_translation_hooks():
+    if _TRANS["hooked"]:
+        return
+    _TRANS["hooked"] = True
+    r = _get_renpy()
+    if r is None:
+        return
+    tr_mod = getattr(r, "translation", None)
+    if tr_mod is not None and hasattr(tr_mod, "translate_string"):
+        orig_ts = tr_mod.translate_string
+        def hooked_translate_string(s, *args, **kwargs):
+            res = orig_ts(s, *args, **kwargs)
+            if _TRANS["enabled"] and not _TRANS["in_hook"]:
+                _TRANS["in_hook"] = True
+                try:
+                    return _translate_text(res, "renpy.string")
+                finally:
+                    _TRANS["in_hook"] = False
+            return res
+        tr_mod.translate_string = hooked_translate_string
+    char_mod = getattr(r, "character", None)
+    adv_cls = getattr(char_mod, "ADVCharacter", None) if char_mod is not None else None
+    if adv_cls is not None and hasattr(adv_cls, "do_display"):
+        orig_disp = adv_cls.do_display
+        def hooked_do_display(self, who, what, *args, **kwargs):
+            if _TRANS["enabled"] and not _TRANS["in_hook"]:
+                _TRANS["in_hook"] = True
+                try:
+                    if who is not None:
+                        who = _translate_text(who, "renpy.who")
+                    if what is not None:
+                        what = _translate_text(what, "renpy.say")
+                finally:
+                    _TRANS["in_hook"] = False
+            return orig_disp(self, who, what, *args, **kwargs)
+        adv_cls.do_display = hooked_do_display
 
 
 def _safe_text(v):
@@ -303,6 +399,7 @@ def __okm_renpy_ready_info():
             "scripts.custom",
             "data.inspector",
             "locks",
+            "translation.runtime",
         ],
     }
     return _to_wire(json.dumps(payload, ensure_ascii=False))
@@ -737,6 +834,104 @@ def __okm_renpy_dispatch(method, params_json):
             rid = params.get("id")
             _LOCKS[:] = [x for x in _LOCKS if x.get("id") != rid]
             res = {"removed": True}
+        elif method == "translation.configure":
+            if "enabled" in params:
+                _TRANS["enabled"] = bool(params["enabled"])
+            if "captureUntranslated" in params:
+                _TRANS["capture"] = bool(params["captureUntranslated"])
+            if "maxCaptured" in params:
+                _TRANS["max_captured"] = max(100, int(params["maxCaptured"] or 2000))
+            if _TRANS["enabled"]:
+                _install_translation_hooks()
+            res = {
+                "enabled": _TRANS["enabled"],
+                "captureUntranslated": _TRANS["capture"],
+                "dictSize": len(_TRANS["dict"]),
+                "hitCount": _TRANS["hits"],
+                "missCount": _TRANS["misses"],
+                "capturedCount": len(_TRANS["captured"]),
+                "hooksInstalled": _TRANS["hooked"],
+            }
+        elif method == "translation.setEntries":
+            if params.get("replace"):
+                _TRANS["dict"].clear()
+                _TRANS["num_tpl"].clear()
+                _TRANS["outputs"].clear()
+            incoming = params.get("entries") or {}
+            added = 0
+            for k, v in incoming.items():
+                tk = _safe_text(k)
+                tv = _safe_text(v)
+                if tk and tv:
+                    _TRANS["dict"][tk] = tv
+                    _register_num_template(tk, tv)
+                    _TRANS["outputs"].add(tv)
+                    added += 1
+            res = {"ok": True, "added": added, "dictSize": len(_TRANS["dict"])}
+        elif method == "translation.pollCaptured":
+            lim = max(1, min(500, int(params.get("limit") or 100)))
+            batch = _TRANS["captured"][:lim]
+            del _TRANS["captured"][:lim]
+            for it in batch:
+                _TRANS["captured_set"].discard(it["original"])
+            res = {
+                "items": batch,
+                "remaining": len(_TRANS["captured"]),
+                "hitCount": _TRANS["hits"],
+                "missCount": _TRANS["misses"],
+                "dictSize": len(_TRANS["dict"]),
+            }
+        elif method == "translation.extractRuntime":
+            ext_items = []
+            ext_seen = set()
+            def _add_rp(s, ctx):
+                if s is None or len(ext_items) >= 15000:
+                    return
+                txt = _safe_text(s)
+                tr = txt.strip()
+                if not tr or tr.isdigit():
+                    return
+                if txt not in ext_seen:
+                    ext_seen.add(txt)
+                    ext_items.append({"original": txt, "context": ctx})
+            r = _get_renpy()
+            if r is not None:
+                game_mod = getattr(r, "game", None)
+                script_obj = getattr(game_mod, "script", None) if game_mod is not None else None
+                stmts = getattr(script_obj, "all_stmts", None) if script_obj is not None else None
+                if stmts is not None:
+                    for node in stmts:
+                        if len(ext_items) >= 15000:
+                            break
+                        cls_name = node.__class__.__name__
+                        fname = _safe_text(getattr(node, "filename", "renpy"))
+                        if cls_name == "Say":
+                            who = getattr(node, "who", None)
+                            what = getattr(node, "what", None)
+                            if who:
+                                _add_rp(who, fname + " speaker")
+                            if what:
+                                _add_rp(what, fname)
+                        elif cls_name == "Menu":
+                            for item in (getattr(node, "items", None) or []):
+                                if isinstance(item, (list, tuple)) and len(item) >= 1 and item[0]:
+                                    _add_rp(item[0], fname + " menu")
+                store_obj = getattr(r, "store", None)
+                if store_obj is not None:
+                    for sk in dir(store_obj):
+                        if sk.startswith("_"):
+                            continue
+                        try:
+                            sv = getattr(store_obj, sk)
+                            if getattr(sv, "__class__", None).__name__ == "ADVCharacter":
+                                nm = getattr(sv, "name", None)
+                                if nm:
+                                    _add_rp(nm, "Character:" + sk)
+                        except Exception:
+                            pass
+            for cap in _TRANS["captured"]:
+                _add_rp(cap.get("original"), cap.get("context", "captured"))
+            res = {"items": ext_items}
         else:
             return _to_wire(json.dumps({"ok": False, "code": -32601, "message": "Method not found: %s" % method}))
         return _to_wire(json.dumps({"ok": True, "result": res}, ensure_ascii=False))

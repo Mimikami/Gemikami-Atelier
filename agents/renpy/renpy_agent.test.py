@@ -156,4 +156,17 @@ assert snap["config"]["name"] == "Test Ren'Py Story"
 call_rpc("data.applyPatch", {"path": "store.ashley.affection", "value": 888})
 assert ashley.affection == 888
 
+# Runtime translation tests
+assert "translation.runtime" in ready["capabilities"]
+call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True})
+call_rpc("translation.setEntries", {"entries": {"おはよう": "早上好", "残り5日": "剩余5天"}, "replace": True})
+assert renpy_agent._translate_text("おはよう") == "早上好"
+assert renpy_agent._translate_text("残り12日") == "剩余12天"
+assert renpy_agent._translate_text("知らない台詞") == "知らない台詞"
+polled = call_rpc("translation.pollCaptured", {"limit": 50})
+assert len(polled["items"]) == 1
+assert polled["items"][0]["original"] == "知らない台詞"
+ext_rp = call_rpc("translation.extractRuntime")
+assert isinstance(ext_rp["items"], list)
+
 print("renpy_agent.test.py: ALL TESTS PASSED")

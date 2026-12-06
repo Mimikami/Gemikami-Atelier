@@ -71,6 +71,14 @@ impl GlossaryStore {
         self.entries.is_empty()
     }
 
+    pub fn into_map(self) -> HashMap<String, String> {
+        self.entries
+    }
+
+    pub fn entries_map(&self) -> &HashMap<String, String> {
+        &self.entries
+    }
+
     pub fn translate(&self, original: &str) -> Option<&str> {
         self.entries.get(original).map(String::as_str)
     }

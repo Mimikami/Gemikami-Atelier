@@ -2,7 +2,7 @@ use crate::pe::sha256_str;
 use crate::CoreError;
 use okm_protocol::{
     DetectionReport, DetectionWarning, EngineId, GlossaryDisplayMode, LaunchMode, LocaleMode,
-    PackerKind, PeArch,
+    PackerKind, PeArch, TranslationLaunchMode,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ pub struct GameConfig {
     pub locale_mode: LocaleMode,
     #[serde(default)]
     pub locale_emulator_path: Option<String>,
+    #[serde(default)]
+    pub translation_launch_mode: TranslationLaunchMode,
 }
 
 impl Default for GameConfig {
@@ -33,6 +35,7 @@ impl Default for GameConfig {
             wolf_runtime_version: None,
             locale_mode: LocaleMode::Auto,
             locale_emulator_path: None,
+            translation_launch_mode: TranslationLaunchMode::Original,
         }
     }
 }

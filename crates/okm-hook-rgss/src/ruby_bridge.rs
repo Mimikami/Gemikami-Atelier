@@ -58,6 +58,130 @@ module OkmRgss
   @exp_rate = 1
   @font_size_offset = 0
   @base_fps = (defined?(Graphics) && Graphics.respond_to?(:frame_rate)) ? Graphics.frame_rate : 60
+  @trans_enabled = false
+  @trans_capture = false
+  @trans_max_captured = 2000
+  @trans_dict = {{}}
+  @trans_num_tpl = {{}}
+  @trans_outputs = {{}}
+  @trans_captured = []
+  @trans_captured_set = {{}}
+  @trans_last_msg = ''
+  @trans_hits = 0
+  @trans_misses = 0
+  @trans_hooked = false
+  @in_trans = false
+
+  def self.register_num_template(orig, tr)
+    return unless orig =~ /\d/ && !(orig.strip =~ /\A\d+\z/)
+    onums = orig.scan(/\d+/)
+    tnums = tr.scan(/\d+/)
+    return if onums.empty? || onums.length != tnums.length
+    okey = orig.gsub(/\d+/, "\0N\0")
+    tval = tr.gsub(/\d+/, "\0N\0")
+    @trans_num_tpl[okey] = tval
+  end
+
+  def self.translate_str(raw, ctx = 'rgss')
+    return raw unless @trans_enabled && raw.is_a?(String)
+    tr = raw.strip
+    return raw if tr.empty? || tr =~ /\A\d+\z/ || @trans_outputs[raw]
+    hit = @trans_dict[raw]
+    if hit && !hit.empty?
+      @trans_hits += 1
+      return hit
+    end
+    if raw =~ /\d/
+      okey = raw.gsub(/\d+/, "\0N\0")
+      tpl = @trans_num_tpl[okey]
+      if tpl && !tpl.empty?
+        nums = raw.scan(/\d+/)
+        idx = 0
+        out = tpl.gsub("\0N\0") {{ nums[idx] ? (v = nums[idx]; idx += 1; v) : '' }}
+        @trans_outputs[out] = true
+        @trans_hits += 1
+        return out
+      end
+    end
+    @trans_misses += 1
+    if @trans_capture && @trans_captured.length < @trans_max_captured && !@trans_captured_set[raw]
+      @trans_captured_set[raw] = true
+      @trans_captured << {{ 'original' => raw, 'context' => ctx }}
+    end
+    raw
+  end
+
+  def self.refresh_open_windows
+    return unless @trans_enabled && defined?(SceneManager) && SceneManager.respond_to?(:scene) && SceneManager.scene
+    sc = SceneManager.scene
+    sc.instance_variables.each do |iv|
+      w = sc.instance_variable_get(iv)
+      next unless w && w.respond_to?(:visible) && w.visible
+      next if w.respond_to?(:openness) && w.openness <= 0
+      if defined?(Window_Message) && w.is_a?(Window_Message)
+        last_m = @trans_last_msg
+        tr_m = (last_m && !last_m.empty?) ? (@trans_dict[last_m] || nil) : nil
+        if tr_m && w.respond_to?(:contents) && w.contents
+          was_p = w.respond_to?(:pause) ? w.pause : false
+          begin
+            w.contents.clear
+            if w.respond_to?(:draw_text_ex)
+              w.draw_text_ex(0, 0, tr_m)
+            elsif w.contents.respond_to?(:draw_text)
+              w.contents.draw_text(0, 0, w.contents.width, 32, tr_m)
+            end
+          rescue Exception
+          end
+          w.pause = was_p if w.respond_to?(:pause=)
+        end
+      elsif w.respond_to?(:refresh)
+        w.refresh rescue nil
+      end
+    end
+  rescue Exception
+  end
+
+  def self.install_translation_hooks
+    return if @trans_hooked
+    @trans_hooked = true
+    if defined?(Bitmap) && Bitmap.method_defined?(:draw_text) && !Bitmap.method_defined?(:okm_orig_draw_text)
+      Bitmap.class_eval do
+        alias_method :okm_orig_draw_text, :draw_text
+        def draw_text(*args)
+          if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans)
+            OkmRgss.instance_variable_set(:@in_trans, true)
+            begin
+              if args[0].is_a?(Rect) && args[1].is_a?(String)
+                args[1] = OkmRgss.translate_str(args[1], 'Bitmap.draw_text')
+              elsif args.length >= 5 && args[4].is_a?(String)
+                args[4] = OkmRgss.translate_str(args[4], 'Bitmap.draw_text')
+              end
+            ensure
+              OkmRgss.instance_variable_set(:@in_trans, false)
+            end
+          end
+          okm_orig_draw_text(*args)
+        end
+      end
+    end
+    if defined?(Game_Message) && Game_Message.method_defined?(:add) && !Game_Message.method_defined?(:okm_orig_add)
+      Game_Message.class_eval do
+        alias_method :okm_orig_add, :add
+        def add(text)
+          if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && text.is_a?(String)
+            OkmRgss.instance_variable_set(:@trans_last_msg, text)
+            OkmRgss.instance_variable_set(:@in_trans, true)
+            begin
+              text = OkmRgss.translate_str(text, 'Game_Message')
+            ensure
+              OkmRgss.instance_variable_set(:@in_trans, false)
+            end
+          end
+          okm_orig_add(text)
+        end
+      end
+    end
+  end
   @started = Time.now
   @dll_path = '{dll_escaped}'
   @reply_api = nil
@@ -853,6 +977,196 @@ module OkmRgss
       e = $game_troop ? $game_troop.members[p['index'].to_i] : nil
       e.hp = p['hp'].to_i if e && p.key?('hp')
       return to_json({{ 'ok' => true }})
+    when 'translation.configure'
+      @trans_enabled = !!p['enabled'] if p.key?('enabled')
+      @trans_capture = !!p['captureUntranslated'] if p.key?('captureUntranslated')
+      if p.key?('maxCaptured')
+        mc = p['maxCaptured'].to_i
+        @trans_max_captured = mc > 100 ? mc : 2000
+      end
+      install_translation_hooks if @trans_enabled
+      return to_json({{
+        'enabled' => @trans_enabled,
+        'captureUntranslated' => @trans_capture,
+        'dictSize' => @trans_dict.length,
+        'hitCount' => @trans_hits,
+        'missCount' => @trans_misses,
+        'capturedCount' => @trans_captured.length,
+        'hooksInstalled' => @trans_hooked
+      }})
+    when 'translation.setEntries'
+      if p['replace']
+        @trans_dict.clear
+        @trans_num_tpl.clear
+        @trans_outputs.clear
+      end
+      incoming = p['entries'].is_a?(Hash) ? p['entries'] : {{}}
+      t_added = 0
+      incoming.each do |tk, tv|
+        if tk.is_a?(String) && tv.is_a?(String) && !tv.empty?
+          @trans_dict[tk] = tv
+          register_num_template(tk, tv)
+          @trans_outputs[tv] = true
+          t_added += 1
+        end
+      end
+      if t_added > 0 && @trans_enabled
+        refresh_open_windows
+      end
+      return to_json({{ 'ok' => true, 'added' => t_added, 'dictSize' => @trans_dict.length }})
+    when 'translation.pollCaptured'
+      lim = p['limit'] ? p['limit'].to_i : 100
+      lim = 1 if lim < 1
+      lim = 500 if lim > 500
+      batch = @trans_captured.slice!(0, lim) || []
+      batch.each {{ |it| @trans_captured_set.delete(it['original']) }}
+      return to_json({{
+        'items' => batch,
+        'remaining' => @trans_captured.length,
+        'hitCount' => @trans_hits,
+        'missCount' => @trans_misses,
+        'dictSize' => @trans_dict.length
+      }})
+    when 'translation.extractRuntime'
+      ext_items = []
+      ext_seen = {{}}
+      add_ext = lambda do |s, ctx|
+        next unless s.is_a?(String) && ext_items.length < 15000
+        tr = s.strip
+        next if tr.empty? || tr =~ /\A\d+\z/
+        unless ext_seen[s]
+          ext_seen[s] = true
+          ext_items << {{ 'original' => s, 'context' => ctx }}
+        end
+      end
+      safe_cjk = lambda do |s|
+        next false unless s.is_a?(String)
+        t = s.strip
+        next false if t.empty? || t.length > 2000 || t =~ /\A\d+\z/
+        has_jp_cn = false
+        t.each_codepoint do |cp|
+          if (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x3400 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF)
+            has_jp_cn = true
+            break
+          end
+        end
+        next false unless has_jp_cn
+        low = t.downcase
+        next false if low.start_with?('http://', 'https://', 'file://')
+        next false if low =~ /\.(png|jpg|jpeg|bmp|ogg|wav|mp3|mid|rvdata2|rvdata|rxdata|rb)\z/
+        true
+      end
+      extract_rb_lits = lambda do |src, ctx|
+        next unless src.is_a?(String) && !src.empty?
+        src.each_line do |ln|
+          st_ln = ln.lstrip
+          next if st_ln.start_with?('#')
+          ln.scan(/"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'/) do |m1, m2|
+            lit = m1 || m2
+            add_ext.call(lit, ctx) if lit && safe_cjk.call(lit)
+          end
+        end
+      end
+      ext_cmds = lambda do |cmds, ctx|
+        next unless cmds.is_a?(Array)
+        i = 0
+        while i < cmds.length
+          c = cmds[i]
+          if c
+            code = c.respond_to?(:code) ? c.code : 0
+            pr = c.respond_to?(:parameters) && c.parameters.is_a?(Array) ? c.parameters : []
+            if code == 101
+              add_ext.call(pr[4], ctx + ' speaker') if pr[4].is_a?(String)
+            elsif code == 401
+              lines = []
+              while i < cmds.length && cmds[i] && cmds[i].respond_to?(:code) && cmds[i].code == 401
+                lp = cmds[i].respond_to?(:parameters) && cmds[i].parameters.is_a?(Array) ? cmds[i].parameters : []
+                lines << lp[0] if lp[0].is_a?(String)
+                i += 1
+              end
+              add_ext.call(lines.join("\n"), ctx) if lines.length > 1
+              lines.each {{ |ln| add_ext.call(ln, ctx) }}
+              next
+            elsif code == 102 && pr[0].is_a?(Array)
+              pr[0].each {{ |ch| add_ext.call(ch, ctx + ' choice') }}
+            elsif code == 405
+              add_ext.call(pr[0], ctx)
+            elsif code == 320 || code == 324 || code == 325
+              add_ext.call(pr[1], ctx) if pr[1].is_a?(String)
+            elsif (code == 355 || code == 655) && pr[0].is_a?(String)
+              extract_rb_lits.call(pr[0], ctx + ' script')
+            end
+          end
+          i += 1
+        end
+      end
+      if $data_system
+        add_ext.call($data_system.game_title, 'System.game_title') if $data_system.respond_to?(:game_title)
+        add_ext.call($data_system.currency_unit, 'System.currency_unit') if $data_system.respond_to?(:currency_unit)
+        [:elements, :skill_types, :weapon_types, :armor_types].each do |sym|
+          if $data_system.respond_to?(sym) && $data_system.send(sym).is_a?(Array)
+            $data_system.send(sym).each {{ |s| add_ext.call(s, 'System.' + sym.to_s) }}
+          end
+        end
+      end
+      [['Actors', $data_actors], ['Classes', $data_classes], ['Skills', $data_skills], ['Items', $data_items], ['Weapons', $data_weapons], ['Armors', $data_armors], ['Enemies', $data_enemies], ['States', $data_states]].each do |pair|
+        lbl, arr = pair[0], pair[1]
+        next unless arr.is_a?(Array)
+        arr.each_with_index do |row, idx|
+          next unless row
+          add_ext.call(row.name, lbl.to_s + ':' + idx.to_s + '.name') if row.respond_to?(:name)
+          add_ext.call(row.description, lbl.to_s + ':' + idx.to_s + '.description') if row.respond_to?(:description)
+          if row.respond_to?(:note) && row.note.is_a?(String)
+            row.note.scan(/<[^:<>]+:([^<>]+)>/) {{ |nv| add_ext.call(nv[0].strip, lbl.to_s + ':' + idx.to_s + '.note') if safe_cjk.call(nv[0]) }}
+          end
+        end
+      end
+      if $data_common_events.is_a?(Array)
+        $data_common_events.each_with_index do |ce, idx|
+          ext_cmds.call(ce.list, 'CommonEvent:' + idx.to_s) if ce && ce.respond_to?(:list)
+        end
+      end
+      if $data_troops.is_a?(Array)
+        $data_troops.each_with_index do |trp, idx|
+          if trp && trp.respond_to?(:pages) && trp.pages.is_a?(Array)
+            trp.pages.each {{ |pg| ext_cmds.call(pg.list, 'Troop:' + idx.to_s) if pg && pg.respond_to?(:list) }}
+          end
+        end
+      end
+      if $data_mapinfos.is_a?(Hash) && Kernel.respond_to?(:load_data)
+        $data_mapinfos.keys.sort.first(200).each do |mid|
+          info = $data_mapinfos[mid]
+          add_ext.call(info.name, 'MapInfo:' + mid.to_s) if info && info.respond_to?(:name)
+          m_data = nil
+          ['rvdata2', 'rvdata', 'rxdata'].each do |ext_name|
+            begin
+              m_data = load_data(sprintf('Data/Map%03d.%s', mid.to_i, ext_name))
+              break if m_data
+            rescue
+            end
+          end
+          if m_data
+            add_ext.call(m_data.display_name, 'Map:' + mid.to_s + '.display_name') if m_data.respond_to?(:display_name)
+            if m_data.respond_to?(:events) && m_data.events.is_a?(Hash)
+              m_data.events.each do |eid, ev|
+                if ev && ev.respond_to?(:pages) && ev.pages.is_a?(Array)
+                  ev.pages.each {{ |pg| ext_cmds.call(pg.list, 'Map:' + mid.to_s + '.E' + eid.to_s) if pg && pg.respond_to?(:list) }}
+                end
+              end
+            end
+          end
+        end
+      end
+      if defined?($RGSS_SCRIPTS) && $RGSS_SCRIPTS.is_a?(Array) && defined?(Zlib::Inflate)
+        $RGSS_SCRIPTS.each_with_index do |sc, sidx|
+          break if ext_items.length >= 15000
+          next unless sc.is_a?(Array)
+          src_code = sc[3].is_a?(String) ? sc[3] : (sc[2].is_a?(String) ? (Zlib::Inflate.inflate(sc[2]) rescue '') : '')
+          extract_rb_lits.call(src_code, 'Script:' + (sc[1] || sidx).to_s)
+        end
+      end
+      @trans_captured.each {{ |it| add_ext.call(it['original'], it['context'] || 'captured') }}
+      return to_json({{ 'items' => ext_items }})
     else
       return to_json({{ 'ok' => true }})
     end
