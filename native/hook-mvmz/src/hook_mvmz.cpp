@@ -29,6 +29,7 @@ HANDLE g_worker_thread = nullptr;
 std::string g_pipe_name;
 std::string g_game_dir;
 std::string g_agent_js_path;
+std::string g_engine_id = "rm-mvmz";
 int g_cdp_port = 0;
 
 using CreateFileW_t = HANDLE(WINAPI*)(
@@ -201,6 +202,9 @@ bool is_target_main_js(const wchar_t* path) {
         return false;
     }
     std::wstring norm = normalize_lower_path(path);
+    if (g_engine_id == "tyrano-webshell") {
+        return ends_with(norm, L"\\tyrano\\tyrano.js") || ends_with(norm, L"\\tyrano\\libs.js");
+    }
     return ends_with(norm, L"\\www\\js\\main.js") || ends_with(norm, L"\\js\\main.js");
 }
 
@@ -312,7 +316,8 @@ bool hook_kernel_api(const char* name, LPVOID detour, LPVOID* orig) {
 }
 
 std::string install_fs_hooks() {
-    if (MH_Initialize() != MH_OK) {
+    MH_STATUS init_st = MH_Initialize();
+    if (init_st != MH_OK && init_st != MH_ERROR_ALREADY_INITIALIZED) {
         return "MH_Initialize failed";
     }
     bool cf = hook_kernel_api("CreateFileW", reinterpret_cast<LPVOID>(&hook_CreateFileW), reinterpret_cast<LPVOID*>(&g_orig_CreateFileW));
@@ -328,7 +333,8 @@ std::string install_fs_hooks() {
 void on_rpc_request(int64_t req_id, const char* method, const char* /*params_json*/, void* /*user_data*/) {
     std::string m = method ? method : "";
     if (m == "session.ping") {
-        std::string res = "{\"engine\":\"rm-mvmz\",\"hook\":\"native-mvmz\",\"cdpPort\":" +
+        std::string res = "{\"engine\":\"" + json_escape(g_engine_id) +
+                          "\",\"hook\":\"native-mvmz\",\"cdpPort\":" +
                           std::to_string(g_cdp_port) + "}";
         okm_rt_reply_ok(g_rt, req_id, res.c_str());
         return;
@@ -352,6 +358,8 @@ void worker_thread() {
     g_pipe_name = okm::extract_json_string(boot_json, "pipeName");
     g_game_dir = okm::extract_json_string(boot_json, "gameDir");
     g_agent_js_path = okm::extract_json_string(boot_json, "runtimeDir");
+    std::string parsed_engine = okm::extract_json_string(boot_json, "engineId");
+    if (!parsed_engine.empty()) g_engine_id = parsed_engine;
     g_cdp_port = okm::extract_json_int(boot_json, "cdpPort", 0);
     bool jp_locale = boot_json.find("\"jpLocale\":true") != std::string::npos;
     okm::write_early_hook_log("mvmz", "boot config loaded pipe=" + g_pipe_name + " agent=" + g_agent_js_path);
@@ -376,7 +384,7 @@ void worker_thread() {
         }
         okm::write_early_hook_log("mvmz", std::string("okm_rt_connect ") + (rt ? "ok" : "failed"));
         if (rt) {
-            std::string hello = "{\"engine\":\"rm-mvmz\",\"pid\":" +
+            std::string hello = "{\"engine\":\"" + json_escape(g_engine_id) + "\",\"pid\":" +
                                 std::to_string(GetCurrentProcessId()) + "}";
             okm_rt_notify(rt, "hook.ready", hello.c_str());
             if (!jp_summary.empty()) {

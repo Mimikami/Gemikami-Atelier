@@ -120,3 +120,42 @@ async fn cdp_discovers_target_and_injects_mvmz_script() {
         .unwrap()
         .contains("nonce123"));
 }
+
+#[tokio::test]
+async fn cdp_handles_http_keep_alive_without_closing_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    tokio::spawn(async move {
+        let (mut http_sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = http_sock.read(&mut buf).await;
+        let targets = json!([{
+            "id": "page-ka",
+            "title": "Electron Tyrano Keep-Alive",
+            "type": "page",
+            "url": "file:///C:/Games/Tyrano/index.html",
+            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/ka")
+        }])
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{targets}",
+            targets.len()
+        );
+        http_sock.write_all(resp.as_bytes()).await.unwrap();
+        // Intentionally hold HTTP socket open (Keep-Alive, no TCP FIN) while WS connects
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(http_sock);
+    });
+
+    let found = tokio::time::timeout(
+        Duration::from_secs(2),
+        okm_core::cdp::discover_cdp_target(port),
+    )
+    .await
+    .expect("discover_cdp_target must not hang on HTTP/1.1 Keep-Alive")
+    .unwrap()
+    .expect("target should be discovered");
+
+    assert_eq!(found.title, "Electron Tyrano Keep-Alive");
+}

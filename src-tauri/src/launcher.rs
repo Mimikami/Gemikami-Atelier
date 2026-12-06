@@ -1,5 +1,7 @@
 use okm_core::boot_config::BootConfigMapping;
-use okm_core::cdp::{build_mvmz_injection_script, pick_free_port, wait_and_inject_cdp};
+use okm_core::cdp::{
+    build_mvmz_injection_script, build_tyrano_injection_script, pick_free_port, wait_and_inject_cdp,
+};
 use okm_core::library::GameEntry;
 use okm_core::session::SessionManager;
 use okm_core::transport::{generate_auth_nonce, generate_pipe_name, NamedPipeServer};
@@ -47,7 +49,17 @@ pub struct AssetPaths {
     pub rgss_hook_x86: Option<PathBuf>,
     pub wolf_hook_x64: Option<PathBuf>,
     pub wolf_hook_x86: Option<PathBuf>,
+    pub renpy_hook_x64: Option<PathBuf>,
+    pub renpy_hook_x86: Option<PathBuf>,
+    pub krkr_hook_x64: Option<PathBuf>,
+    pub krkr_hook_x86: Option<PathBuf>,
+    pub srpg_hook_x64: Option<PathBuf>,
+    pub srpg_hook_x86: Option<PathBuf>,
     pub mvmz_agent_js: Option<PathBuf>,
+    pub tyrano_agent_js: Option<PathBuf>,
+    pub renpy_agent_py: Option<PathBuf>,
+    pub krkr_agent_tjs: Option<PathBuf>,
+    pub srpg_agent_js: Option<PathBuf>,
     pub wolf_signatures_dir: Option<PathBuf>,
 }
 
@@ -120,10 +132,60 @@ impl AssetPaths {
                 PathBuf::from("native/build-x86/hook-wolf/okm_wolf_hook.dll"),
                 PathBuf::from("../native/build-x86/hook-wolf/okm_wolf_hook.dll"),
             ]),
+            renpy_hook_x64: find_first_existing(&[
+                exe_dir.join("hooks/okm_renpy_hook.dll"),
+                PathBuf::from("native/build-x64/hook-renpy/okm_renpy_hook.dll"),
+                PathBuf::from("../native/build-x64/hook-renpy/okm_renpy_hook.dll"),
+            ]),
+            renpy_hook_x86: find_first_existing(&[
+                exe_dir.join("hooks/okm_renpy_hook_x86.dll"),
+                PathBuf::from("native/build-x86/hook-renpy/okm_renpy_hook.dll"),
+                PathBuf::from("../native/build-x86/hook-renpy/okm_renpy_hook.dll"),
+            ]),
+            krkr_hook_x64: find_first_existing(&[
+                exe_dir.join("hooks/okm_krkr_hook.dll"),
+                PathBuf::from("native/build-x64/hook-krkr/okm_krkr_hook.dll"),
+                PathBuf::from("../native/build-x64/hook-krkr/okm_krkr_hook.dll"),
+            ]),
+            krkr_hook_x86: find_first_existing(&[
+                exe_dir.join("hooks/okm_krkr_hook_x86.dll"),
+                PathBuf::from("native/build-x86/hook-krkr/okm_krkr_hook.dll"),
+                PathBuf::from("../native/build-x86/hook-krkr/okm_krkr_hook.dll"),
+            ]),
+            srpg_hook_x64: find_first_existing(&[
+                exe_dir.join("hooks/okm_srpg_hook.dll"),
+                PathBuf::from("native/build-x64/hook-srpg/okm_srpg_hook.dll"),
+                PathBuf::from("../native/build-x64/hook-srpg/okm_srpg_hook.dll"),
+            ]),
+            srpg_hook_x86: find_first_existing(&[
+                exe_dir.join("hooks/okm_srpg_hook_x86.dll"),
+                PathBuf::from("native/build-x86/hook-srpg/okm_srpg_hook.dll"),
+                PathBuf::from("../native/build-x86/hook-srpg/okm_srpg_hook.dll"),
+            ]),
             mvmz_agent_js: find_first_existing(&[
                 exe_dir.join("agents/mvmz/mvmz-agent.js"),
                 PathBuf::from("agents/mvmz/mvmz-agent.js"),
                 PathBuf::from("../agents/mvmz/mvmz-agent.js"),
+            ]),
+            tyrano_agent_js: find_first_existing(&[
+                exe_dir.join("agents/tyrano/tyrano-agent.js"),
+                PathBuf::from("agents/tyrano/tyrano-agent.js"),
+                PathBuf::from("../agents/tyrano/tyrano-agent.js"),
+            ]),
+            renpy_agent_py: find_first_existing(&[
+                exe_dir.join("agents/renpy/renpy_agent.py"),
+                PathBuf::from("agents/renpy/renpy_agent.py"),
+                PathBuf::from("../agents/renpy/renpy_agent.py"),
+            ]),
+            krkr_agent_tjs: find_first_existing(&[
+                exe_dir.join("agents/krkr/krkr-agent.tjs"),
+                PathBuf::from("agents/krkr/krkr-agent.tjs"),
+                PathBuf::from("../agents/krkr/krkr-agent.tjs"),
+            ]),
+            srpg_agent_js: find_first_existing(&[
+                exe_dir.join("agents/srpg/srpg-agent.js"),
+                PathBuf::from("agents/srpg/srpg-agent.js"),
+                PathBuf::from("../agents/srpg/srpg-agent.js"),
             ]),
             wolf_signatures_dir: find_first_existing_dir(&[
                 exe_dir.join("signatures/wolf"),
@@ -141,6 +203,12 @@ impl AssetPaths {
             (EngineId::RmRgss, false) => self.rgss_hook_x86.as_ref(),
             (EngineId::WolfRpg, true) => self.wolf_hook_x64.as_ref(),
             (EngineId::WolfRpg, false) => self.wolf_hook_x86.as_ref(),
+            (EngineId::Renpy, true) => self.renpy_hook_x64.as_ref(),
+            (EngineId::Renpy, false) => self.renpy_hook_x86.as_ref(),
+            (EngineId::Krkr, true) => self.krkr_hook_x64.as_ref(),
+            (EngineId::Krkr, false) => self.krkr_hook_x86.as_ref(),
+            (EngineId::SrpgStudio, true) => self.srpg_hook_x64.as_ref(),
+            (EngineId::SrpgStudio, false) => self.srpg_hook_x86.as_ref(),
             _ => None,
         }
     }
@@ -339,24 +407,45 @@ pub async fn launch_game_entry(
 
     let mut mvmz_script: Option<String> = None;
     if cdp_port.is_some() {
-        if let Some(agent_path) = assets.mvmz_agent_js.as_ref() {
+        let is_tyrano = engine_id == EngineId::TyranoWebshell;
+        let agent_opt = if is_tyrano {
+            assets.tyrano_agent_js.as_ref()
+        } else {
+            assets.mvmz_agent_js.as_ref()
+        };
+        if let Some(agent_path) = agent_opt {
             let agent_js = std::fs::read_to_string(agent_path).map_err(|e| e.to_string())?;
-            let script = build_mvmz_injection_script(&agent_js, &boot_cfg)
-                .map_err(|e| e.to_string())?;
+            let script = if is_tyrano {
+                build_tyrano_injection_script(&agent_js, &boot_cfg)
+            } else {
+                build_mvmz_injection_script(&agent_js, &boot_cfg)
+            }
+            .map_err(|e| e.to_string())?;
             let short_nonce = &nonce[..nonce.len().min(8)];
-            let prebaked_path = std::env::temp_dir().join(format!("okm_mvmz_agent_{short_nonce}.js"));
+            let prefix = if is_tyrano { "okm_tyrano_agent" } else { "okm_mvmz_agent" };
+            let prebaked_path = std::env::temp_dir().join(format!("{prefix}_{short_nonce}.js"));
             if std::fs::write(&prebaked_path, &script).is_ok() {
                 boot_cfg.runtime_dir = Some(prebaked_path.to_string_lossy().into_owned());
                 push_log(
                     &logs,
                     "info",
-                    format!("Pre-baked MV/MZ agent script at {}", prebaked_path.display()),
+                    format!("Pre-baked web agent script at {}", prebaked_path.display()),
                 );
             }
             mvmz_script = Some(script);
         } else {
-            push_log(&logs, "warn", "mvmz-agent.js not found on disk.");
+            push_log(
+                &logs,
+                "warn",
+                if is_tyrano { "tyrano-agent.js not found on disk." } else { "mvmz-agent.js not found on disk." },
+            );
         }
+    } else if engine_id == EngineId::Renpy {
+        boot_cfg.runtime_dir = assets.renpy_agent_py.as_ref().map(|p| p.to_string_lossy().into_owned());
+    } else if engine_id == EngineId::Krkr {
+        boot_cfg.runtime_dir = assets.krkr_agent_tjs.as_ref().map(|p| p.to_string_lossy().into_owned());
+    } else if engine_id == EngineId::SrpgStudio {
+        boot_cfg.runtime_dir = assets.srpg_agent_js.as_ref().map(|p| p.to_string_lossy().into_owned());
     }
 
     let mut args = game.config.extra_args.clone();
@@ -711,13 +800,18 @@ pub async fn launch_game_entry(
                 "info",
                 format!("Waiting for CDP target on 127.0.0.1:{port}..."),
             );
+            let agent_label = if engine_id == EngineId::TyranoWebshell {
+                "tyrano-agent.js"
+            } else {
+                "mvmz-agent.js"
+            };
             tokio::spawn(async move {
                 match wait_and_inject_cdp(port, &script, Duration::from_secs(45)).await {
                     Ok(rep) => {
                         push_log(
                             &cdp_logs,
                             "info",
-                            format!("CDP injected mvmz-agent.js into '{}' ({})", rep.target_title, rep.target_url),
+                            format!("CDP injected {agent_label} into '{}' ({})", rep.target_title, rep.target_url),
                         );
                     }
                     Err(e) => {
@@ -849,13 +943,12 @@ pub async fn attach_running_process(
     let pipe_srv = NamedPipeServer::bind(&pipe_name).map_err(|e| e.to_string())?;
     spawn_pipe_accept_loop(pipe_srv, pipe_name.clone(), Arc::clone(&sessions), Arc::clone(&logs));
 
-    let wolf_sig_dir = if engine_id == EngineId::WolfRpg {
-        assets
-            .wolf_signatures_dir
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-    } else {
-        None
+    let engine_runtime_dir = match engine_id {
+        EngineId::WolfRpg => assets.wolf_signatures_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        EngineId::Renpy => assets.renpy_agent_py.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        EngineId::Krkr => assets.krkr_agent_tjs.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        EngineId::SrpgStudio => assets.srpg_agent_js.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        _ => None,
     };
 
     let boot_cfg = BootConfig {
@@ -864,17 +957,23 @@ pub async fn attach_running_process(
         auth_nonce: nonce,
         engine_id,
         game_dir: None,
-        runtime_dir: wolf_sig_dir,
+        runtime_dir: engine_runtime_dir,
         cdp_port,
         save_redirect_dir: None,
         jp_locale: false,
     };
 
     if let Some(port) = cdp_port {
-        if let Some(agent_path) = assets.mvmz_agent_js {
+        let is_tyrano = engine_id == EngineId::TyranoWebshell;
+        let agent_opt = if is_tyrano { assets.tyrano_agent_js } else { assets.mvmz_agent_js };
+        if let Some(agent_path) = agent_opt {
             let agent_js = std::fs::read_to_string(&agent_path).map_err(|e| e.to_string())?;
-            let script = build_mvmz_injection_script(&agent_js, &boot_cfg)
-                .map_err(|e| e.to_string())?;
+            let script = if is_tyrano {
+                build_tyrano_injection_script(&agent_js, &boot_cfg)
+            } else {
+                build_mvmz_injection_script(&agent_js, &boot_cfg)
+            }
+            .map_err(|e| e.to_string())?;
             wait_and_inject_cdp(port, &script, Duration::from_secs(10))
                 .await
                 .map_err(|e| e.to_string())?;

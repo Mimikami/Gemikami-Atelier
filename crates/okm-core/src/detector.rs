@@ -115,12 +115,42 @@ fn detect_engine(
     }
 
     // 4. Ren'Py
-    if dir.join("renpy").is_dir() || has_file_matching(dir, |n| n.starts_with("python") && n.ends_with(".dll")) {
-        return (EngineId::Renpy, Some("Ren'Py".to_string()));
+    if dir.join("renpy").is_dir()
+        || dir.join("lib").is_dir() && has_dir_matching(&dir.join("lib"), |n| n.starts_with("py3-windows-") || n.starts_with("py2-windows-") || n.starts_with("windows-"))
+        || (has_file_matching(dir, |n| n.starts_with("python") && n.ends_with(".dll")) && dir.join("game").is_dir())
+        || has_file_matching(dir, |n| n.starts_with("python") && n.ends_with(".dll"))
+    {
+        let lib_dir = dir.join("lib");
+        let win64_dir = lib_dir.join("windows-x86_64");
+        let win32_dir = lib_dir.join("windows-i686");
+        let detail = if has_dir_matching(&lib_dir, |n| n.starts_with("py3-"))
+            || lib_dir.join("python3").is_dir()
+            || has_file_matching(dir, |n| n.starts_with("python3") && n.ends_with(".dll"))
+            || has_file_matching(&win64_dir, |n| n.contains("python3") && n.ends_with(".dll"))
+            || has_file_matching(&win32_dir, |n| n.contains("python3") && n.ends_with(".dll"))
+        {
+            "Ren'Py 8 (Python 3)".to_string()
+        } else if has_dir_matching(&lib_dir, |n| n.starts_with("py2-"))
+            || lib_dir.join("python2.7").is_dir()
+            || has_file_matching(dir, |n| n.starts_with("python2") && n.ends_with(".dll"))
+            || has_file_matching(&win64_dir, |n| n.contains("python2") && n.ends_with(".dll"))
+            || has_file_matching(&win32_dir, |n| n.contains("python2") && n.ends_with(".dll"))
+        {
+            "Ren'Py 7 (Python 2)".to_string()
+        } else {
+            "Ren'Py".to_string()
+        };
+        return (EngineId::Renpy, Some(detail));
     }
 
     // 5. TyranoBuilder / VN Maker / WebShell
-    if dir.join("tyrano").is_dir() || dir.join("resources/app.asar").exists() {
+    if dir.join("tyrano").is_dir() {
+        return (EngineId::TyranoWebshell, Some("TyranoScript / TyranoBuilder".to_string()));
+    }
+    if dir.join("js/vn").is_dir() || dir.join("data/RESOURCES.json").exists() {
+        return (EngineId::TyranoWebshell, Some("Visual Novel Maker".to_string()));
+    }
+    if dir.join("resources/app.asar").exists() || dir.join("resources/app/tyrano").is_dir() {
         return (EngineId::TyranoWebshell, Some("Tyrano / Electron".to_string()));
     }
     if dir.join("nw.dll").exists() && dir.join("package.json").exists() {
@@ -133,12 +163,28 @@ fn detect_engine(
     }
 
     // 6. KiriKiri 2 / KiriKiri Z
-    if has_file_matching(dir, |n| n.ends_with(".xp3") || n.starts_with("krkr")) {
-        return (EngineId::Krkr, Some("KiriKiri 2 / Z".to_string()));
+    if has_file_matching(dir, |n| n.ends_with(".xp3") || n.starts_with("krkr") || n.starts_with("tvp"))
+        || has_file_matching(&dir.join("plugin"), |n| n.ends_with(".tpm"))
+        || dir.join("data/startup.tjs").exists()
+    {
+        let detail = if has_file_matching(dir, |n| n.contains("krkrz"))
+            || dir.join("plugin64").is_dir()
+            || exe_name.to_ascii_lowercase().contains("krkrz")
+        {
+            "KiriKiri Z".to_string()
+        } else {
+            "KiriKiri 2 / Z".to_string()
+        };
+        return (EngineId::Krkr, Some(detail));
     }
 
     // 7. SRPG Studio
-    if dir.join("data.dts").exists() || dir.join("runtime.rts").exists() {
+    if dir.join("data.dts").exists()
+        || dir.join("runtime.rts").exists()
+        || (dir.join("game.ini").exists()
+            && dir.join("Script").is_dir()
+            && (dir.join("Material").is_dir() || dir.join("Plugin").is_dir()))
+    {
         return (EngineId::SrpgStudio, Some("SRPG Studio".to_string()));
     }
 
@@ -254,6 +300,22 @@ fn has_file_matching(dir: &Path, pred: impl Fn(&str) -> bool) -> bool {
         if let Some(name) = entry.file_name().to_str() {
             if pred(&name.to_ascii_lowercase()) {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_dir_matching(dir: &Path, pred: impl Fn(&str) -> bool) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        if entry.path().is_dir() {
+            if let Some(name) = entry.file_name().to_str() {
+                if pred(&name.to_ascii_lowercase()) {
+                    return true;
+                }
             }
         }
     }

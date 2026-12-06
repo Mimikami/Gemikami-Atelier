@@ -1,0 +1,407 @@
+// Gemikami Atelier - KiriKiri 2 / KiriKiri Z TJS2 Agent (Clean-Room GPL-3.0)
+
+if (typeof global.__okmKrkrInstalled == "undefined") {
+    global.__okmKrkrInstalled = true;
+    global.__okmKrkrLocks = [];
+    global.__okmKrkrStartTick = System.getTickCount();
+
+    function __okmJsonEscape(str) {
+        var s = (string)str;
+        var out = "\"";
+        var len = s.length;
+        for (var i = 0; i < len; i++) {
+            var ch = s.charAt(i);
+            if (ch == "\"") out += "\\\"";
+            else if (ch == "\\") out += "\\\\";
+            else if (ch == "\n") out += "\\n";
+            else if (ch == "\r") out += "\\r";
+            else if (ch == "\t") out += "\\t";
+            else out += ch;
+        }
+        out += "\"";
+        return out;
+    }
+
+    function __okmTrim(str) {
+        var s = (string)str;
+        var start = 0;
+        var end = s.length;
+        while (start < end) {
+            var c = s.charAt(start);
+            if (c == " " || c == "\t" || c == "\r" || c == "\n") start++;
+            else break;
+        }
+        while (end > start) {
+            var c = s.charAt(end - 1);
+            if (c == " " || c == "\t" || c == "\r" || c == "\n") end--;
+            else break;
+        }
+        return s.substring(start, end - start);
+    }
+
+    function __okmDictKeys(obj) {
+        if (obj === void || obj === null) return [];
+        if (typeof Scripts.getObjectKeys == "Object" || typeof Scripts.getObjectKeys == "Function") {
+            try {
+                return Scripts.getObjectKeys(obj);
+            } catch (e) {}
+        }
+        var keys = [];
+        try {
+            var arr = [];
+            arr.assign(obj);
+            for (var i = 0; i < arr.count; i += 2) {
+                keys.add((string)arr[i]);
+            }
+        } catch (e) {}
+        return keys;
+    }
+
+    function __okmJsonEncode(val, depth) {
+        if (depth === void) depth = 0;
+        if (depth > 8) return "null";
+        if (val === void || val === null) return "null";
+        var t = typeof val;
+        if (t == "Integer" || t == "Real") return (string)val;
+        if (t == "String") return __okmJsonEscape(val);
+        if (t == "Octet") return __okmJsonEscape("<Octet>");
+        if (t == "Object") {
+            if (val instanceof "Array") {
+                var parts = [];
+                for (var i = 0; i < val.count; i++) {
+                    try {
+                        parts.add(__okmJsonEncode(val[i], depth + 1));
+                    } catch (e) {
+                        parts.add("null");
+                    }
+                }
+                return "[" + parts.join(",") + "]";
+            }
+            if (val instanceof "Dictionary") {
+                var keys = __okmDictKeys(val);
+                var kv = [];
+                for (var i = 0; i < keys.count; i++) {
+                    var k = keys[i];
+                    try {
+                        kv.add(__okmJsonEscape(k) + ":" + __okmJsonEncode(val[k], depth + 1));
+                    } catch (e) {}
+                }
+                return "{" + kv.join(",") + "}";
+            }
+            try {
+                return __okmJsonEscape((string)val);
+            } catch (e) {
+                return __okmJsonEscape("<Object>");
+            }
+        }
+        return "null";
+    }
+
+    function __okmJsonParse(text) {
+        if (text === void || text === null || text == "") return %[];
+        var s = __okmTrim(text);
+        // Convert JSON literals into TJS2 eval-safe dictionary/array syntax
+        var inStr = false;
+        var esc = false;
+        var out = "";
+        for (var i = 0; i < s.length; i++) {
+            var ch = s.charAt(i);
+            if (inStr) {
+                out += ch;
+                if (esc) esc = false;
+                else if (ch == "\\") esc = true;
+                else if (ch == "\"") inStr = false;
+            } else {
+                if (ch == "\"") {
+                    inStr = true;
+                    out += ch;
+                } else if (ch == "{") {
+                    out += "%[";
+                } else if (ch == "}") {
+                    out += "]";
+                } else if (ch == ":") {
+                    out += "=>";
+                } else {
+                    out += ch;
+                }
+            }
+        }
+        try {
+            return Scripts.eval(out);
+        } catch (e) {
+            return %[];
+        }
+    }
+
+    function __okmKrkrGetScope(scope) {
+        if (scope == "f") {
+            try {
+                if (typeof global.kag != "undefined" && global.kag !== null && typeof global.kag.flags != "undefined") {
+                    return global.kag.flags;
+                }
+            } catch (e) {}
+            try {
+                return typeof global.f != "undefined" ? global.f : void;
+            } catch (e) {
+                return void;
+            }
+        }
+        if (scope == "sf") {
+            try {
+                if (typeof global.kag != "undefined" && global.kag !== null && typeof global.kag.sflags != "undefined") {
+                    return global.kag.sflags;
+                }
+            } catch (e) {}
+            try {
+                return typeof global.sf != "undefined" ? global.sf : void;
+            } catch (e) {
+                return void;
+            }
+        }
+        if (scope == "tf") {
+            try {
+                if (typeof global.kag != "undefined" && global.kag !== null && typeof global.kag.tflags != "undefined") {
+                    return global.kag.tflags;
+                }
+            } catch (e) {}
+            try {
+                return typeof global.tf != "undefined" ? global.tf : void;
+            } catch (e) {
+                return void;
+            }
+        }
+        if (scope == "global") return global;
+        return void;
+    }
+
+    function __okmKrkrParseInput(raw, hintType) {
+        if (typeof raw != "String") return raw;
+        if (hintType == "string") return raw;
+        var s = __okmTrim(raw);
+        if (s == "true") return 1;
+        if (s == "false") return 0;
+        if (s == "null" || s == "void") return void;
+        if (/^-?[0-9]+$/.test(s)) return +s;
+        if (/^-?[0-9]+\.[0-9]+$/.test(s)) return (real)s;
+        return raw;
+    }
+
+    function __okmKrkrTypeName(val) {
+        if (val === void || val === null) return "null";
+        var t = typeof val;
+        if (t == "Integer" || t == "Real") return "number";
+        if (t == "String") return "string";
+        if (t == "Object") {
+            if (val instanceof "Array") return "array";
+            if (val instanceof "Dictionary") return "object";
+        }
+        return t;
+    }
+
+    function __okmKrkrPreview(val) {
+        if (val === void || val === null) return null;
+        var t = typeof val;
+        if (t == "Integer" || t == "Real" || t == "String") return val;
+        return __okmJsonEncode(val, 0);
+    }
+
+    global.__okmKrkrReadyInfo = function() {
+        var title = "KiriKiri Game";
+        try {
+            if (typeof System.title == "String" && System.title != "") title = System.title;
+        } catch (e) {}
+        var ver = "KiriKiri 2 / Z";
+        try {
+            if (typeof System.versionString == "String" && System.versionString != "" && System.versionString != "0.0.0.0") {
+                ver = System.versionString;
+            }
+        } catch (e) {}
+        return __okmJsonEncode(%[
+            "engineId" => "krkr",
+            "engineVersion" => ver,
+            "gameTitle" => title,
+            "capabilities" => ["krkr.panel", "store.kv", "adv.control", "scripts.custom", "locks"]
+        ]);
+    };
+
+    global.__okmKrkrTickLocks = function() {
+        var locks = global.__okmKrkrLocks;
+        for (var i = 0; i < locks.count; i++) {
+            var rule = locks[i];
+            if (!rule["enabled"]) continue;
+            if (rule["targetKind"] != "storeKey") continue;
+            var tp = rule["targetPath"];
+            if (tp === void) continue;
+            var scope = tp["scope"] !== void ? tp["scope"] : "f";
+            var key = tp["key"];
+            if (key === void || key == "") continue;
+            var box = __okmKrkrGetScope(scope);
+            if (box === void) continue;
+            var cur = box[key];
+            var target = rule["value"];
+            var mode = rule["mode"] !== void ? rule["mode"] : "exact";
+            if ((typeof cur == "Integer" || typeof cur == "Real") && (typeof target == "Integer" || typeof target == "Real")) {
+                if (mode == "min") {
+                    if (cur < target) box[key] = target;
+                } else if (mode == "max") {
+                    if (cur > target) box[key] = target;
+                } else {
+                    box[key] = target;
+                }
+            } else if (mode == "exact") {
+                box[key] = target;
+            }
+        }
+        return locks.count;
+    };
+
+    global.__okmKrkrDispatch = function(method, paramsJson) {
+        try {
+            var params = __okmJsonParse(paramsJson);
+            var res = void;
+
+            if (method == "session.ping") {
+                res = %["uptimeMs" => System.getTickCount() - global.__okmKrkrStartTick, "inBattle" => 0];
+            } else if (method == "krkr.status") {
+                var kag = typeof global.kag != "undefined" ? global.kag : void;
+                var storage = "";
+                var label = "";
+                var skipping = 0;
+                var autoMode = 0;
+                if (kag !== void && kag !== null) {
+                    try { if (typeof kag.conductor != "undefined") { storage = kag.conductor.curStorage; label = kag.conductor.curLabel; } } catch (e) {}
+                    try { skipping = kag.skipMode > 0 ? 1 : 0; } catch (e) {}
+                    try { autoMode = kag.autoMode ? 1 : 0; } catch (e) {}
+                }
+                var ver = "KiriKiri 2 / Z";
+                try {
+                    if (typeof System.versionString == "String" && System.versionString != "" && System.versionString != "0.0.0.0") {
+                        ver = System.versionString;
+                    }
+                } catch (e) {}
+                res = %[
+                    "exporterReady" => 1,
+                    "version" => ver,
+                    "title" => typeof System.title == "String" ? System.title : "KiriKiri Game",
+                    "currentStorage" => (string)storage,
+                    "currentLabel" => (string)label,
+                    "skipMode" => skipping,
+                    "autoMode" => autoMode,
+                    "activeLockCount" => global.__okmKrkrLocks.count,
+                    "uptimeMs" => System.getTickCount() - global.__okmKrkrStartTick
+                ];
+            } else if (method == "store.list") {
+                var scope = params["scope"] !== void ? params["scope"] : "f";
+                var query = params["query"] !== void ? ((string)params["query"]).toLowerCase() : "";
+                var valueFilter = params["valueFilter"] !== void ? __okmTrim(params["valueFilter"]).toLowerCase() : "";
+                var offset = params["offset"] !== void ? +params["offset"] : 0;
+                var limit = params["limit"] !== void ? +params["limit"] : 200;
+                var box = __okmKrkrGetScope(scope);
+                var entries = [];
+                if (box !== void && box !== null) {
+                    var keys = __okmDictKeys(box);
+                    keys.sort();
+                    for (var i = 0; i < keys.count; i++) {
+                        var k = (string)keys[i];
+                        if (scope == "global" && k.indexOf("__okm") == 0) continue;
+                        if (query != "" && k.toLowerCase().indexOf(query) == -1) continue;
+                        try {
+                            var v = box[k];
+                            var vt = typeof v;
+                            if (vt == "Function" || vt == "Property") continue;
+                            var prev = __okmKrkrPreview(v);
+                            if (valueFilter != "" && ((string)prev).toLowerCase().indexOf(valueFilter) == -1) continue;
+                            entries.add(%["key" => k, "value" => prev, "type" => __okmKrkrTypeName(v)]);
+                        } catch (e) {
+                            continue;
+                        }
+                    }
+                }
+                var sliced = [];
+                for (var j = offset; j < entries.count && sliced.count < limit; j++) {
+                    sliced.add(entries[j]);
+                }
+                res = %["scope" => scope, "total" => entries.count, "entries" => sliced];
+            } else if (method == "store.set") {
+                var scope = params["scope"] !== void ? params["scope"] : "f";
+                var key = params["key"];
+                var box = __okmKrkrGetScope(scope);
+                if (box === void || box === null || key === void || key == "") {
+                    return __okmJsonEncode(%["ok" => 0, "code" => -32000, "message" => "invalid scope or key"]);
+                }
+                var parsed = __okmKrkrParseInput(params["value"], params["valueType"]);
+                box[key] = parsed;
+                if (scope == "sf" && typeof global.kag != "undefined" && global.kag !== null) {
+                    try { global.kag.saveSystemVariables(); } catch (e) {}
+                }
+                res = %["ok" => 1, "scope" => scope, "key" => key, "value" => __okmKrkrPreview(parsed)];
+            } else if (method == "store.delete") {
+                var scope = params["scope"] !== void ? params["scope"] : "f";
+                var key = params["key"];
+                var box = __okmKrkrGetScope(scope);
+                if (box !== void && box !== null && key !== void && key != "") {
+                    delete box[key];
+                }
+                res = %["ok" => 1, "scope" => scope, "key" => key];
+            } else if (method == "adv.control") {
+                var action = params["action"];
+                var kag = typeof global.kag != "undefined" ? global.kag : void;
+                if (kag === void || kag === null) {
+                    return __okmJsonEncode(%["ok" => 0, "code" => -32000, "message" => "kag object not found"]);
+                }
+                if (action == "jump") {
+                    kag.process(params["storage"], params["target"]);
+                } else if (action == "call") {
+                    kag.callExtraConductor(params["storage"], params["target"]);
+                } else if (action == "toggleSkip") {
+                    if (kag.skipMode > 0) kag.cancelSkip(); else kag.skipToStop();
+                } else if (action == "toggleAuto") {
+                    if (kag.autoMode) kag.cancelAutoMode(); else kag.enterAutoMode();
+                } else if (action == "quicksave") {
+                    kag.saveBookMark(0);
+                } else if (action == "quickload") {
+                    kag.loadBookMark(0);
+                } else if (action == "clearMessage") {
+                    kag.clearMessageLayers(true);
+                }
+                res = %["ok" => 1, "action" => action];
+            } else if (method == "script.eval") {
+                var code = (string)params["code"];
+                var evalOut = Scripts.eval(code);
+                res = %["ok" => 1, "result" => __okmKrkrPreview(evalOut), "resultType" => __okmKrkrTypeName(evalOut)];
+            } else if (method == "lock.list") {
+                res = global.__okmKrkrLocks;
+            } else if (method == "lock.set") {
+                var rule = params["rule"];
+                if (rule === void || rule["id"] === void) {
+                    return __okmJsonEncode(%["ok" => 0, "code" => -32602, "message" => "missing rule.id"]);
+                }
+                var replaced = false;
+                for (var i = 0; i < global.__okmKrkrLocks.count; i++) {
+                    if (global.__okmKrkrLocks[i]["id"] == rule["id"]) {
+                        global.__okmKrkrLocks[i] = rule;
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced) global.__okmKrkrLocks.add(rule);
+                global.__okmKrkrTickLocks();
+                res = rule;
+            } else if (method == "lock.remove") {
+                var rid = params["id"];
+                var next = [];
+                for (var i = 0; i < global.__okmKrkrLocks.count; i++) {
+                    if (global.__okmKrkrLocks[i]["id"] != rid) next.add(global.__okmKrkrLocks[i]);
+                }
+                global.__okmKrkrLocks = next;
+                res = %["removed" => 1];
+            } else {
+                return __okmJsonEncode(%["ok" => 0, "code" => -32601, "message" => "Method not found: " + method]);
+            }
+
+            return __okmJsonEncode(%["ok" => 1, "result" => res]);
+        } catch (e) {
+            return __okmJsonEncode(%["ok" => 0, "code" => -32000, "message" => (string)e.message]);
+        }
+    };
+}

@@ -23,11 +23,14 @@ jobs:
         with:
           version: 10
 
-      - name: Build frontend and run MV/MZ agent tests
+      - name: Build frontend and run agent tests
         run: |
           pnpm --dir frontend install --frozen-lockfile
           pnpm --dir frontend run build
           node agents/mvmz/mvmz-agent.test.mjs
+          node agents/tyrano/tyrano-agent.test.mjs
+          node agents/srpg/srpg-agent.test.mjs
+          python agents/renpy/renpy_agent.test.py
 
       - name: Setup MSVC x64 environment
         uses: ilammy/msvc-dev-cmd@v1

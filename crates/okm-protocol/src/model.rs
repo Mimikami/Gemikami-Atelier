@@ -185,6 +185,14 @@ pub mod capability {
     pub const COMMON_EVENTS: &str = "commonEvents";
     pub const SCRIPTS_CUSTOM: &str = "scripts.custom";
     pub const MEMORY_SCAN: &str = "memory.scan";
+
+    // Phase 2 Engine-Specific & ADV Capabilities
+    pub const RENPY_PANEL: &str = "renpy.panel";
+    pub const TYRANO_PANEL: &str = "tyrano.panel";
+    pub const KRKR_PANEL: &str = "krkr.panel";
+    pub const SRPG_PANEL: &str = "srpg.panel";
+    pub const STORE_KV: &str = "store.kv";
+    pub const ADV_CONTROL: &str = "adv.control";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,6 +315,8 @@ pub enum LockTargetKind {
     Variable,
     Switch,
     WolfCell,
+    StoreKey,
+    SrpgUnitStat,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

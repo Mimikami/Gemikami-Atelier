@@ -40,6 +40,36 @@ fn has_shift_jis_kana(bytes: &[u8]) -> bool {
     false
 }
 
+/// Heuristic check for UTF-16LE encoded Japanese kana code units.
+fn has_utf16le_kana(bytes: &[u8]) -> bool {
+    let start = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        2
+    } else {
+        0
+    };
+    let mut i = start;
+    while i + 1 < bytes.len() {
+        let u = u16::from_le_bytes([bytes[i], bytes[i + 1]]) as u32;
+        if (0x3040..=0x309F).contains(&u)
+            || (0x30A0..=0x30FF).contains(&u)
+            || (0xFF65..=0xFF9F).contains(&u)
+        {
+            return true;
+        }
+        i += 2;
+    }
+    false
+}
+
+fn bytes_have_jp_kana(bytes: &[u8]) -> bool {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        if has_kana(text) {
+            return true;
+        }
+    }
+    has_utf16le_kana(bytes) || has_shift_jis_kana(bytes)
+}
+
 /// Detects whether a game appears to be an original Japanese-locale game.
 pub fn is_japanese_game(work_dir: &Path, title: &str, engine_id: EngineId) -> bool {
     if engine_id == EngineId::RmMvmz {
@@ -68,12 +98,54 @@ pub fn is_japanese_game(work_dir: &Path, title: &str, engine_id: EngineId) -> bo
     if engine_id == EngineId::RmRgss {
         let ini_path = work_dir.join("Game.ini");
         if let Ok(bytes) = fs::read(&ini_path) {
-            if let Ok(text) = std::str::from_utf8(&bytes) {
-                if has_kana(text) {
+            if bytes_have_jp_kana(&bytes) {
+                return true;
+            }
+        }
+    }
+
+    if engine_id == EngineId::Krkr {
+        for rel in [
+            "Config.tjs",
+            "data/Config.tjs",
+            "data/startup.tjs",
+            "data/system/Config.tjs",
+        ] {
+            if let Ok(bytes) = fs::read(work_dir.join(rel)) {
+                if bytes_have_jp_kana(&bytes) {
                     return true;
                 }
-            } else if has_shift_jis_kana(&bytes) {
+            }
+        }
+        if let Ok(entries) = fs::read_dir(work_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()).map(|e| e.eq_ignore_ascii_case("cf")).unwrap_or(false) {
+                    if let Ok(bytes) = fs::read(&p) {
+                        if bytes_have_jp_kana(&bytes) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if engine_id == EngineId::SrpgStudio {
+        if let Ok(bytes) = fs::read(work_dir.join("game.ini")) {
+            if bytes_have_jp_kana(&bytes) {
                 return true;
+            }
+        }
+        for sub in ["Script", "Plugin"] {
+            if let Ok(entries) = fs::read_dir(work_dir.join(sub)) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if has_kana(name) {
+                            return true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -193,6 +265,34 @@ mod tests {
             &dir.0,
             "Game",
             EngineId::RmRgss
+        ));
+    }
+
+    #[test]
+    fn detects_krkr_utf16le_and_srpg_shift_jis() {
+        let krkr_dir = TempDir::new("locale_krkr");
+        fs::create_dir_all(krkr_dir.0.join("data")).unwrap();
+        let mut utf16 = vec![0xFFu8, 0xFEu8];
+        for ch in ";title = \"あいうえお\";".encode_utf16() {
+            utf16.extend_from_slice(&ch.to_le_bytes());
+        }
+        fs::write(krkr_dir.0.join("data/Config.tjs"), utf16).unwrap();
+        assert!(should_enable_jp_locale(
+            LocaleMode::Auto,
+            &krkr_dir.0,
+            "Game",
+            EngineId::Krkr
+        ));
+
+        let srpg_dir = TempDir::new("locale_srpg");
+        let mut ini = b"[Game]\r\nTitle=".to_vec();
+        ini.extend_from_slice(&[0x82, 0xA0, 0x82, 0xA2]);
+        fs::write(srpg_dir.0.join("game.ini"), ini).unwrap();
+        assert!(should_enable_jp_locale(
+            LocaleMode::Auto,
+            &srpg_dir.0,
+            "Game",
+            EngineId::SrpgStudio
         ));
     }
 }

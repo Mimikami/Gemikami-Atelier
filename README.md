@@ -22,15 +22,19 @@
 
 ---
 
-## v0.1.0 核心特性
+## v0.2.0 核心特性
 
-### 1. 已支持引擎
+### 1. 已支持引擎（7 大引擎全量适配）
 - **RPG Maker MV / MZ（`rm-mvmz`）**：支持 OEP 挂起文件重定向拦截 `main.js` 与 CDP 注入双通道，即开即用。
 - **RPG Maker XP / VX / VX Ace（`rm-rgss`）**：自研无依赖 Rust Hook（`okm_hook_rgss`）+ Ruby 1.8/1.9/3.x 桥接，兼容 `.vxdata` 加壳官方 `RGSS301.dll`。
 - **WOLF RPG Editor（`wolf-rpg` 2.x / 3.x）**：基于外部 JSON AOB 特征码直连原版进程识别静态数据库（SysDB / UserDB / CDataBase / CommonVars），并支持首次启动自动下载官方纯净运行时与可选存档隔离（`Save_Gemikami/`）。
+- **TyranoScript / Electron（`tyrano-webshell`）**：支持自动拉起 CDP 调试端口（Keep-Alive HTTP + WebSocket）并注入 Tyrano 控制台，读取/修改 `f` / `sf` / `tf` 变量、跳转剧本标签、全屏/跳过控制与动态对象下钻修改。
+- **Ren'Py（`renpy` 7.x / 8.x）**：原生 Python C API Hook（`okm_renpy_hook`），自动兼容 Python 2.7（UCS2/UCS4）与 Python 3.x，支持 `renpy.store` 深度嵌套对象下钻浏览、数值修改、数值锁定、快捷回滚/快进与 Python 求值台。
+- **KiriKiri 2 / KiriKiri Z（`krkr`）**：原生 TJS2 `iTVPFunctionExporter` 桥接（`okm_krkr_hook`），支持 `f` / `sf` / `tf` / `global`（含 `kag.flags` / `sflags` / `tflags`）变量读写、锁定、`adv.control`（快进/自动/快速存档读档/剧本标签跳转）与 TJS2 求值台。
+- **SRPG Studio（`srpg-studio`）**：原生 `IActiveScript` JScript/COM 桥接（`okm_srpg_hook`），支持全局开关/变量、金钱与奖励点数、当前队伍/角色全属性与成长率编辑、安全处理标题画面空列表以及 JScript 求值台。
 
-### 2. 内置纯日区兼容层（Built-in JP Locale）
-- 自动识别纯日区 Shift-JIS / CP932 游戏（支持 `Game.ini` 日文字符检测与模式覆盖），在进程启动早期注入 CP932 / `ja-JP (0x0411)` / 字体与窗口标题兼容 Hook，无需额外系统转区即可解决乱码与闪退；同时保留可选外部 `LEProc.exe` 回退。
+### 2. 内置纯日区兼容层（Built-in JP Locale，28 项核心 Hook）
+- 自动识别纯日区 Shift-JIS / CP932 游戏（支持 `Game.ini` 日文字符检测与模式覆盖），在 `DllMain` 同步打入主程序早期 IAT 补丁并挂载 28 项 MinHook 钩子（涵盖 `GetACP`/`LCID`/`MultiByteToWideChar`/`WideCharToMultiByte`、`ntdll!Rtl*`/`NtQueryDefaultLocale`/`NtQueryDefaultUILanguage`、`GetCommandLineA`/`GetModuleFileNameA`/`CreateFileA`/`FindFirstFileA` 及 `DefWindowProcA`/`SetWindowTextA`/`MessageBoxA`），采用动态 Win32 `TlsAlloc` 避免多线程空指针闪退，无需额外系统转区即可解决乱码与闪退；同时保留可选外部 `LEProc.exe` 回退。
 
 ### 3. 修改工作台功能（按引擎能力动态显示）
 - **主页控制**：货币（所持金）修改、无敌模式（HP/MP/TP 锁上限或自定义值）、不遇敌、穿墙、移速/游戏倍速、自动保存/手动备份存档、快速跳转场景（菜单/状态/读档/标题等）、清图/清事件/恢复卡死。
@@ -46,7 +50,7 @@
 ## 快速上手
 
 ### 方式一：直接下载便携版（推荐）
-1. 前往 [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases) 下载最新 `Gemikami-Atelier-v0.1.0-windows-x64.zip`。
+1. 前往 [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases) 下载最新 `Gemikami-Atelier-v0.2.0-windows-x64.zip`。
 2. 解压至任意目录（**请勿放在需要管理员权限的受保护系统目录**）。
 3. 运行 `gemikami-atelier.exe`，点击 **选择游戏 (.exe)** 或直接将游戏的 `Game.exe` / `GamePro.exe` 拖入窗口，点击 **启动并注入** 即可。
 
@@ -69,9 +73,12 @@ cargo build -p okm-hook-runtime --release
 cmake -S native -B native/build-x64 -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
 cmake --build native/build-x64
 
-# 3. 运行工作区测试与 MV/MZ Agent 端到端测试
+# 3. 运行工作区测试与各引擎 Agent 端到端测试
 cargo test --workspace
 node agents/mvmz/mvmz-agent.test.mjs
+node agents/tyrano/tyrano-agent.test.mjs
+node agents/srpg/srpg-agent.test.mjs
+python agents/renpy/renpy_agent.test.py
 
 # 4. 构建桌面端主程序与 RGSS Hook
 cargo build -p gemikami-atelier -p okm-injector -p okm-hook-rgss --release

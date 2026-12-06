@@ -16,3 +16,5 @@ native/build-*
 .env*
 data/
 runtimes/
+__pycache__/
+*.pyc

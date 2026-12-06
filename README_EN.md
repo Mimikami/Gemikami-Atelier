@@ -22,15 +22,19 @@
 
 ---
 
-## v0.1.0 Key Features
+## v0.2.0 Key Features
 
-### 1. Supported Engines
+### 1. Supported Engines (7 Engines)
 - **RPG Maker MV / MZ (`rm-mvmz`)**: Dual-channel injection via OEP-suspended `main.js` redirection and CDP attach.
 - **RPG Maker XP / VX / VX Ace (`rm-rgss`)**: Dependency-free Rust hook (`okm_hook_rgss`) + Ruby 1.8/1.9/3.x bridge, compatible with packed official `RGSS301.dll` (`.vxdata`).
 - **WOLF RPG Editor (`wolf-rpg` 2.x / 3.x)**: External JSON AOB pattern matching to attach directly to original executables (`SysDB`, `UserDB`, `CDataBase`, `CommonVars`), plus optional official runtime auto-download and save isolation (`Save_Gemikami/`).
+- **TyranoScript / Electron (`tyrano-webshell`)**: Automatic CDP debug attach (Keep-Alive HTTP + WebSocket) with `f` / `sf` / `tf` variable editing, scenario label jumping, skip/auto controls, and nested object drill-down.
+- **Ren'Py (`renpy` 7.x / 8.x)**: Native Python C API hook (`okm_renpy_hook`) supporting both Python 2.7 (UCS2/UCS4) and Python 3.x, nested `renpy.store` inspection, value editing/locking, rollback/skip controls, and Python eval console.
+- **KiriKiri 2 / KiriKiri Z (`krkr`)**: Native TJS2 `iTVPFunctionExporter` bridge (`okm_krkr_hook`) with runtime ABI calibration, `f` / `sf` / `tf` / `global` (`kag.flags`/`sflags`/`tflags`) editing & locking, `adv.control`, and TJS2 eval console.
+- **SRPG Studio (`srpg-studio`)**: Native `IActiveScript` JScript/COM bridge (`okm_srpg_hook`) for global switches/variables, currency/bonus points, unit stats & growth rates, safe title-screen handling, and JScript eval console.
 
-### 2. Built-in Japanese Locale Layer
-- Automatically detects Shift-JIS / CP932 Japanese games (including `Game.ini` inspection) and hooks CP932 / `ja-JP (0x0411)` / font / window title APIs early at startup to prevent mojibake and crashes without external locale tools, with optional `LEProc.exe` fallback.
+### 2. Built-in Japanese Locale Layer (28 Hooks)
+- Automatically detects Shift-JIS / CP932 Japanese games (including `Game.ini` inspection), applies synchronous early EXE IAT patches in `DllMain` plus 28 MinHook detours (`GetACP`/`LCID`/`MultiByteToWideChar`/`WideCharToMultiByte`, `ntdll!Rtl*`/`NtQueryDefaultLocale`/`NtQueryDefaultUILanguage`, `GetCommandLineA`/`GetModuleFileNameA`/`CreateFileA`/`FindFirstFileA`, and `DefWindowProcA`/`SetWindowTextA`/`MessageBoxA`) backed by dynamic Win32 `TlsAlloc` to prevent mojibake and crashes without external locale tools, with optional `LEProc.exe` fallback.
 
 ### 3. Capability-Gated Workbench
 - **Overview & Battle**: Currency editing, God Mode (HP/MP/TP max or custom lock), No Encounter, Noclip (`through`), move/game speed multiplier, quick scene jump, recovery actions, and one-click battle win/escape/lose.
@@ -45,7 +49,7 @@
 ## Quick Start
 
 ### Option 1: Portable Release (Recommended)
-1. Download `Gemikami-Atelier-v0.1.0-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
+1. Download `Gemikami-Atelier-v0.2.0-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
 2. Extract to a writable folder.
 3. Launch `gemikami-atelier.exe`, click **Select Game (.exe)** or drag & drop `Game.exe` / `GamePro.exe`, then click **Launch & Inject**.
 
@@ -68,9 +72,12 @@ cargo build -p okm-hook-runtime --release
 cmake -S native -B native/build-x64 -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
 cmake --build native/build-x64
 
-# 3. Run workspace & MV/MZ Agent tests
+# 3. Run workspace & engine agent tests
 cargo test --workspace
 node agents/mvmz/mvmz-agent.test.mjs
+node agents/tyrano/tyrano-agent.test.mjs
+node agents/srpg/srpg-agent.test.mjs
+python agents/renpy/renpy_agent.test.py
 
 # 4. Build desktop host & RGSS hook
 cargo build -p gemikami-atelier -p okm-injector -p okm-hook-rgss --release

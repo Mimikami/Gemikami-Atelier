@@ -61,7 +61,7 @@ const locales: { code: SupportedLocale; label: string }[] = [
             {{ t("app.name") }}
           </div>
           <div class="text-[11px] text-slate-400">
-            v{{ store.appInfo?.version ?? "0.1.0" }} · GPL-3.0
+            v{{ store.appInfo?.version ?? "0.2.0" }} · GPL-3.0
           </div>
         </div>
       </div>

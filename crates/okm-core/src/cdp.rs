@@ -44,28 +44,109 @@ pub fn build_mvmz_injection_script(agent_js: &str, boot_config: &BootConfig) -> 
     ))
 }
 
-async fn http_get_json(port: u16, path: &str) -> Result<Value, CoreError> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
-    let req = format!(
-        "GET {path} HTTP/1.1\r\n\
-         Host: 127.0.0.1:{port}\r\n\
-         Accept: application/json\r\n\
-         Connection: close\r\n\r\n"
-    );
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
+pub fn build_tyrano_injection_script(agent_js: &str, boot_config: &BootConfig) -> Result<String, CoreError> {
+    let cfg_json = serde_json::to_string(boot_config)?;
+    Ok(format!(
+        "window.__OKM_BOOT_CONFIG__ = {cfg_json};\n{agent_js}\nif (typeof window.__OKM_START_TYRANO__ === 'function' && !window.__OKM_TYRANO_STARTED__) {{ window.__OKM_TYRANO_STARTED__ = true; window.__OKM_START_TYRANO__(window.__OKM_BOOT_CONFIG__); }}\n"
+    ))
+}
 
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await?;
-    let text = String::from_utf8_lossy(&raw);
-    let Some((_, body)) = text.split_once("\r\n\r\n") else {
-        return Err(CoreError::InvalidConfig("invalid HTTP response from CDP".into()));
-    };
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::InvalidConfig("empty HTTP body from CDP".into()));
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < raw.len() {
+        let line_end = raw[i..].windows(2).position(|w| w == b"\r\n")?;
+        let size_str = std::str::from_utf8(&raw[i..i + line_end]).ok()?.trim();
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
+        i += line_end + 2;
+        if chunk_len == 0 {
+            return Some(out);
+        }
+        if i + chunk_len + 2 > raw.len() {
+            return None;
+        }
+        out.extend_from_slice(&raw[i..i + chunk_len]);
+        i += chunk_len + 2;
     }
-    Ok(serde_json::from_str(trimmed)?)
+    None
+}
+
+async fn http_get_json(port: u16, path: &str) -> Result<Value, CoreError> {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Accept: application/json\r\n\
+             Connection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await?;
+
+        let mut hdr_buf = Vec::with_capacity(1024);
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream.read(&mut byte).await?;
+            if n == 0 {
+                break;
+            }
+            hdr_buf.push(byte[0]);
+            if hdr_buf.ends_with(b"\r\n\r\n") || hdr_buf.len() > 32768 {
+                break;
+            }
+        }
+        if !hdr_buf.ends_with(b"\r\n\r\n") {
+            return Err(CoreError::InvalidConfig("invalid HTTP response from CDP".into()));
+        }
+
+        let hdr_text = String::from_utf8_lossy(&hdr_buf);
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        for line in hdr_text.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse::<usize>().ok();
+                } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+
+        let body_bytes = if let Some(len) = content_length {
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).await?;
+            body
+        } else if is_chunked {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 2048];
+            loop {
+                let n = stream.read(&mut chunk).await?;
+                if n == 0 {
+                    break decode_chunked_body(&raw).unwrap_or(raw);
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(decoded) = decode_chunked_body(&raw) {
+                    break decoded;
+                }
+            }
+        } else {
+            let mut body = Vec::new();
+            stream.read_to_end(&mut body).await?;
+            body
+        };
+
+        let body_str = String::from_utf8_lossy(&body_bytes);
+        let trimmed = body_str.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidConfig("empty HTTP body from CDP".into()));
+        }
+        Ok(serde_json::from_str(trimmed)?)
+    })
+    .await
+    .map_err(|_| CoreError::Timeout(format!("CDP HTTP GET {path} timed out")))?
 }
 
 pub async fn discover_cdp_target(port: u16) -> Result<Option<CdpTarget>, CoreError> {
@@ -74,14 +155,17 @@ pub async fn discover_cdp_target(port: u16) -> Result<Option<CdpTarget>, CoreErr
         Err(_) => http_get_json(port, "/json").await?,
     };
     let targets: Vec<CdpTarget> = serde_json::from_value(val)?;
+    let is_valid = |t: &CdpTarget| {
+        !t.web_socket_debugger_url.is_empty()
+            && (t.target_type == "page" || t.target_type == "webview" || t.target_type.is_empty())
+            && !t.url.starts_with("devtools://")
+            && !t.url.contains("_generated_background_page")
+    };
     let chosen = targets
-        .into_iter()
-        .find(|t| {
-            !t.web_socket_debugger_url.is_empty()
-                && (t.target_type == "page" || t.target_type == "webview" || t.target_type.is_empty())
-                && !t.url.starts_with("devtools://")
-                && !t.url.contains("_generated_background_page")
-        });
+        .iter()
+        .find(|t| is_valid(t) && t.url != "about:blank")
+        .or_else(|| targets.iter().find(|t| is_valid(t)))
+        .cloned();
     Ok(chosen)
 }
 
@@ -91,9 +175,23 @@ pub async fn wait_and_inject_cdp(
     timeout: Duration,
 ) -> Result<CdpInjectReport, CoreError> {
     let start = Instant::now();
-    let target = loop {
-        if let Ok(Some(t)) = discover_cdp_target(port).await {
-            break t;
+    loop {
+        if let Ok(Some(target)) = discover_cdp_target(port).await {
+            match inject_into_ws_url(&target.web_socket_debugger_url, script).await {
+                Ok(()) => {
+                    return Ok(CdpInjectReport {
+                        cdp_port: port,
+                        target_title: target.title,
+                        target_url: target.url,
+                    });
+                }
+                Err(e) if start.elapsed() < timeout => {
+                    let _ = e;
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
         if start.elapsed() >= timeout {
             return Err(CoreError::Timeout(format!(
@@ -102,14 +200,7 @@ pub async fn wait_and_inject_cdp(
             )));
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-    };
-
-    inject_into_ws_url(&target.web_socket_debugger_url, script).await?;
-    Ok(CdpInjectReport {
-        cdp_port: port,
-        target_title: target.title,
-        target_url: target.url,
-    })
+    }
 }
 
 async fn inject_into_ws_url(ws_url: &str, script: &str) -> Result<(), CoreError> {

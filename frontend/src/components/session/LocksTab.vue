@@ -52,6 +52,13 @@ async function loadPreset() {
   await load();
   presetMsg.value = `已读取并应用 ${loaded.length} 条锁定规则`;
 }
+function formatLockTarget(l: LockRule): string {
+  const tp = l.targetPath || {};
+  if (l.targetKind === "storeKey") return `${tp.scope ?? "store"}.${tp.key ?? ""}`;
+  if (l.targetKind === "srpgUnitStat") return `Unit #${tp.unitId ?? "?"} · ${tp.stat ?? ""}`;
+  if (l.targetKind === "wolfCell") return `${tp.dbKind ?? ""}[${tp.typeIndex ?? 0}][${tp.dataIndex ?? 0}][${tp.fieldIndex ?? 0}]`;
+  return l.targetKind;
+}
 </script>
 
 <template>
@@ -86,7 +93,7 @@ async function loadPreset() {
         <tbody class="divide-y divide-slate-800/60">
           <tr v-for="l in locks" :key="l.id">
             <td class="px-3 py-2 font-mono text-slate-300">{{ l.id }}</td>
-            <td class="px-3 py-2 font-mono text-slate-400">{{ l.targetKind }}</td>
+            <td class="px-3 py-2 font-mono text-slate-400">{{ formatLockTarget(l) }}</td>
             <td class="px-3 py-2">
               <span class="rounded bg-amber-500/15 px-2 py-0.5 text-amber-300">{{ l.mode }}</span>
             </td>

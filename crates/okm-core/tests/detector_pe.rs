@@ -150,9 +150,40 @@ fn detector_identifies_phase1_and_multi_engines() {
 
     let renpy_dir = TempDir::new("renpy");
     fs::create_dir_all(renpy_dir.path().join("renpy")).unwrap();
+    fs::create_dir_all(renpy_dir.path().join("lib/py3-windows-x86_64")).unwrap();
     let renpy_exe = renpy_dir.path().join("Story.exe");
     fs::write(&renpy_exe, build_synthetic_pe(true, ".text", false, &[])).unwrap();
-    assert_eq!(detect_game(&renpy_exe).unwrap().engine_id, EngineId::Renpy);
+    let renpy_rep = detect_game(&renpy_exe).unwrap();
+    assert_eq!(renpy_rep.engine_id, EngineId::Renpy);
+    assert_eq!(renpy_rep.engine_detail.as_deref(), Some("Ren'Py 8 (Python 3)"));
+
+    // TyranoScript
+    let tyrano_dir = TempDir::new("tyrano");
+    fs::create_dir_all(tyrano_dir.path().join("tyrano")).unwrap();
+    let tyrano_exe = tyrano_dir.path().join("Game.exe");
+    fs::write(&tyrano_exe, build_synthetic_pe(true, ".text", false, &[])).unwrap();
+    let tyrano_rep = detect_game(&tyrano_exe).unwrap();
+    assert_eq!(tyrano_rep.engine_id, EngineId::TyranoWebshell);
+    assert_eq!(tyrano_rep.engine_detail.as_deref(), Some("TyranoScript / TyranoBuilder"));
+
+    // KiriKiri Z
+    let krkr_dir = TempDir::new("krkrz");
+    fs::write(krkr_dir.path().join("data.xp3"), b"XP3").unwrap();
+    fs::create_dir_all(krkr_dir.path().join("plugin64")).unwrap();
+    let krkr_exe = krkr_dir.path().join("krkrz.exe");
+    fs::write(&krkr_exe, build_synthetic_pe(true, ".text", false, &[])).unwrap();
+    let krkr_rep = detect_game(&krkr_exe).unwrap();
+    assert_eq!(krkr_rep.engine_id, EngineId::Krkr);
+    assert_eq!(krkr_rep.engine_detail.as_deref(), Some("KiriKiri Z"));
+
+    // SRPG Studio
+    let srpg_dir = TempDir::new("srpg");
+    fs::write(srpg_dir.path().join("data.dts"), b"SRPG").unwrap();
+    let srpg_exe = srpg_dir.path().join("game.exe");
+    fs::write(&srpg_exe, build_synthetic_pe(false, ".text", false, &[])).unwrap();
+    let srpg_rep = detect_game(&srpg_exe).unwrap();
+    assert_eq!(srpg_rep.engine_id, EngineId::SrpgStudio);
+    assert_eq!(srpg_rep.engine_detail.as_deref(), Some("SRPG Studio"));
 
     // 6. RGSS VXAce with Shift-JIS Game.ini + System/RGSS301.dll + Game.rgss3a
     let sjis_dir = TempDir::new("rgss_sjis");

@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "gemikami-atelier"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "okm-core",
  "okm-injector",
@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "okm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.21.7",
  "dirs",
@@ -2171,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "okm-hook-rgss"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "okm-hook-runtime",
  "okm-protocol",
@@ -2182,7 +2182,7 @@ dependencies = [
 
 [[package]]
 name = "okm-hook-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "okm-protocol",
  "serde",
@@ -2193,7 +2193,7 @@ dependencies = [
 
 [[package]]
 name = "okm-injector"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "okm-core",
  "okm-hook-runtime",
@@ -2207,7 +2207,7 @@ dependencies = [
 
 [[package]]
 name = "okm-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2216,7 +2216,7 @@ dependencies = [
 
 [[package]]
 name = "okm-proxy-dll"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

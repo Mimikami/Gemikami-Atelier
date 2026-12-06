@@ -207,7 +207,17 @@ export interface EnemyUnit {
 
 export interface LockRule {
   id: string;
-  targetKind: "currency" | "actorStat" | "variable" | "switch" | "wolfCell" | "item" | "weapon" | "armor";
+  targetKind:
+    | "currency"
+    | "actorStat"
+    | "variable"
+    | "switch"
+    | "wolfCell"
+    | "storeKey"
+    | "srpgUnitStat"
+    | "item"
+    | "weapon"
+    | "armor";
   targetPath: Record<string, string | number>;
   mode: "exact" | "min" | "max";
   value: number | boolean | string;
@@ -254,7 +264,7 @@ function isTauriEnv(): boolean {
 
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriEnv()) {
-    return { name: "Gemikami Atelier", version: "0.1.0-preview", license: "GPL-3.0-only", arch: "browser" };
+    return { name: "Gemikami Atelier", version: "0.2.0-preview", license: "GPL-3.0-only", arch: "browser" };
   }
   return invoke<AppInfo>("get_app_info");
 }

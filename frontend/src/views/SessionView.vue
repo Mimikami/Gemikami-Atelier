@@ -12,6 +12,10 @@ import MapEventsTab from "../components/session/MapEventsTab.vue";
 import CommonEventsTab from "../components/session/CommonEventsTab.vue";
 import DataInspectorTab from "../components/session/DataInspectorTab.vue";
 import WolfDbTab from "../components/session/WolfDbTab.vue";
+import RenpyTab from "../components/session/RenpyTab.vue";
+import TyranoTab from "../components/session/TyranoTab.vue";
+import KrkrTab from "../components/session/KrkrTab.vue";
+import SrpgTab from "../components/session/SrpgTab.vue";
 import LocksTab from "../components/session/LocksTab.vue";
 
 const { t } = useI18n();
@@ -19,7 +23,19 @@ const store = useAppStore();
 const showLogs = ref(false);
 
 const activeSubTab = ref<
-  "overview" | "inventory" | "switches" | "actors" | "map" | "commonEvents" | "dataInspector" | "wolfDb" | "locks"
+  | "overview"
+  | "inventory"
+  | "switches"
+  | "actors"
+  | "map"
+  | "commonEvents"
+  | "dataInspector"
+  | "wolfDb"
+  | "renpy"
+  | "tyrano"
+  | "krkr"
+  | "srpg"
+  | "locks"
 >("overview");
 
 onMounted(() => {
@@ -36,9 +52,12 @@ watch(
   () => [currentSession.value?.sessionId, currentSession.value?.ready?.engineId] as const,
   ([sid, engineId], oldVal) => {
     if (!sid || sid === oldVal?.[0]) return;
-    if (engineId === "wolf-rpg") {
-      activeSubTab.value = "wolfDb";
-    } else if (activeSubTab.value === "wolfDb") {
+    if (engineId === "wolf-rpg") activeSubTab.value = "wolfDb";
+    else if (engineId === "renpy") activeSubTab.value = "renpy";
+    else if (engineId === "tyrano-webshell") activeSubTab.value = "tyrano";
+    else if (engineId === "krkr") activeSubTab.value = "krkr";
+    else if (engineId === "srpg-studio") activeSubTab.value = "srpg";
+    else if (["wolfDb", "renpy", "tyrano", "krkr", "srpg"].includes(activeSubTab.value)) {
       activeSubTab.value = "overview";
     }
   },
@@ -51,22 +70,28 @@ const capabilities = computed(() => currentSession.value?.ready?.capabilities ??
 
 const visibleTabs = computed(() => {
   const caps = capabilities.value;
+  const isSrpg = caps.includes("srpg.panel");
   const list: { id: typeof activeSubTab.value; key: string; show: boolean }[] = [
+    { id: "renpy", key: "session.tabs.renpy", show: caps.includes("renpy.panel") },
+    { id: "tyrano", key: "session.tabs.tyrano", show: caps.includes("tyrano.panel") },
+    { id: "krkr", key: "session.tabs.krkr", show: caps.includes("krkr.panel") },
+    { id: "srpg", key: "session.tabs.srpg", show: isSrpg },
     {
       id: "overview",
       key: "session.tabs.overview",
       show:
-        caps.includes("currency") ||
-        caps.includes("battle.godMode") ||
-        caps.includes("battle.control"),
+        !isSrpg &&
+        (caps.includes("currency") ||
+          caps.includes("battle.godMode") ||
+          caps.includes("battle.control")),
     },
     {
       id: "inventory",
       key: "session.tabs.inventory",
-      show: caps.includes("inventory.items") || caps.includes("inventory.weapons") || caps.includes("inventory.armors"),
+      show: !isSrpg && (caps.includes("inventory.items") || caps.includes("inventory.weapons") || caps.includes("inventory.armors")),
     },
-    { id: "switches", key: "session.tabs.switches", show: caps.includes("switches") || caps.includes("variables") },
-    { id: "actors", key: "session.tabs.actors", show: caps.includes("actors.list") },
+    { id: "switches", key: "session.tabs.switches", show: !isSrpg && (caps.includes("switches") || caps.includes("variables")) },
+    { id: "actors", key: "session.tabs.actors", show: !isSrpg && caps.includes("actors.list") },
     { id: "map", key: "session.tabs.map", show: caps.includes("world.teleport") },
     { id: "commonEvents", key: "session.tabs.commonEvents", show: caps.includes("commonEvents") },
     { id: "dataInspector", key: "session.tabs.dataInspector", show: caps.includes("data.inspector") },
@@ -168,6 +193,10 @@ const formatName = (raw: string) => store.formatWithGlossary(raw);
       <CommonEventsTab v-else-if="activeSubTab === 'commonEvents'" :session-id="currentSession.sessionId" :format-name="formatName" />
       <DataInspectorTab v-else-if="activeSubTab === 'dataInspector'" :session-id="currentSession.sessionId" />
       <WolfDbTab v-else-if="activeSubTab === 'wolfDb'" :session-id="currentSession.sessionId" :capabilities="capabilities" :format-name="formatName" />
+      <RenpyTab v-else-if="activeSubTab === 'renpy'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
+      <TyranoTab v-else-if="activeSubTab === 'tyrano'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
+      <KrkrTab v-else-if="activeSubTab === 'krkr'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
+      <SrpgTab v-else-if="activeSubTab === 'srpg'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
       <LocksTab v-else-if="activeSubTab === 'locks'" :session-id="currentSession.sessionId" />
     </div>
 

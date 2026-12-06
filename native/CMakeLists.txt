@@ -43,3 +43,6 @@ target_link_libraries(okm_common INTERFACE
 
 add_subdirectory(hook-mvmz)
 add_subdirectory(hook-wolf)
+add_subdirectory(hook-renpy)
+add_subdirectory(hook-krkr)
+add_subdirectory(hook-srpg)
