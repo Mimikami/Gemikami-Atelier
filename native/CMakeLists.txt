@@ -38,6 +38,7 @@ target_link_libraries(okm_common INTERFACE
     bcrypt
     ntdll
     advapi32
+    synchronization
 )
 
 add_subdirectory(hook-mvmz)
