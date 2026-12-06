@@ -1,0 +1,158 @@
+<script setup lang="ts">
+import { onMounted, onUnmounted, ref } from "vue";
+import { useI18n } from "vue-i18n";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { Upload, FolderOpen, SlidersHorizontal, Trash2, AlertTriangle, Play } from "lucide-vue-next";
+import { useAppStore } from "../stores/app";
+import { pickGameExe, type GameEntry } from "../api/tauri";
+import GameConfigDrawer from "../components/GameConfigDrawer.vue";
+
+const { t } = useI18n();
+const store = useAppStore();
+
+const editingGame = ref<GameEntry | null>(null);
+const picking = ref(false);
+let unlistenDrag: (() => void) | null = null;
+
+onMounted(async () => {
+  if ("__TAURI_INTERNALS__" in window) {
+    unlistenDrag = await getCurrentWebview().onDragDropEvent((event) => {
+      if (event.payload.type === "drop" && event.payload.paths.length > 0) {
+        const exe = event.payload.paths.find((p) => p.toLowerCase().endsWith(".exe")) ?? event.payload.paths[0];
+        if (exe) {
+          void store.addGame(exe);
+        }
+      }
+    });
+  }
+});
+
+onUnmounted(() => {
+  if (unlistenDrag) {
+    unlistenDrag();
+  }
+});
+
+async function handlePickAndAdd() {
+  if (picking.value) return;
+  picking.value = true;
+  try {
+    const selected = await pickGameExe();
+    if (selected) {
+      await store.addGame(selected);
+    }
+  } finally {
+    picking.value = false;
+  }
+}
+</script>
+
+<template>
+  <div class="space-y-6">
+    <div>
+      <h1 class="text-xl font-semibold text-white">{{ t("library.title") }}</h1>
+      <p class="mt-1 text-sm text-slate-400">{{ t("library.subtitle") }}</p>
+    </div>
+
+    <!-- Add Game Bar + Drop Hint -->
+    <div class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-slate-700 bg-slate-900/40 p-6 text-center">
+      <button
+        type="button"
+        :disabled="picking"
+        class="inline-flex items-center justify-center gap-2 rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-500 disabled:opacity-50"
+        @click="handlePickAndAdd"
+      >
+        <FolderOpen class="h-4 w-4" />
+        {{ t("library.addBtn") }}
+      </button>
+      <div class="flex items-center gap-2 text-xs text-slate-400">
+        <Upload class="h-3.5 w-3.5 text-indigo-400" />
+        <span>{{ t("library.dropHint") }}</span>
+      </div>
+      <p v-if="store.launching" class="text-xs text-indigo-300">
+        {{ t("library.launchingHint") }}
+      </p>
+      <p v-if="store.libraryError" class="font-mono text-xs text-rose-400">
+        {{ store.libraryError }}
+      </p>
+      <p v-if="store.launchError" class="font-mono text-xs text-rose-400">
+        {{ store.launchError }}
+      </p>
+    </div>
+
+    <!-- Library Cards -->
+    <div v-if="store.library.length === 0" class="rounded-xl border border-slate-800/80 bg-slate-900/30 p-8 text-center text-sm text-slate-400">
+      {{ t("library.empty") }}
+    </div>
+
+    <div v-else class="grid grid-cols-1 gap-3 md:grid-cols-2">
+      <div
+        v-for="game in store.library"
+        :key="game.id"
+        class="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-900/60 p-4"
+      >
+        <div>
+          <div class="flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="truncate text-sm font-semibold text-white">{{ game.title }}</div>
+              <div class="mt-0.5 truncate font-mono text-[11px] text-slate-400">{{ game.exePath }}</div>
+            </div>
+            <span class="shrink-0 rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+              {{ game.is64Bit ? "x64" : "x86" }}
+            </span>
+          </div>
+
+          <div class="mt-3 flex flex-wrap gap-1.5 text-[11px]">
+            <span class="rounded bg-indigo-500/15 px-2 py-0.5 font-medium text-indigo-300 ring-1 ring-indigo-500/30">
+              {{ game.engineDetail || game.detectedEngine }}
+            </span>
+            <span class="rounded bg-slate-800 px-2 py-0.5 text-slate-300">
+              {{ game.config.launchMode }}
+            </span>
+            <span
+              v-if="game.packer !== 'none'"
+              class="flex items-center gap-1 rounded bg-amber-500/15 px-2 py-0.5 text-amber-300 ring-1 ring-amber-500/30"
+            >
+              <AlertTriangle class="h-3 w-3" />
+              {{ game.packer }}
+            </span>
+          </div>
+        </div>
+
+        <div class="mt-4 flex items-center justify-end gap-2 border-t border-slate-800/80 pt-3">
+          <button
+            type="button"
+            :disabled="store.launching"
+            class="flex items-center gap-1.5 rounded-lg bg-emerald-600/85 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+            @click="store.startGameFromLibrary(game.id)"
+          >
+            <Play class="h-3.5 w-3.5" />
+            {{ store.launching ? t("library.launching") : t("library.launch") }}
+          </button>
+          <button
+            type="button"
+            class="flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1 text-xs text-slate-200 hover:bg-slate-800"
+            @click="editingGame = game"
+          >
+            <SlidersHorizontal class="h-3.5 w-3.5" />
+            {{ t("library.configure") }}
+          </button>
+          <button
+            type="button"
+            class="flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/15"
+            @click="store.deleteGame(game.id)"
+          >
+            <Trash2 class="h-3.5 w-3.5" />
+            {{ t("library.remove") }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <GameConfigDrawer
+      v-if="editingGame"
+      :game="editingGame"
+      @close="editingGame = null"
+    />
+  </div>
+</template>

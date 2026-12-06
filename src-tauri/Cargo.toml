@@ -1,0 +1,21 @@
+[package]
+name = "gemikami-atelier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+okm-core = { path = "../crates/okm-core" }
+okm-injector = { path = "../crates/okm-injector" }
+okm-protocol = { path = "../crates/okm-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tokio.workspace = true

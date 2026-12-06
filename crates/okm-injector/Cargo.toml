@@ -1,0 +1,25 @@
+[package]
+name = "okm-injector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "okm_injector"
+path = "src/lib.rs"
+
+[[bin]]
+name = "okm-injector"
+path = "src/main.rs"
+
+[dependencies]
+okm-protocol = { path = "../okm-protocol" }
+okm-core = { path = "../okm-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+windows-sys.workspace = true
+
+[dev-dependencies]
+okm-hook-runtime = { path = "../okm-hook-runtime" }
+uuid.workspace = true

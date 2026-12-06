@@ -1,0 +1,16 @@
+[package]
+name = "okm-hook-rgss"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "okm_hook_rgss"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+okm-protocol = { path = "../okm-protocol" }
+okm-hook-runtime = { path = "../okm-hook-runtime" }
+serde.workspace = true
+serde_json.workspace = true
+windows-sys.workspace = true

@@ -1,0 +1,117 @@
+<div align="center">
+  <img src="src-tauri/icons/icon.png" width="128" alt="Gemikami Atelier" />
+  <h1>Gemikami Atelier（基米神工坊）</h1>
+  <p>面向 RPG Maker / WOLF RPG 及多引擎同人游戏的<strong>净室开源修改器框架</strong></p>
+  <p>
+    <strong>中文</strong> | <a href="README_EN.md">English</a>
+  </p>
+  <p>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" /></a>
+    <a href="https://github.com/Mimikami/Gemikami-Atelier/actions/workflows/ci.yml"><img src="https://github.com/Mimikami/Gemikami-Atelier/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <img src="https://img.shields.io/badge/Tauri-v2-24C8DB.svg" alt="Tauri v2" />
+    <img src="https://img.shields.io/badge/Rust-2021-orange.svg" alt="Rust" />
+    <img src="https://img.shields.io/badge/Vue-3-42b883.svg" alt="Vue 3" />
+  </p>
+</div>
+
+---
+
+## 项目简介
+
+**Gemikami Atelier（基米神工坊）** 是一个完全开源、净室（Clean-Room）实现的多引擎游戏运行期修改框架，基于 **Tauri v2（Rust + Vue 3）** 与 **可插拔引擎适配器（Engine Adapter）** 架构构建，原生支持 Windows x86 / x64 双架构注入，并通过 Named Pipe JSON-RPC 2.0 通信绕过系统代理与本地端口拦截。
+
+---
+
+## v0.1.0 核心特性
+
+### 1. 已支持引擎
+- **RPG Maker MV / MZ（`rm-mvmz`）**：支持 OEP 挂起文件重定向拦截 `main.js` 与 CDP 注入双通道，即开即用。
+- **RPG Maker XP / VX / VX Ace（`rm-rgss`）**：自研无依赖 Rust Hook（`okm_hook_rgss`）+ Ruby 1.8/1.9/3.x 桥接，兼容 `.vxdata` 加壳官方 `RGSS301.dll`。
+- **WOLF RPG Editor（`wolf-rpg` 2.x / 3.x）**：基于外部 JSON AOB 特征码直连原版进程识别静态数据库（SysDB / UserDB / CDataBase / CommonVars），并支持首次启动自动下载官方纯净运行时与可选存档隔离（`Save_Gemikami/`）。
+
+### 2. 内置纯日区兼容层（Built-in JP Locale）
+- 自动识别纯日区 Shift-JIS / CP932 游戏（支持 `Game.ini` 日文字符检测与模式覆盖），在进程启动早期注入 CP932 / `ja-JP (0x0411)` / 字体与窗口标题兼容 Hook，无需额外系统转区即可解决乱码与闪退；同时保留可选外部 `LEProc.exe` 回退。
+
+### 3. 修改工作台功能（按引擎能力动态显示）
+- **主页控制**：货币（所持金）修改、无敌模式（HP/MP/TP 锁上限或自定义值）、不遇敌、穿墙、移速/游戏倍速、自动保存/手动备份存档、快速跳转场景（菜单/状态/读档/标题等）、清图/清事件/恢复卡死。
+- **背包与装备**：道具 / 武器 / 防具检索、数量增减与全图鉴解锁。
+- **开关与变量**：全局开关（Switches）、全局变量（Variables）、事件独立开关（Self-Switches）批量检索与修改。
+- **角色与队伍**：HP / MP / TP、等级、经验、8 维基础属性与加值（`paramPlus`）、入队/离队、职业、状态异常、技能学习、装备槽位编辑。
+- **地图与事件 / 公共事件**：查看当前地图事件列表与指令流、点击坐标瞬移、批量切换独立开关、触发公共事件。
+- **数据浏览器与多模式锁定**：JSON 树状数据浏览、支持精确值（`exact`）/ 下限（`min`）/ 上限（`max`）数值锁定与本地锁定预设保存。
+- **辅助生态**：外部 `ManualTransFile.json` 词表双语显示（仅在修改器 UI 显示，不篡改游戏剧情）、游戏退出自动断开会话、便携目录存档备份与诊断包导出、可选局域网 WebUI 遥控。
+
+---
+
+## 快速上手
+
+### 方式一：直接下载便携版（推荐）
+1. 前往 [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases) 下载最新 `Gemikami-Atelier-v0.1.0-windows-x64.zip`。
+2. 解压至任意目录（**请勿放在需要管理员权限的受保护系统目录**）。
+3. 运行 `gemikami-atelier.exe`，点击 **选择游戏 (.exe)** 或直接将游戏的 `Game.exe` / `GamePro.exe` 拖入窗口，点击 **启动并注入** 即可。
+
+### 方式二：从源码构建（Windows x64 + x86）
+
+前置环境：
+- **Rust** `1.80+`（需安装 `x86_64-pc-windows-msvc` 与 `i686-pc-windows-msvc` 目标）
+- **Node.js** `20+` 与 **pnpm**
+- **Visual Studio 2022 Build Tools**（桌面开发 C++ 工作负载 + CMake）
+
+在 **x64 Native Tools Command Prompt for VS 2022**（或先加载 `vcvars64.bat`）中执行：
+
+```powershell
+# 1. 安装并构建前端
+pnpm --dir frontend install
+pnpm --dir frontend run build
+
+# 2. 构建统一通信运行时与 x64 原生 Hook（含 MinHook）
+cargo build -p okm-hook-runtime --release
+cmake -S native -B native/build-x64 -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
+cmake --build native/build-x64
+
+# 3. 运行工作区测试与 MV/MZ Agent 端到端测试
+cargo test --workspace
+node agents/mvmz/mvmz-agent.test.mjs
+
+# 4. 构建桌面端主程序与 RGSS Hook
+cargo build -p gemikami-atelier -p okm-injector -p okm-hook-rgss --release
+```
+
+如需构建 **x86（32 位游戏支持）** Hook 与注入器，请另开 **x86 Native Tools Command Prompt**（`vcvarsamd64_x86.bat`）：
+
+```powershell
+cargo build -p okm-hook-runtime --release --target i686-pc-windows-msvc
+cmake -S native -B native/build-x86 -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DOKM_ARCH=x86
+cmake --build native/build-x86
+cargo build -p okm-injector -p okm-proxy-dll -p okm-hook-rgss --release --target i686-pc-windows-msvc
+```
+
+---
+
+## 文档与路线图
+
+| 文档 | 内容摘要 |
+| :--- | :--- |
+| [01-architecture.md](docs/01-architecture.md) | 系统总体架构、进程与 IPC 拓扑、四模式注入流水线与 GPL-3.0 合规性 |
+| [02-protocol-spec.md](docs/02-protocol-spec.md) | Named Pipe / WebSocket 帧格式、C ABI 运行时头文件、JSON-RPC 2.0 协议全集 |
+| [03-engine-adapters.md](docs/03-engine-adapters.md) | 多引擎兼容矩阵、Phase 1 三大引擎深度适配方案与后续引擎规划 |
+| [04-ui-and-roadmap.md](docs/04-ui-and-roadmap.md) | Vue 3 前端架构、三语 i18n 与 Milestone 开发路线图 |
+
+---
+
+## 图标与第三方致谢
+
+- **应用图标形象声明**：本项目的应用图标形象改编自 **ZipZipPipe** 创作的动态 Gemini 形象，原出处链接：[https://www.bilibili.com/opus/1233069202138464289](https://www.bilibili.com/opus/1233069202138464289)。该形象仅用于本开源项目的非商业软件标识，原形象版权归原作者 **ZipZipPipe** 所有；如原作者对使用方式有任何意见，请随时通过 GitHub Issue 联系，我们将第一时间配合处理。
+- **开源依赖**：
+  - [MinHook](https://github.com/TsudaKageyu/minhook)（BSD-2-Clause）：Windows API Hooking
+  - [Tauri v2](https://tauri.app/)（MIT / Apache-2.0）：跨平台桌面宿主框架
+  - [Vue 3](https://vuejs.org/)（MIT）与 [Lucide Icons](https://lucide.dev/)（ISC）
+
+---
+
+## 开源协议与合规声明
+
+- 本项目采用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 协议开源，严禁闭源二次分发或商业倒卖。
+- 本项目坚持 **净室（Clean-Room）** 实现原则，仓库内**不包含**任何第三方闭源工具代码、游戏可执行文件或专有引擎运行时二进制文件。
+
+欢迎阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 参与贡献！

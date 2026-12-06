@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openkamimod.app/schemas/wolf-signature.v1.json",
+  "title": "OpenKamiMod WOLF RPG AOB Signature Definition",
+  "type": "object",
+  "required": ["schemaVersion", "engine", "targetVersion", "patterns", "offsets"],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "engine": {
+      "type": "string",
+      "const": "wolf-rpg"
+    },
+    "targetVersion": {
+      "type": "string",
+      "minLength": 1
+    },
+    "peTimestamp": {
+      "type": "string",
+      "pattern": "^0x[0-9A-Fa-f]+$"
+    },
+    "patterns": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["aob", "offset", "type"],
+        "properties": {
+          "aob": { "type": "string", "minLength": 2 },
+          "offset": { "type": "integer" },
+          "type": {
+            "type": "string",
+            "enum": ["direct", "deref32", "rel32"]
+          }
+        }
+      }
+    },
+    "dbLayout": {
+      "type": "object",
+      "properties": {
+        "typesOffset": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "projectTypesOffset": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "typeStride": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "rowStride": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "projectTypeStride": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "typeNameOffset": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "dataNamesOffset": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "fieldNamesOffset": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "commonVarsOffset": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "stringVarsOffset": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" }
+      },
+      "additionalProperties": true
+    },
+    "offsets": {
+      "type": "object",
+      "properties": {
+        "sysDb": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "userDb": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "cDataBase": { "type": "string", "pattern": "^0x[0-9A-Fa-f]+$" },
+        "goldVarIndex": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": true
+    }
+  }
+}

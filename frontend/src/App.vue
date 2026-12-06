@@ -1,0 +1,156 @@
+<script setup lang="ts">
+import { onMounted, watch } from "vue";
+import { useI18n } from "vue-i18n";
+import {
+  Gamepad2,
+  Sliders,
+  Languages,
+  Settings,
+  X,
+} from "lucide-vue-next";
+import appIcon from "./assets/app-icon.png";
+import { useAppStore, type NavTab } from "./stores/app";
+import type { SupportedLocale } from "./i18n";
+import LibraryView from "./views/LibraryView.vue";
+import SessionView from "./views/SessionView.vue";
+import GlossaryView from "./views/GlossaryView.vue";
+import SettingsView from "./views/SettingsView.vue";
+
+const store = useAppStore();
+const { t, locale } = useI18n();
+
+watch(
+  () => store.locale,
+  (next) => {
+    locale.value = next;
+    document.title = t("app.name");
+  }
+);
+
+onMounted(() => {
+  document.title = t("app.name");
+  void store.bootstrap();
+});
+
+const navItems: { id: NavTab; labelKey: string; icon: unknown }[] = [
+  { id: "library", labelKey: "nav.library", icon: Gamepad2 },
+  { id: "session", labelKey: "nav.session", icon: Sliders },
+  { id: "glossary", labelKey: "nav.glossary", icon: Languages },
+  { id: "settings", labelKey: "nav.settings", icon: Settings },
+];
+
+const locales: { code: SupportedLocale; label: string }[] = [
+  { code: "zh-CN", label: "中文" },
+  { code: "en", label: "EN" },
+  { code: "ja", label: "日本語" },
+];
+</script>
+
+<template>
+  <div class="flex h-screen w-screen overflow-hidden bg-slate-950 text-slate-100">
+    <!-- Sidebar -->
+    <aside class="flex w-56 shrink-0 flex-col border-r border-slate-800/80 bg-slate-900/60">
+      <div class="flex items-center gap-2.5 border-b border-slate-800/80 px-4 py-4">
+        <img
+          :src="appIcon"
+          alt="Gemikami Atelier"
+          class="h-9 w-9 shrink-0 rounded-lg object-cover shadow-md ring-1 ring-indigo-400/30"
+        />
+        <div class="min-w-0">
+          <div class="truncate text-sm font-semibold tracking-wide text-white">
+            {{ t("app.name") }}
+          </div>
+          <div class="text-[11px] text-slate-400">
+            v{{ store.appInfo?.version ?? "0.1.0" }} · GPL-3.0
+          </div>
+        </div>
+      </div>
+
+      <nav class="flex-1 space-y-1 p-2.5">
+        <button
+          v-for="item in navItems"
+          :key="item.id"
+          type="button"
+          class="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-left text-sm transition-colors"
+          :class="
+            store.activeTab === item.id
+              ? 'bg-indigo-600/20 text-indigo-300 ring-1 ring-indigo-500/30'
+              : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+          "
+          @click="store.activeTab = item.id"
+        >
+          <component :is="item.icon" class="h-4 w-4 shrink-0" />
+          <span class="truncate">{{ t(item.labelKey) }}</span>
+        </button>
+      </nav>
+
+      <div class="border-t border-slate-800/80 p-3 text-xs text-slate-400">
+        <div class="flex items-center gap-2">
+          <span
+            class="h-2 w-2 rounded-full"
+            :class="store.readySessions.length > 0 || store.selftestResult?.ok ? 'bg-emerald-400' : 'bg-slate-500'"
+          />
+          <span>
+            {{
+              store.readySessions.length > 0
+                ? `${t("app.ipcReady")} (${store.readySessions.length})`
+                : store.selftestResult?.ok
+                  ? t("app.ipcReady")
+                  : t("app.ipcIdle")
+            }}
+          </span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main area -->
+    <div class="flex min-w-0 flex-1 flex-col">
+      <header class="flex h-12 shrink-0 items-center justify-between border-b border-slate-800/80 bg-slate-900/30 px-5">
+        <span class="truncate text-xs text-slate-400">{{ t("app.tagline") }}</span>
+        <div class="flex items-center gap-1 rounded-lg bg-slate-900 p-0.5 ring-1 ring-slate-800">
+          <button
+            v-for="loc in locales"
+            :key="loc.code"
+            type="button"
+            class="rounded-md px-2 py-0.5 text-xs transition-colors"
+            :class="
+              store.locale === loc.code
+                ? 'bg-indigo-600 text-white'
+                : 'text-slate-400 hover:text-slate-200'
+            "
+            @click="store.locale = loc.code"
+          >
+            {{ loc.label }}
+          </button>
+        </div>
+      </header>
+
+      <main class="flex-1 overflow-y-auto p-6">
+        <LibraryView v-if="store.activeTab === 'library'" />
+        <SessionView v-else-if="store.activeTab === 'session'" />
+        <GlossaryView v-else-if="store.activeTab === 'glossary'" />
+        <SettingsView v-else />
+      </main>
+    </div>
+
+    <!-- Floating Toast -->
+    <div
+      v-if="store.toast"
+      class="fixed bottom-5 right-5 z-50 flex items-center gap-3 rounded-xl border px-4 py-2.5 text-xs shadow-2xl backdrop-blur-sm"
+      :class="
+        store.toast.tone === 'warn'
+          ? 'border-amber-500/40 bg-slate-900/95 text-amber-200'
+          : 'border-indigo-500/40 bg-slate-900/95 text-slate-100'
+      "
+    >
+      <span>{{ t(store.toast.key) }}</span>
+      <button
+        type="button"
+        class="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+        @click="store.dismissToast()"
+      >
+        <X class="h-3.5 w-3.5" />
+      </button>
+    </div>
+  </div>
+</template>

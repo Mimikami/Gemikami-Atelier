@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "engine": "wolf-rpg",
+  "targetVersion": "3.50",
+  "peTimestamp": "0x6B07C358",
+  "patterns": {
+    "sysDbPtr": {
+      "aob": "C7 45 FC 02 00 00 00 8D 45 D4 83 7D E8 0F B9 ?? ?? ?? ?? 57 0F 47 45 D4 50 E8 ?? ?? ?? ??",
+      "offset": 15,
+      "type": "deref32"
+    },
+    "userDbPtr": {
+      "aob": "C7 45 FC 03 00 00 00 8D 45 D4 83 7D E8 0F B9 ?? ?? ?? ?? 57 0F 47 45 D4 50 E8 ?? ?? ?? ??",
+      "offset": 15,
+      "type": "deref32"
+    },
+    "cDataBasePtr": {
+      "aob": "C7 45 FC 05 00 00 00 8D 45 D4 83 7D E8 0F B9 ?? ?? ?? ?? 57 0F 47 45 D4 50 E8 ?? ?? ?? ??",
+      "offset": 15,
+      "type": "deref32"
+    },
+    "varMgrPtr": {
+      "aob": "68 40 54 89 00 B9 ?? ?? ?? ?? E8",
+      "offset": 6,
+      "type": "deref32"
+    }
+  },
+  "dbLayout": {
+    "typesOffset": "0x14",
+    "projectTypesOffset": "0x20",
+    "typeStride": "0x54",
+    "rowStride": "0x24",
+    "projectTypeStride": "0xE8",
+    "typeNameOffset": "0x00",
+    "dataNamesOffset": "0x60",
+    "fieldNamesOffset": "0x78",
+    "commonVarsOffset": "0x14",
+    "stringVarsOffset": "0x20"
+  },
+  "offsets": {
+    "sysDb": "0x0",
+    "userDb": "0x0",
+    "cDataBase": "0x0",
+    "goldVarIndex": 0
+  }
+}
