@@ -10,8 +10,8 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-const MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_TOTAL_ITEMS: usize = 25_000;
+const MAX_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TOTAL_ITEMS: usize = 80_000;
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -104,6 +104,39 @@ fn zlib_decompress(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn is_rgss_script_noise(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if (t.starts_with('/') && t.ends_with('/') && t.len() >= 3)
+        || (t.starts_with('<') && t.ends_with('>') && t.contains('='))
+        || t.starts_with(':')
+    {
+        return true;
+    }
+    for pat in [
+        "導入されていません",
+        "バージョンが一致しません",
+        "既に不要なので",
+        "削除してください",
+        "設定項目",
+        "の設定に誤り",
+        "設定されていません",
+        "範囲外の値が設定",
+        "ACTOR_COMMAND_LIST",
+        "テストコメント",
+        "条件判定でエラー",
+        "初期位置が設定されていません",
+        "のみ設定が可能",
+    ] {
+        if t.contains(pat) {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_ruby_code_literals(
     src: &str,
     ctx: &str,
@@ -115,10 +148,30 @@ fn extract_ruby_code_literals(
         if t.starts_with('#') || out.len() >= MAX_TOTAL_ITEMS {
             continue;
         }
+        let t_low = t.to_ascii_lowercase();
+        if t_low.starts_with("raise ")
+            || t_low.starts_with("raise(")
+            || t_low.starts_with("msgbox")
+            || t_low.starts_with("p ")
+            || t_low.starts_with("p(")
+            || t_low.starts_with("puts ")
+            || t_low.starts_with("print ")
+            || t_low.starts_with("warn ")
+            || t_low.starts_with("fail ")
+            || t_low.contains("=~")
+            || t_low.contains("regexp.new")
+            || t_low.contains(" raise ")
+            || t_low.contains("msgbox(")
+        {
+            continue;
+        }
         let chars: Vec<char> = line.chars().collect();
         let mut i = 0usize;
         while i < chars.len() {
             let q = chars[i];
+            if q == '#' {
+                break;
+            }
             if q == '"' || q == '\'' {
                 i += 1;
                 let mut s = String::new();
@@ -126,11 +179,26 @@ fn extract_ruby_code_literals(
                 while i < chars.len() {
                     let c = chars[i];
                     if c == '\\' && i + 1 < chars.len() {
-                        match chars[i + 1] {
-                            'n' => s.push('\n'),
-                            'r' => s.push('\r'),
-                            't' => s.push('\t'),
-                            other => s.push(other),
+                        let next = chars[i + 1];
+                        if q == '\'' {
+                            if next == '\'' || next == '\\' {
+                                s.push(next);
+                            } else {
+                                s.push('\\');
+                                s.push(next);
+                            }
+                        } else {
+                            match next {
+                                'n' => s.push('\n'),
+                                'r' => s.push('\r'),
+                                't' => s.push('\t'),
+                                '"' => s.push('"'),
+                                '\\' => s.push('\\'),
+                                other => {
+                                    s.push('\\');
+                                    s.push(other);
+                                }
+                            }
                         }
                         i += 2;
                         continue;
@@ -143,7 +211,7 @@ fn extract_ruby_code_literals(
                     s.push(c);
                     i += 1;
                 }
-                if closed && is_safe_code_string(&s) {
+                if closed && !s.contains("#{") && !is_rgss_script_noise(&s) && is_safe_code_string(&s) {
                     push_extracted(out, seen, &s, ctx);
                 }
             } else {
@@ -339,9 +407,210 @@ impl<'a> MarshalParser<'a> {
         }
     }
 
+    fn read_value_fixnum(&mut self) -> Option<i64> {
+        let tag = self.read_u8()?;
+        if tag == b'i' {
+            self.read_fixnum()
+        } else {
+            None
+        }
+    }
+
+    fn is_rgss_skipped_class(cls: &str) -> bool {
+        matches!(
+            cls,
+            "RPG::AudioFile"
+                | "RPG::BGM"
+                | "RPG::BGS"
+                | "RPG::ME"
+                | "RPG::SE"
+                | "RPG::MoveCommand"
+                | "RPG::MoveRoute"
+                | "RPG::Animation"
+                | "RPG::Animation::Frame"
+                | "RPG::Animation::Timing"
+                | "RPG::Tileset"
+                | "RPG::MapInfo"
+        )
+    }
+
+    fn is_rgss_skipped_ivar(cls: &str, ivar: &str) -> bool {
+        if matches!(
+            ivar,
+            "@character_name"
+                | "@face_name"
+                | "@battler_name"
+                | "@parallax_name"
+                | "@battleback1_name"
+                | "@battleback2_name"
+                | "@title1_name"
+                | "@title2_name"
+                | "@gameover_name"
+                | "@windowskin_name"
+                | "@font_name"
+                | "@bgm"
+                | "@bgs"
+                | "@me"
+                | "@se"
+                | "@battle_bgm"
+                | "@battle_end_me"
+                | "@title_bgm"
+                | "@gameover_me"
+                | "@boat"
+                | "@ship"
+                | "@airship"
+                | "@switches"
+                | "@variables"
+        ) {
+            return true;
+        }
+        ivar == "@name"
+            && matches!(
+                cls,
+                "RPG::CommonEvent" | "RPG::Event" | "RPG::Troop" | "RPG::MapInfo"
+            )
+    }
+
+    fn is_rgss_display_string(s: &str) -> bool {
+        let tr = s.trim();
+        if !is_translatable_text(tr) {
+            return false;
+        }
+        if (tr.starts_with('$') || tr.starts_with('!')) && !tr.contains(' ') {
+            return false;
+        }
+        if tr.contains("#{")
+            || tr.contains("==マップフォグ")
+            || tr.contains("<色調 ")
+            || tr.contains("<天候 ")
+        {
+            return false;
+        }
+        true
+    }
+
+    fn read_marshal_string_for_cmd(&mut self) -> Option<String> {
+        let tag = self.read_u8()?;
+        match tag {
+            b'"' => {
+                let len = usize::try_from(self.read_fixnum()?).ok()?;
+                let raw = self.read_bytes(len)?;
+                Some(decode_bytes_smart(raw))
+            }
+            b'I' => {
+                let s = self.read_marshal_string_for_cmd();
+                let ivar_len = usize::try_from(self.read_fixnum()?).ok()?;
+                let mut dummy_out = Vec::new();
+                let mut dummy_seen = HashSet::new();
+                for _ in 0..ivar_len.min(10_000) {
+                    self.read_symbol_or_link()?;
+                    self.walk(60, false, None, &mut dummy_out, &mut dummy_seen)?;
+                }
+                s
+            }
+            _ => None,
+        }
+    }
+
+    fn walk_event_command(
+        &mut self,
+        depth: usize,
+        out: &mut Vec<(String, String)>,
+        seen: &mut HashSet<String>,
+    ) -> Option<()> {
+        let ivar_len = usize::try_from(self.read_fixnum()?).ok()?;
+        let mut cmd_code: Option<i64> = None;
+        for _ in 0..ivar_len.min(10_000) {
+            let ivar = self.read_symbol_or_link()?;
+            if ivar == "@code" {
+                let save = self.pos;
+                if let Some(c) = self.read_value_fixnum() {
+                    cmd_code = Some(c);
+                } else {
+                    self.pos = save;
+                    self.walk(depth + 1, false, None, out, seen)?;
+                }
+            } else if ivar == "@parameters" {
+                let code = cmd_code.unwrap_or(-1);
+                let save = self.pos;
+                if matches!(code, 401 | 405 | 102 | 320 | 324 | 325 | 355 | 655)
+                    && self.read_u8() == Some(b'[')
+                {
+                    let arr_len = usize::try_from(self.read_fixnum()?).ok()?;
+                    for idx in 0..arr_len.min(200_000) {
+                        match code {
+                            401 | 405 if idx == 0 => {
+                                let p_save = self.pos;
+                                if let Some(s) = self.read_marshal_string_for_cmd() {
+                                    if Self::is_rgss_display_string(&s) {
+                                        push_extracted(out, seen, &s, self.ctx);
+                                    }
+                                } else {
+                                    self.pos = p_save;
+                                    self.walk(depth + 1, false, None, out, seen)?;
+                                }
+                            }
+                            102 if idx == 0 => {
+                                let p_save = self.pos;
+                                if self.read_u8() == Some(b'[') {
+                                    let clen = usize::try_from(self.read_fixnum()?).ok()?;
+                                    for _ in 0..clen.min(1_000) {
+                                        let c_save = self.pos;
+                                        if let Some(cs) = self.read_marshal_string_for_cmd() {
+                                            if Self::is_rgss_display_string(&cs) {
+                                                push_extracted(out, seen, &cs, self.ctx);
+                                            }
+                                        } else {
+                                            self.pos = c_save;
+                                            self.walk(depth + 1, false, None, out, seen)?;
+                                        }
+                                    }
+                                } else {
+                                    self.pos = p_save;
+                                    self.walk(depth + 1, false, None, out, seen)?;
+                                }
+                            }
+                            320 | 324 | 325 if idx == 1 => {
+                                let p_save = self.pos;
+                                if let Some(s) = self.read_marshal_string_for_cmd() {
+                                    if Self::is_rgss_display_string(&s) {
+                                        push_extracted(out, seen, &s, self.ctx);
+                                    }
+                                } else {
+                                    self.pos = p_save;
+                                    self.walk(depth + 1, false, None, out, seen)?;
+                                }
+                            }
+                            355 | 655 if idx == 0 => {
+                                let p_save = self.pos;
+                                if let Some(s) = self.read_marshal_string_for_cmd() {
+                                    extract_ruby_code_literals(&s, self.ctx, out, seen);
+                                } else {
+                                    self.pos = p_save;
+                                    self.walk(depth + 1, false, None, out, seen)?;
+                                }
+                            }
+                            _ => {
+                                self.walk(depth + 1, false, None, out, seen)?;
+                            }
+                        }
+                    }
+                } else {
+                    self.pos = save;
+                    self.walk(depth + 1, false, None, out, seen)?;
+                }
+            } else {
+                self.walk(depth + 1, false, None, out, seen)?;
+            }
+        }
+        Some(())
+    }
+
     fn walk(
         &mut self,
         depth: usize,
+        collect: bool,
+        ctx_hint: Option<&str>,
         out: &mut Vec<(String, String)>,
         seen: &mut HashSet<String>,
     ) -> Option<()> {
@@ -377,6 +646,9 @@ impl<'a> MarshalParser<'a> {
             b'"' => {
                 let len = usize::try_from(self.read_fixnum()?).ok()?;
                 let raw = self.read_bytes(len)?;
+                if !collect {
+                    return Some(());
+                }
                 if self.is_scripts {
                     if raw.len() > 2 && raw[0] == 0x78 {
                         if let Some(inflated) = zlib_decompress(raw) {
@@ -389,9 +661,13 @@ impl<'a> MarshalParser<'a> {
                     }
                 } else if !raw.is_empty() && raw.len() <= 8192 {
                     let s = decode_bytes_smart(raw);
-                    if s.contains('<') && s.contains(':') && s.contains('>') {
+                    if ctx_hint == Some("note") {
+                        if s.contains('<') && s.contains(':') && s.contains('>') {
+                            extract_note_values(&s, self.ctx, out, seen);
+                        }
+                    } else if s.contains('<') && s.contains(':') && s.contains('>') {
                         extract_note_values(&s, self.ctx, out, seen);
-                    } else if is_safe_code_string(&s) {
+                    } else if Self::is_rgss_display_string(&s) {
                         push_extracted(out, seen, &s, self.ctx);
                     }
                 }
@@ -404,33 +680,40 @@ impl<'a> MarshalParser<'a> {
             b'[' => {
                 let len = usize::try_from(self.read_fixnum()?).ok()?;
                 for _ in 0..len.min(200_000) {
-                    self.walk(depth + 1, out, seen)?;
+                    self.walk(depth + 1, collect, ctx_hint, out, seen)?;
                 }
             }
             b'{' | b'}' => {
                 let len = usize::try_from(self.read_fixnum()?).ok()?;
                 for _ in 0..len.min(200_000) {
-                    self.walk(depth + 1, out, seen)?;
-                    self.walk(depth + 1, out, seen)?;
+                    self.walk(depth + 1, collect, ctx_hint, out, seen)?;
+                    self.walk(depth + 1, collect, ctx_hint, out, seen)?;
                 }
                 if tag == b'}' {
-                    self.walk(depth + 1, out, seen)?;
+                    self.walk(depth + 1, collect, ctx_hint, out, seen)?;
                 }
             }
             b'I' => {
-                self.walk(depth + 1, out, seen)?;
+                self.walk(depth + 1, collect, ctx_hint, out, seen)?;
                 let ivar_len = usize::try_from(self.read_fixnum()?).ok()?;
                 for _ in 0..ivar_len.min(10_000) {
                     self.read_symbol_or_link()?;
-                    self.walk(depth + 1, out, seen)?;
+                    self.walk(depth + 1, false, None, out, seen)?;
                 }
             }
             b'o' => {
-                self.read_symbol_or_link()?;
-                let ivar_len = usize::try_from(self.read_fixnum()?).ok()?;
-                for _ in 0..ivar_len.min(10_000) {
-                    self.read_symbol_or_link()?;
-                    self.walk(depth + 1, out, seen)?;
+                let cls = self.read_symbol_or_link()?;
+                if cls == "RPG::EventCommand" {
+                    self.walk_event_command(depth, out, seen)?;
+                } else {
+                    let cls_collect = collect && !Self::is_rgss_skipped_class(&cls);
+                    let ivar_len = usize::try_from(self.read_fixnum()?).ok()?;
+                    for _ in 0..ivar_len.min(10_000) {
+                        let ivar = self.read_symbol_or_link()?;
+                        let child_collect = cls_collect && !Self::is_rgss_skipped_ivar(&cls, &ivar);
+                        let child_hint = if ivar == "@note" { Some("note") } else { None };
+                        self.walk(depth + 1, child_collect, child_hint, out, seen)?;
+                    }
                 }
             }
             b'S' => {
@@ -438,7 +721,7 @@ impl<'a> MarshalParser<'a> {
                 let mem_len = usize::try_from(self.read_fixnum()?).ok()?;
                 for _ in 0..mem_len.min(10_000) {
                     self.read_symbol_or_link()?;
-                    self.walk(depth + 1, out, seen)?;
+                    self.walk(depth + 1, collect, ctx_hint, out, seen)?;
                 }
             }
             b'u' | b'U' => {
@@ -447,12 +730,12 @@ impl<'a> MarshalParser<'a> {
                     let len = usize::try_from(self.read_fixnum()?).ok()?;
                     self.read_bytes(len)?;
                 } else {
-                    self.walk(depth + 1, out, seen)?;
+                    self.walk(depth + 1, collect, ctx_hint, out, seen)?;
                 }
             }
             b'C' | b'e' => {
                 self.read_symbol_or_link()?;
-                self.walk(depth + 1, out, seen)?;
+                self.walk(depth + 1, collect, ctx_hint, out, seen)?;
             }
             _ => return None,
         }
@@ -477,7 +760,16 @@ fn extract_ruby_marshal_strings(
         is_scripts,
         ctx,
     };
-    let _ = parser.walk(0, out, seen);
+    let _ = parser.walk(0, true, None, out, seen);
+}
+
+fn is_rgss_ignored_data_file(name_or_path: &str) -> bool {
+    let base = name_or_path
+        .rsplit(&['/', '\\'][..])
+        .next()
+        .unwrap_or(name_or_path)
+        .to_ascii_lowercase();
+    base.starts_with("animations.") || base.starts_with("tilesets.") || base.starts_with("mapinfos.")
 }
 
 pub fn extract_rgss_static(game_dir: &Path) -> Vec<(String, String)> {
@@ -498,6 +790,9 @@ pub fn extract_rgss_static(game_dir: &Path) -> Vec<(String, String)> {
         archives.sort();
         for arch in archives {
             for (name, bytes) in read_rgssad_entries(&arch) {
+                if is_rgss_ignored_data_file(&name) {
+                    continue;
+                }
                 let is_scripts = name.to_ascii_lowercase().contains("scripts.");
                 extract_ruby_marshal_strings(&bytes, &name, is_scripts, &mut out, &mut seen);
             }
@@ -517,6 +812,9 @@ pub fn extract_rgss_static(game_dir: &Path) -> Vec<(String, String)> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("Data")
                 .to_string();
+            if is_rgss_ignored_data_file(&fname) {
+                continue;
+            }
             if let Ok(bytes) = fs::read(&f) {
                 let is_scripts = fname.to_ascii_lowercase().starts_with("scripts.");
                 extract_ruby_marshal_strings(&bytes, &fname, is_scripts, &mut out, &mut seen);
@@ -527,7 +825,430 @@ pub fn extract_rgss_static(game_dir: &Path) -> Vec<(String, String)> {
     out
 }
 
-// ---------- WOLF RPG Editor: Unpacked .dat / .mps length-prefixed string scan ----------
+// ---------- WOLF RPG Editor: Unpacked .dat/.mps + DXArchive (.wolf) + Control-Code Filter ----------
+
+fn strip_wolf_control_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    if chars.len() >= 2 && chars[0] == '@' && chars[1].is_ascii_digit() {
+        let mut p = 1usize;
+        while p < chars.len() && chars[p].is_ascii_digit() {
+            p += 1;
+        }
+        if p < chars.len() && chars[p] == '\r' {
+            p += 1;
+        }
+        if p < chars.len() && chars[p] == '\n' {
+            i = p + 1;
+        } else if p == chars.len() {
+            return String::new();
+        }
+    }
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if matches!(next, 'E' | 'N' | '@' | '<' | '>' | '-' | '+' | '!' | '.' | '^' | '\\' | 'n' | 'r')
+                && !(next == 'r' && i + 2 < chars.len() && chars[i + 2] == '[')
+            {
+                i += 2;
+                continue;
+            }
+            if next.is_ascii_alphabetic() {
+                let mut tag_end = i + 2;
+                while tag_end < chars.len() && chars[tag_end].is_ascii_alphabetic() {
+                    tag_end += 1;
+                }
+                if tag_end < chars.len() && chars[tag_end] == '[' {
+                    if let Some(rel_close) = chars[tag_end + 1..].iter().position(|&c| c == ']') {
+                        let tag: String = chars[i + 1..tag_end].iter().collect();
+                        let inner: String = chars[tag_end + 1..tag_end + 1 + rel_close].iter().collect();
+                        if tag == "r" {
+                            // \r[kanji,ruby] -> keep kanji
+                            let base = inner.split(',').next().unwrap_or("");
+                            out.push_str(base);
+                        }
+                        i = tag_end + 1 + rel_close + 1;
+                        continue;
+                    }
+                }
+            }
+        } else if ch == '<' && i + 2 < chars.len() && chars[i + 2] == '>' && matches!(chars[i + 1], 'L' | 'R' | 'C') {
+            i += 3;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+pub fn is_wolf_translatable_string(s: &str) -> bool {
+    let tr = s.trim();
+    if tr.is_empty() || tr.chars().count() <= 1 {
+        return false;
+    }
+    let lower = tr.to_ascii_lowercase();
+    for ext in [
+        ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".ogg", ".wav", ".mp3", ".mid", ".midi",
+        ".ttf", ".otf", ".dat", ".mps", ".wolf", ".txt", ".ini", ".exe", ".dll", ".csv",
+    ] {
+        if lower.ends_with(ext) {
+            return false;
+        }
+    }
+    for prefix in [
+        "charachip/", "mapchip/", "picture/", "bgm/", "se/", "basicdata/", "data/", "mapdata/",
+        "systemfile/", "graphic/",
+    ] {
+        if lower.starts_with(prefix) || lower.contains(&format!("\\{prefix}")) {
+            return false;
+        }
+    }
+    let plain = strip_wolf_control_codes(tr);
+    let plain_tr = plain.trim();
+    if plain_tr.is_empty() || plain_tr.chars().count() <= 1 {
+        return false;
+    }
+    is_translatable_text(plain_tr) && is_safe_code_string(plain_tr)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DxaError {
+    NotDxa,
+    EncryptedPro,
+    Io,
+}
+
+fn dxa_lzss_decode(src: &[u8]) -> Option<Vec<u8>> {
+    if src.len() < 9 {
+        return None;
+    }
+    let dest_size = u32::from_le_bytes([src[0], src[1], src[2], src[3]]) as usize;
+    let src_size = u32::from_le_bytes([src[4], src[5], src[6], src[7]]) as usize;
+    let key_code = src[8];
+    if dest_size == 0 || dest_size > 64 * 1024 * 1024 || src_size > src.len() {
+        return None;
+    }
+    let mut dst = Vec::with_capacity(dest_size);
+    let mut si = 9usize;
+    let limit = src_size.min(src.len());
+    while si < limit && dst.len() < dest_size {
+        let b = src[si];
+        si += 1;
+        if b != key_code {
+            dst.push(b);
+            continue;
+        }
+        if si >= limit {
+            break;
+        }
+        let code = src[si];
+        si += 1;
+        if code == key_code {
+            dst.push(key_code);
+            continue;
+        }
+        let mut c = code;
+        if c > key_code {
+            c -= 1;
+        }
+        let mut index = (c >> 3) as usize;
+        if (c & 0x04) != 0 {
+            if si >= limit {
+                break;
+            }
+            index |= (src[si] as usize) << 5;
+            si += 1;
+        }
+        let len = (c & 0x03) as usize + 4;
+        let offset = index + 1;
+        if offset > dst.len() {
+            return None;
+        }
+        for _ in 0..len {
+            if dst.len() >= dest_size {
+                break;
+            }
+            let pos = dst.len() - offset;
+            let v = dst[pos];
+            dst.push(v);
+        }
+    }
+    if dst.len() == dest_size {
+        Some(dst)
+    } else {
+        None
+    }
+}
+
+fn xor_with_key(buf: &mut [u8], key: &[u8; 12], file_offset: u64) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b ^= key[((file_offset + i as u64) % 12) as usize];
+    }
+}
+
+fn read_dxa_name(name_table: &[u8], name_off: usize) -> String {
+    if name_off + 4 > name_table.len() {
+        return String::new();
+    }
+    let len_dwords = u16::from_le_bytes([name_table[name_off], name_table[name_off + 1]]) as usize;
+    let str_start = name_off + 4;
+    let upper_end = str_start + len_dwords * 4;
+    if upper_end <= name_table.len() {
+        let second_slice = &name_table[upper_end..];
+        if let Some(nul) = second_slice.iter().position(|&b| b == 0) {
+            if nul > 0 {
+                return decode_bytes_smart(&second_slice[..nul]);
+            }
+        }
+    }
+    let first_slice = &name_table[str_start..];
+    if let Some(nul) = first_slice.iter().position(|&b| b == 0) {
+        return decode_bytes_smart(&first_slice[..nul]);
+    }
+    String::new()
+}
+
+fn read_wolf_dxa_entries(archive_path: &Path) -> Result<Vec<(String, Vec<u8>)>, DxaError> {
+    let mut f = fs::File::open(archive_path).map_err(|_| DxaError::Io)?;
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len < 32 {
+        return Err(DxaError::NotDxa);
+    }
+    let mut raw_hdr = [0u8; 48];
+    let to_read = (file_len as usize).min(raw_hdr.len());
+    f.read_exact(&mut raw_hdr[..to_read]).map_err(|_| DxaError::Io)?;
+
+    const KEYS: [[u8; 12]; 5] = [
+        [0u8; 12],
+        [0x38, 0x50, 0x45, 0x2a, 0x3b, 0x71, 0x55, 0x67, 0x4e, 0x75, 0x2b, 0x42],
+        [0x0f, 0x53, 0xe1, 0x3e, 0x8e, 0x4b, 0x9b, 0x1c, 0x89, 0x2c, 0x9c, 0x5c],
+        [0x2b, 0x74, 0x57, 0x3a, 0x9d, 0x8b, 0x62, 0x49, 0x8c, 0x35, 0x3c, 0x53],
+        [0xa7, 0x33, 0x6d, 0x4f, 0x79, 0x73, 0x67, 0x52, 0x41, 0x62, 0x4e, 0x6b],
+    ];
+
+    let mut matched: Option<([u8; 12], u16, u32, u64, u64, usize, usize)> = None;
+    for key in KEYS {
+        let mut h = raw_hdr;
+        xor_with_key(&mut h[..to_read], &key, 0);
+        if &h[0..2] != b"DX" {
+            continue;
+        }
+        let ver = u16::from_le_bytes([h[2], h[3]]);
+        if !(3..=8).contains(&ver) {
+            continue;
+        }
+        let head_size = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+        if head_size == 0 || head_size > 64 * 1024 * 1024 {
+            continue;
+        }
+        let parsed = if ver >= 6 && to_read >= 40 {
+            Some((
+                u64::from_le_bytes(h[8..16].try_into().unwrap()),
+                u64::from_le_bytes(h[16..24].try_into().unwrap()),
+                u64::from_le_bytes(h[24..32].try_into().unwrap()),
+                u64::from_le_bytes(h[32..40].try_into().unwrap()),
+            ))
+        } else if ver < 6 && to_read >= 24 {
+            Some((
+                u32::from_le_bytes(h[8..12].try_into().unwrap()) as u64,
+                u32::from_le_bytes(h[12..16].try_into().unwrap()) as u64,
+                u32::from_le_bytes(h[16..20].try_into().unwrap()) as u64,
+                u32::from_le_bytes(h[20..24].try_into().unwrap()) as u64,
+            ))
+        } else {
+            None
+        };
+        if let Some((data_start, name_addr, file_addr, dir_addr)) = parsed {
+            if !(0x18..=0x40).contains(&data_start) || name_addr >= file_len {
+                continue;
+            }
+            let hs = head_size as u64;
+            // DXArchive spec stores file_addr/dir_addr relative to name_addr (0..head_size);
+            // also accept absolute offsets (name_addr..name_addr+head_size) for compatibility.
+            let rels = if file_addr > 0 && file_addr < hs && dir_addr >= file_addr && dir_addr <= hs
+            {
+                Some((file_addr as usize, dir_addr as usize))
+            } else if file_addr > name_addr
+                && file_addr <= name_addr.saturating_add(hs)
+                && dir_addr >= file_addr
+                && dir_addr <= name_addr.saturating_add(hs)
+            {
+                Some(((file_addr - name_addr) as usize, (dir_addr - name_addr) as usize))
+            } else {
+                None
+            };
+            if let Some((file_rel, dir_rel)) = rels {
+                matched = Some((key, ver, head_size, data_start, name_addr, file_rel, dir_rel));
+                break;
+            }
+        }
+    }
+
+    let Some((key, ver, head_size, data_start, name_addr, file_rel, dir_rel)) = matched else {
+        return Err(DxaError::EncryptedPro);
+    };
+
+    // DXA v8 Pro archives Huffman-compress & encrypt the header table when (file_len - name_addr) < head_size
+    if name_addr.saturating_add(head_size as u64) > file_len {
+        return Err(DxaError::EncryptedPro);
+    }
+    let mut head_buf = vec![0u8; head_size as usize];
+    f.seek(SeekFrom::Start(name_addr)).map_err(|_| DxaError::Io)?;
+    f.read_exact(&mut head_buf).map_err(|_| DxaError::Io)?;
+    xor_with_key(&mut head_buf, &key, name_addr);
+
+    if file_rel > head_buf.len() || dir_rel > head_buf.len() || dir_rel < file_rel {
+        return Err(DxaError::EncryptedPro);
+    }
+    let name_table = &head_buf[..file_rel];
+    let file_table = &head_buf[file_rel..dir_rel];
+    let entry_size = if ver >= 6 { 64usize } else { 44usize };
+
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + entry_size <= file_table.len() && out.len() < 1200 {
+        let ent = &file_table[pos..pos + entry_size];
+        pos += entry_size;
+        let (name_off, attrs, data_addr, data_size, press_size, is_compressed) = if ver >= 6 {
+            let no = u64::from_le_bytes(ent[0..8].try_into().unwrap()) as usize;
+            let at = u64::from_le_bytes(ent[8..16].try_into().unwrap());
+            let da = u64::from_le_bytes(ent[40..48].try_into().unwrap());
+            let ds = u64::from_le_bytes(ent[48..56].try_into().unwrap());
+            let ps = u64::from_le_bytes(ent[56..64].try_into().unwrap());
+            (no, at, da, ds, ps, ps != u64::MAX)
+        } else {
+            let no = u32::from_le_bytes(ent[0..4].try_into().unwrap()) as usize;
+            let at = u32::from_le_bytes(ent[4..8].try_into().unwrap()) as u64;
+            let da = u32::from_le_bytes(ent[32..36].try_into().unwrap()) as u64;
+            let ds = u32::from_le_bytes(ent[36..40].try_into().unwrap()) as u64;
+            let ps = u32::from_le_bytes(ent[40..44].try_into().unwrap()) as u64;
+            (no, at, da, ds, ps, ps != u32::MAX as u64)
+        };
+        if (attrs & 0x10) != 0 {
+            continue;
+        }
+        let name = read_dxa_name(name_table, name_off);
+        let lower = name.to_ascii_lowercase();
+        if !(lower.ends_with(".dat") || lower.ends_with(".mps")) {
+            continue;
+        }
+        let read_size = if is_compressed { press_size } else { data_size };
+        if read_size == 0 || read_size > MAX_ENTRY_BYTES as u64 {
+            continue;
+        }
+        let abs_off = data_start.saturating_add(data_addr);
+        if abs_off.saturating_add(read_size) > file_len {
+            continue;
+        }
+        let mut payload = vec![0u8; read_size as usize];
+        if f.seek(SeekFrom::Start(abs_off)).is_err() || f.read_exact(&mut payload).is_err() {
+            continue;
+        }
+        xor_with_key(&mut payload, &key, abs_off);
+        let decoded = if is_compressed {
+            match dxa_lzss_decode(&payload) {
+                Some(v) => v,
+                None => continue,
+            }
+        } else {
+            payload
+        };
+        out.push((name, decoded));
+    }
+    Ok(out)
+}
+
+pub fn inspect_wolf_archives(game_dir: &Path) -> (usize, usize) {
+    let mut archives = Vec::new();
+    collect_files_recursive(game_dir, "wolf", &mut archives, None);
+    archives.sort();
+    let mut extracted_files = 0usize;
+    let mut encrypted_archives = 0usize;
+    for arch in archives.into_iter().take(24) {
+        match read_wolf_dxa_entries(&arch) {
+            Ok(entries) => extracted_files += entries.len(),
+            Err(DxaError::EncryptedPro) => encrypted_archives += 1,
+            Err(_) => {}
+        }
+    }
+    (extracted_files, encrypted_archives)
+}
+
+fn wolf_decrypt_3pass(buf: &mut [u8], start_off: usize, seeds: [u8; 3]) {
+    if start_off >= buf.len() || (seeds[0] | seeds[1] | seeds[2]) == 0 {
+        return;
+    }
+    let steps = [1usize, 2, 5];
+    for (pass, &seed) in seeds.iter().enumerate() {
+        let mut state: u32 = seed as u32;
+        let step = steps[pass];
+        let mut i = start_off;
+        while i < buf.len() {
+            state = state.wrapping_mul(214013).wrapping_add(2531011);
+            let r = ((state >> 16) & 0x7FFF) as i32;
+            buf[i] ^= (r >> 12) as u8;
+            i += step;
+        }
+    }
+}
+
+fn scan_wolf_file_strings(
+    bytes: &[u8],
+    is_mps: bool,
+    ctx: &str,
+    out: &mut Vec<(String, String)>,
+    seen: &mut HashSet<String>,
+) {
+    let min_hdr = if is_mps { 0x14 } else { 0x0A };
+    let is_plain_wolf = bytes.len() > min_hdr
+        && bytes[1] == b'W'
+        && bytes[4] == b'O'
+        && bytes[5] == b'L'
+        && bytes[7] == b'F';
+    let is_pro_wolf = bytes.len() > min_hdr
+        && bytes[1] == b'P'
+        && bytes[5] == b'T'
+        && bytes[7] == b'K';
+    let has_seeds = bytes.len() > min_hdr && (bytes[0] | bytes[3] | bytes[9]) != 0;
+
+    if is_plain_wolf || !has_seeds {
+        scan_length_prefixed_strings(bytes, ctx, out, seen);
+        return;
+    }
+    if is_pro_wolf {
+        let mut dec = bytes.to_vec();
+        wolf_decrypt_3pass(&mut dec, min_hdr, [bytes[0], bytes[3], bytes[9]]);
+        scan_length_prefixed_strings(&dec, ctx, out, seen);
+        return;
+    }
+
+    // Ambiguous header (e.g., standard encrypted WOLF vs unencrypted headerless .dat):
+    // try raw and decrypted, and keep whichever yields more valid translatable strings.
+    let mut raw_out = Vec::new();
+    let mut raw_seen = HashSet::new();
+    scan_length_prefixed_strings(bytes, ctx, &mut raw_out, &mut raw_seen);
+
+    let mut dec = bytes.to_vec();
+    wolf_decrypt_3pass(&mut dec, min_hdr, [bytes[0], bytes[3], bytes[9]]);
+    let mut dec_out = Vec::new();
+    let mut dec_seen = HashSet::new();
+    scan_length_prefixed_strings(&dec, ctx, &mut dec_out, &mut dec_seen);
+
+    let chosen = if dec_out.len() > raw_out.len() {
+        dec_out
+    } else {
+        raw_out
+    };
+    for (s, c) in chosen {
+        if out.len() >= MAX_TOTAL_ITEMS {
+            break;
+        }
+        push_extracted(out, seen, &s, &c);
+    }
+}
 
 fn scan_length_prefixed_strings(
     bytes: &[u8],
@@ -546,7 +1267,7 @@ fn scan_length_prefixed_strings(
                     .all(|&b| b >= 0x20 || b == b'\n' || b == b'\r' || b == b'\t');
             if valid_chars {
                 let s = decode_bytes_smart(payload);
-                if is_safe_code_string(&s) {
+                if is_wolf_translatable_string(&s) {
                     push_extracted(out, seen, &s, ctx);
                 }
                 i += 4 + len;
@@ -560,27 +1281,49 @@ fn scan_length_prefixed_strings(
 pub fn extract_wolf_static(game_dir: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+
     let data_dir = game_dir.join("Data");
-    if !data_dir.is_dir() {
-        return out;
-    }
-    let mut files = Vec::new();
-    collect_files_recursive(&data_dir, "dat", &mut files, None);
-    collect_files_recursive(&data_dir, "mps", &mut files, None);
-    files.sort();
-    for f in files.into_iter().take(400) {
-        if fs::metadata(&f).map(|m| m.len()).unwrap_or(0) > MAX_ENTRY_BYTES as u64 {
-            continue;
+    if data_dir.is_dir() {
+        let mut files = Vec::new();
+        collect_files_recursive(&data_dir, "dat", &mut files, None);
+        collect_files_recursive(&data_dir, "mps", &mut files, None);
+        files.sort();
+        for f in files.into_iter().take(600) {
+            if fs::metadata(&f).map(|m| m.len()).unwrap_or(0) > MAX_ENTRY_BYTES as u64 {
+                continue;
+            }
+            let fname = f
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("wolf.dat")
+                .to_string();
+            let is_mps = fname.to_ascii_lowercase().ends_with(".mps");
+            if let Ok(bytes) = fs::read(&f) {
+                scan_wolf_file_strings(&bytes, is_mps, &fname, &mut out, &mut seen);
+            }
         }
-        let fname = f
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("wolf.dat")
-            .to_string();
-        if let Ok(bytes) = fs::read(&f) {
-            scan_length_prefixed_strings(&bytes, &fname, &mut out, &mut seen);
+    }
+
+    let mut archives = Vec::new();
+    collect_files_recursive(game_dir, "wolf", &mut archives, None);
+    archives.sort();
+    for arch in archives.into_iter().take(32) {
+        if let Ok(entries) = read_wolf_dxa_entries(&arch) {
+            for (ename, bytes) in entries {
+                if out.len() >= MAX_TOTAL_ITEMS {
+                    break;
+                }
+                let fname = Path::new(&ename)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("wolf.dat")
+                    .to_string();
+                let is_mps = fname.to_ascii_lowercase().ends_with(".mps");
+                scan_wolf_file_strings(&bytes, is_mps, &fname, &mut out, &mut seen);
+            }
         }
     }
+
     out
 }
 
@@ -603,14 +1346,14 @@ fn extract_renpy_text_lines(
 ) {
     for line in raw.lines() {
         let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
+        if t.is_empty() || t.starts_with('#') || t.starts_with('$') {
             continue;
         }
         if t.starts_with("define ") {
-            if t.contains("Character(") && t.contains('"') {
+            if t.contains("Character(") && (t.contains('"') || t.contains('\'')) {
                 let strs = extract_rpy_quoted_strings(t);
                 if let Some(first) = strs.first() {
-                    if is_safe_code_string(first) {
+                    if !is_renpy_non_text_token(first) && is_translatable_text(first) {
                         push_extracted(out, seen, first, &format!("{fname} char"));
                     }
                 }
@@ -625,23 +1368,61 @@ fn extract_renpy_text_lines(
             || t.starts_with("label ")
             || t.starts_with("jump ")
             || t.starts_with("call ")
+            || t.starts_with("if ")
+            || t.starts_with("elif ")
+            || t.starts_with("else:")
+            || t.starts_with("python:")
+            || t.starts_with("init ")
+            || t.starts_with("style ")
+            || t.starts_with("transform ")
+            || t.starts_with("screen ")
+            || t.starts_with("default ")
+            || t.starts_with("return")
+            || t.starts_with("import ")
+            || t.starts_with("from ")
+            || t.starts_with("for ")
+            || t.starts_with("while ")
+            || t.starts_with("try:")
+            || t.starts_with("except")
+            || t.starts_with("pass")
+            || t.starts_with("window ")
+            || t.starts_with("voice ")
+            || t.starts_with("pause")
+            || t.starts_with("with ")
+            || t.starts_with("hide ")
+            || t.starts_with("queue ")
+            || t.starts_with("at ")
+            || t.starts_with("align ")
+            || t.starts_with("xpos ")
+            || t.starts_with("ypos ")
+            || t.starts_with("font ")
+            || t.starts_with("color ")
+            || t.starts_with("size ")
+            || t.starts_with("action ")
+            || t.starts_with("hovered ")
+            || t.starts_with("unhovered ")
+            || t.starts_with("keysym ")
         {
             continue;
         }
-        if t.contains('"') {
+        if t.contains('"') || t.contains('\'') {
             let strs = extract_rpy_quoted_strings(t);
-            if t.ends_with(':') {
+            if t.ends_with(':') && (t.starts_with('"') || t.starts_with('\'')) {
                 if let Some(first) = strs.first() {
-                    push_extracted(out, seen, first, &format!("{fname} menu"));
+                    if !is_renpy_non_text_token(first) {
+                        push_extracted(out, seen, first, &format!("{fname} menu"));
+                    }
                 }
             } else if t.contains("_(") || t.starts_with("text ") || t.starts_with("textbutton ") {
                 for s in strs {
-                    if is_safe_code_string(&s) {
+                    if !is_renpy_non_text_token(&s) && is_translatable_text(&s) {
                         push_extracted(out, seen, &s, &format!("{fname} ui"));
                     }
                 }
             } else if let Some(last) = strs.last() {
-                push_extracted(out, seen, last, fname);
+                if !is_renpy_non_text_token(last) {
+                    push_extracted(out, seen, last, fname);
+                }
             }
         }
     }
@@ -706,7 +1487,12 @@ fn decode_pickle_int_le(slice: &[u8]) -> i64 {
 
 fn is_renpy_non_text_token(s: &str) -> bool {
     let t = s.trim();
-    if t.is_empty() || !is_clean_text_str(t) {
+    if t.is_empty() || !is_clean_text_str(t) || !is_translatable_text(t) {
+        return true;
+    }
+    if (t.contains("File \"") && (t.contains("Exception:") || t.contains("line ")))
+        || t.contains("{a=edit:")
+    {
         return true;
     }
     let low = t.to_ascii_lowercase();
@@ -724,7 +1510,51 @@ fn is_renpy_non_text_token(s: &str) -> bool {
     if (t.contains('/') || t.contains('\\')) && !t.contains(' ') && !has_cjk_or_kana(t) {
         return true;
     }
+    if !t.contains(' ') && !has_cjk_or_kana(t) && t.contains('_')
+        && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return true;
+    }
     false
+}
+
+fn is_renpy_ui_literal_noise(s: &str) -> bool {
+    let t = s.trim();
+    if is_renpy_non_text_token(t) {
+        return true;
+    }
+    // Strip [interp], {tag}, and strftime specifiers like %Y %m %d %H %M %S %A %B
+    let mut stripped = String::with_capacity(t.len());
+    let chars: Vec<char> = t.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '[' {
+            while i < chars.len() && chars[i] != ']' {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '{' {
+            while i < chars.len() && chars[i] != '}' {
+                i += 1;
+            }
+            if i < chars.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '%' && i + 1 < chars.len() && chars[i + 1].is_ascii_alphabetic() {
+            i += 2;
+            continue;
+        }
+        stripped.push(c);
+        i += 1;
+    }
+    !stripped.chars().any(|c| c.is_alphabetic())
 }
 
 fn extract_renpy_ast_state(
@@ -795,11 +1625,32 @@ fn extract_renpy_ast_state(
             }
         }
     } else if cls.ends_with(".SLDisplayable") {
+        let disp_name = find_field("displayable")
+            .and_then(|v| match v {
+                PVal::Global(g) => Some(g.as_str()),
+                _ => v.as_str(),
+            })
+            .unwrap_or("");
+        let short_disp = disp_name.rsplit('.').next().unwrap_or(disp_name).to_ascii_lowercase();
+        let allow_positional = matches!(
+            short_disp.as_str(),
+            "text"
+                | "textbutton"
+                | "_textbutton"
+                | "label"
+                | "_label"
+                | "sl2text"
+                | "sl2textbutton"
+                | "sl2label"
+                | "tooltip"
+        );
         let mut exprs: Vec<&str> = Vec::new();
-        if let Some(PVal::List(pos)) = find_field("positional") {
-            for p in pos {
-                if let Some(s) = p.as_str() {
-                    exprs.push(s);
+        if allow_positional {
+            if let Some(PVal::List(pos)) = find_field("positional") {
+                for p in pos {
+                    if let Some(s) = p.as_str() {
+                        exprs.push(s);
+                    }
                 }
             }
         }
@@ -817,9 +1668,9 @@ fn extract_renpy_ast_state(
             }
         }
         for expr in exprs {
-            if expr.contains('"') {
+            if expr.contains('"') || expr.contains('\'') {
                 for lit in extract_rpy_quoted_strings(expr) {
-                    if !is_renpy_non_text_token(&lit) && is_translatable_text(&lit) {
+                    if !is_renpy_ui_literal_noise(&lit) && is_translatable_text(&lit) {
                         push_extracted(out, seen, &lit, &format!("{fname} ui"));
                     }
                 }
@@ -828,11 +1679,21 @@ fn extract_renpy_ast_state(
     } else if cls.ends_with(".PyCode") {
         if let Some(src) = find_field("source").and_then(|v| v.as_str()) {
             for line in src.lines() {
-                if line.contains("Character(") && line.contains('"') {
-                    let strs = extract_rpy_quoted_strings(line);
-                    if let Some(first) = strs.first() {
-                        if !is_renpy_non_text_token(first) && is_translatable_text(first) {
-                            push_extracted(out, seen, first, &format!("{fname} char"));
+                if let Some(pos) = line.find("Character(") {
+                    let after = &line[pos + "Character(".len()..];
+                    let first_arg = after.split([',', ')']).next().unwrap_or("");
+                    if first_arg.contains('"') || first_arg.contains('\'') {
+                        let strs = extract_rpy_quoted_strings(first_arg);
+                        if let Some(first) = strs.first() {
+                            if !is_renpy_ui_literal_noise(first) && is_translatable_text(first) {
+                                push_extracted(out, seen, first, &format!("{fname} char"));
+                            }
+                        }
+                    }
+                } else if line.contains("renpy.notify(") || line.contains("Notify(") {
+                    for lit in extract_rpy_quoted_strings(line) {
+                        if !is_renpy_ui_literal_noise(&lit) && is_translatable_text(&lit) {
+                            push_extracted(out, seen, &lit, &format!("{fname} ui"));
                         }
                     }
                 }
@@ -868,6 +1729,20 @@ fn collect_fallback_pickle_strings(
             }
         }
         _ => {}
+    }
+}
+
+fn unwrap_pickle_str_subclass(cls: &str, args: &PVal) -> Option<String> {
+    if cls.ends_with(".PyExpr") || cls == "PyExpr" {
+        match args {
+            PVal::Tuple(items) | PVal::List(items) => {
+                items.first().and_then(|v| v.as_str()).map(|s| s.to_string())
+            }
+            PVal::Str(s) => Some(s.clone()),
+            _ => None,
+        }
+    } else {
+        None
     }
 }
 
@@ -1320,29 +2195,47 @@ fn parse_pickle_stream(
             }
             0x81 => {
                 // NEWOBJ
-                let Some(_args) = stack.pop() else { break };
+                let Some(args) = stack.pop() else { break };
                 let Some(cls) = stack.pop() else { break };
                 match cls {
-                    PVal::Global(g) | PVal::ObjClass(g) => stack.push(PVal::ObjClass(g)),
+                    PVal::Global(g) | PVal::ObjClass(g) => {
+                        if let Some(s) = unwrap_pickle_str_subclass(&g, &args) {
+                            stack.push(PVal::Str(s));
+                        } else {
+                            stack.push(PVal::ObjClass(g));
+                        }
+                    }
                     _ => stack.push(PVal::Other),
                 }
             }
             0x92 => {
                 // NEWOBJ_EX
                 let Some(_kwargs) = stack.pop() else { break };
-                let Some(_args) = stack.pop() else { break };
+                let Some(args) = stack.pop() else { break };
                 let Some(cls) = stack.pop() else { break };
                 match cls {
-                    PVal::Global(g) | PVal::ObjClass(g) => stack.push(PVal::ObjClass(g)),
+                    PVal::Global(g) | PVal::ObjClass(g) => {
+                        if let Some(s) = unwrap_pickle_str_subclass(&g, &args) {
+                            stack.push(PVal::Str(s));
+                        } else {
+                            stack.push(PVal::ObjClass(g));
+                        }
+                    }
                     _ => stack.push(PVal::Other),
                 }
             }
             0x52 => {
                 // REDUCE
-                let Some(_args) = stack.pop() else { break };
+                let Some(args) = stack.pop() else { break };
                 let Some(func) = stack.pop() else { break };
                 match func {
-                    PVal::Global(g) | PVal::ObjClass(g) => stack.push(PVal::ObjClass(g)),
+                    PVal::Global(g) | PVal::ObjClass(g) => {
+                        if let Some(s) = unwrap_pickle_str_subclass(&g, &args) {
+                            stack.push(PVal::Str(s));
+                        } else {
+                            stack.push(PVal::ObjClass(g));
+                        }
+                    }
                     _ => stack.push(PVal::Other),
                 }
             }
@@ -1644,40 +2537,198 @@ pub fn extract_renpy_deep(game_dir: &Path) -> Vec<(String, String)> {
 
 // ---------- Tyrano / WebShell: .ks + others/*.js + Electron app.asar ----------
 
+fn extract_tyrano_tag_attrs(
+    tag_inner: &str,
+    fname: &str,
+    out: &mut Vec<(String, String)>,
+    seen: &mut HashSet<String>,
+) {
+    let trimmed = tag_inner.trim();
+    let tag_name = trimmed
+        .split(|c: char| c.is_whitespace() || c == ']')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if let Some(txt) = extract_quoted_attr(trimmed, "text") {
+        if !txt.trim_start().starts_with('&') && is_translatable_text(&txt) {
+            let kind = if tag_name == "ptext" {
+                "ptext"
+            } else if tag_name == "button" {
+                "button"
+            } else {
+                "glink"
+            };
+            push_extracted(out, seen, &txt, &format!("{fname} {kind}"));
+        }
+    }
+    if tag_name == "chara_ptext" {
+        if let Some(name) = extract_quoted_attr(trimmed, "name") {
+            if !name.trim_start().starts_with('&') && is_translatable_text(&name) {
+                push_extracted(out, seen, &name, &format!("{fname} speaker"));
+            }
+        }
+    } else if tag_name == "chara_new" {
+        if let Some(jname) = extract_quoted_attr(trimmed, "jname") {
+            if is_translatable_text(&jname) {
+                push_extracted(out, seen, &jname, &format!("{fname} chara"));
+            }
+        }
+    } else if tag_name == "title" {
+        if let Some(name) = extract_quoted_attr(trimmed, "name") {
+            if is_translatable_text(&name) {
+                push_extracted(out, seen, &name, &format!("{fname} title"));
+            }
+        }
+    }
+}
+
 fn extract_tyrano_ks_str(
     raw: &str,
     fname: &str,
     out: &mut Vec<(String, String)>,
     seen: &mut HashSet<String>,
 ) {
+    let mut in_iscript = false;
+    let mut in_html = false;
+    let mut in_block_comment = false;
+
     for line in raw.lines() {
         let t = line.trim();
-        if t.is_empty() || t.starts_with(';') || t.starts_with('*') {
+        if t.is_empty() {
             continue;
         }
-        if t.starts_with('@') || t.starts_with('[') {
-            if let Some(txt) = extract_quoted_attr(t, "text") {
-                push_extracted(out, seen, &txt, &format!("{fname} glink"));
-            }
-            if let Some(name) = extract_quoted_attr(t, "name") {
-                if t.contains("chara_ptext") {
-                    push_extracted(out, seen, &name, &format!("{fname} speaker"));
+        if in_block_comment {
+            if let Some(end) = t.find("*/") {
+                in_block_comment = false;
+                let rest = t[end + 2..].trim();
+                if rest.is_empty() {
+                    continue;
                 }
-            }
-            if t.contains("chara_new") {
-                if let Some(jname) = extract_quoted_attr(t, "jname") {
-                    push_extracted(out, seen, &jname, &format!("{fname} chara"));
-                }
-            }
-            if t.starts_with('@') {
+            } else {
                 continue;
             }
         }
-        let plain = strip_tyrano_inline_tags(t);
-        if is_translatable_text(&plain) {
-            push_extracted(out, seen, t, fname);
+        if t.starts_with("/*") {
+            if !t.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
+        let low = t.to_ascii_lowercase();
+        if in_iscript {
+            if low.starts_with("[endscript") || low.starts_with("@endscript") || low.contains("[endscript]") {
+                in_iscript = false;
+            }
+            continue;
+        }
+        if in_html {
+            if low.starts_with("[endhtml") || low.starts_with("@endhtml") || low.contains("[endhtml]") {
+                in_html = false;
+            }
+            continue;
+        }
+        if low.starts_with("[iscript") || low.starts_with("@iscript") {
+            if !low.contains("[endscript]") {
+                in_iscript = true;
+            }
+            continue;
+        }
+        if low.starts_with("[html") || low.starts_with("@html") {
+            if !low.contains("[endhtml]") {
+                in_html = true;
+            }
+            continue;
+        }
+        if t.starts_with(';') || t.starts_with('*') {
+            continue;
+        }
+        if let Some(after_hash) = t.strip_prefix('#') {
+            let sp = after_hash.trim();
+            if !sp.is_empty() && !sp.starts_with('&') && is_translatable_text(sp) {
+                push_extracted(out, seen, sp, &format!("{fname} speaker"));
+            }
+            continue;
+        }
+        if t.starts_with('@') {
+            extract_tyrano_tag_attrs(&t[1..], fname, out, seen);
+            continue;
+        }
+
+        // Split line into inline `[tag ...]` blocks and plain dialogue text segments
+        // so extracted segments match Tyrano runtime `tags.text` (`pm.val`) 1:1.
+        // Quote-aware scanning avoids breaking on `]` inside attribute values like `x="&tf.arr[0]"`.
+        let mut pos = 0usize;
+        while pos < t.len() {
+            if let Some(rel_lb) = t[pos..].find('[') {
+                let seg = t[pos..pos + rel_lb].trim();
+                if !seg.is_empty()
+                    && !seg.starts_with('&')
+                    && !is_tyrano_attr_leak(seg)
+                    && is_translatable_text(seg)
+                {
+                    push_extracted(out, seen, seg, fname);
+                }
+                let tag_start = pos + rel_lb + 1;
+                if let Some(rb) = find_tyrano_tag_end(t, tag_start) {
+                    let inner = &t[tag_start..rb];
+                    extract_tyrano_tag_attrs(inner, fname, out, seen);
+                    pos = rb + 1;
+                } else {
+                    break;
+                }
+            } else {
+                let seg = t[pos..].trim();
+                if !seg.is_empty()
+                    && !seg.starts_with('&')
+                    && !is_tyrano_attr_leak(seg)
+                    && is_translatable_text(seg)
+                {
+                    push_extracted(out, seen, seg, fname);
+                }
+                break;
+            }
         }
     }
+}
+
+fn find_tyrano_tag_end(s: &str, start: usize) -> Option<usize> {
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (rel_idx, ch) in s[start..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+        } else if ch == ']' {
+            return Some(start + rel_idx);
+        }
+    }
+    None
+}
+
+fn is_tyrano_attr_leak(seg: &str) -> bool {
+    let t = seg.trim();
+    t.contains("exp=\"")
+        || t.contains("storage=\"")
+        || t.contains("target=\"")
+        || t.contains("folder=\"")
+        || t.contains("preexp=\"")
+        || t.contains("x=\"&")
+        || t.contains("y=\"&")
+        || t.contains("&tf.")
+        || t.contains("&sf.")
+        || t.contains("&mp.")
+        || (t.starts_with('"') && t.contains("=\""))
 }
 
 fn walk_asar_node(
@@ -1716,7 +2767,10 @@ fn walk_asar_node(
     }
     let low = prefix.to_ascii_lowercase();
     let is_ks = (low.contains("scenario/") || low.starts_with("data/")) && low.ends_with(".ks");
-    let is_js = low.contains("data/others/") && low.ends_with(".js");
+    let is_js = low.contains("data/others/")
+        && low.ends_with(".js")
+        && !low.ends_with(".builder.js")
+        && !low.ends_with(".min.js");
     if !is_ks && !is_js {
         return;
     }
@@ -1781,6 +2835,7 @@ pub fn extract_tyrano_deep(game_dir: &Path) -> Vec<(String, String)> {
         }
     }
     files.sort();
+    let unpacked_ks_count = files.len();
     for file in files {
         let fname = file
             .file_name()
@@ -1808,14 +2863,20 @@ pub fn extract_tyrano_deep(game_dir: &Path) -> Vec<(String, String)> {
     js_files.sort();
     for jf in js_files.into_iter().take(150) {
         let fname = jf.file_name().and_then(|s| s.to_str()).unwrap_or("other.js");
+        let low = fname.to_ascii_lowercase();
+        if low.ends_with(".builder.js") || low.ends_with(".min.js") {
+            continue;
+        }
         if let Some(src) = read_text_smart(&jf) {
             extract_js_string_literals(&src, &format!("TyranoJS:{fname}"), &mut out, &mut seen);
         }
     }
 
-    let asar = game_dir.join("resources").join("app.asar");
-    if asar.is_file() {
-        extract_asar_archive(&asar, &mut out, &mut seen);
+    if unpacked_ks_count == 0 {
+        let asar = game_dir.join("resources").join("app.asar");
+        if asar.is_file() {
+            extract_asar_archive(&asar, &mut out, &mut seen);
+        }
     }
 
     out
@@ -2331,29 +3392,48 @@ fn scan_srpg_dts_strings(
     }
 }
 
+pub fn is_srpg_dts_encrypted(game_dir: &Path) -> bool {
+    let dts = game_dir.join("data.dts");
+    let Ok(mut f) = File::open(&dts) else {
+        return false;
+    };
+    let mut header = [0u8; 8];
+    if f.read_exact(&mut header).is_err() {
+        return false;
+    }
+    &header[0..4] == b"SDTS" && u32::from_le_bytes([header[4], header[5], header[6], header[7]]) != 0
+}
+
 pub fn extract_srpg_static(game_dir: &Path) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    let plugin_dir = game_dir.join("Plugin");
-    if plugin_dir.is_dir() {
-        let mut js_files = Vec::new();
-        collect_files_recursive(&plugin_dir, "js", &mut js_files, None);
-        js_files.sort();
-        for jf in js_files.into_iter().take(250) {
-            let fname = jf
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("plugin.js")
-                .to_string();
-            if let Some(src) = read_text_smart(&jf) {
-                extract_js_string_literals(&src, &format!("SRPGPlugin:{fname}"), &mut out, &mut seen);
+    for folder in ["Plugin", "Script"] {
+        let dir = game_dir.join(folder);
+        if dir.is_dir() {
+            let mut js_files = Vec::new();
+            collect_files_recursive(&dir, "js", &mut js_files, None);
+            js_files.sort();
+            for jf in js_files.into_iter().take(250) {
+                let fname = jf
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("plugin.js")
+                    .to_string();
+                if let Some(src) = read_text_smart(&jf) {
+                    extract_js_string_literals(
+                        &src,
+                        &format!("SRPG{folder}:{fname}"),
+                        &mut out,
+                        &mut seen,
+                    );
+                }
             }
         }
     }
 
     let dts = game_dir.join("data.dts");
-    if dts.is_file() {
+    if dts.is_file() && !is_srpg_dts_encrypted(game_dir) {
         if let Ok(f) = File::open(&dts) {
             let mut buf = Vec::new();
             let _ = f.take(128 * 1024 * 1024).read_to_end(&mut buf);
@@ -2469,6 +3549,106 @@ mod tests {
             .collect();
         assert!(wset.contains("勇者の剣"));
 
+        // 1b. WOLF control-code & resource filter + DXA (.wolf) archive + encrypted Pro detection
+        assert!(is_wolf_translatable_string("\\cself[0]の攻撃！\\r[漢字,かんじ]"));
+        assert!(is_wolf_translatable_string("@12\nおはようございます"));
+        assert!(!is_wolf_translatable_string("@12"));
+        assert!(!is_wolf_translatable_string("CharaChip/hero.png"));
+        assert!(!is_wolf_translatable_string("\\E\\."));
+
+        // Synthetic unencrypted DXA v5 archive containing DataBase.dat
+        let dxa_dir = dir.0.join("wolf_dxa");
+        fs::create_dir_all(&dxa_dir).unwrap();
+        let entry_name = b"DataBase.dat\0";
+        let mut name_table = Vec::new();
+        name_table.extend_from_slice(&4u16.to_le_bytes()); // 16 bytes uppercase padded
+        name_table.extend_from_slice(&0u16.to_le_bytes());
+        let mut up_buf = b"DATABASE.DAT\0".to_vec();
+        up_buf.resize(16, 0);
+        name_table.extend_from_slice(&up_buf);
+        name_table.extend_from_slice(entry_name);
+
+        let mut file_table = Vec::new();
+        file_table.extend_from_slice(&0u32.to_le_bytes()); // name_off
+        file_table.extend_from_slice(&0x20u32.to_le_bytes()); // FILE_ATTRIBUTE_ARCHIVE
+        file_table.extend_from_slice(&[0u8; 24]); // timestamps
+        file_table.extend_from_slice(&0u32.to_le_bytes()); // data_addr = 0
+        file_table.extend_from_slice(&(wdat.len() as u32).to_le_bytes()); // data_size
+        file_table.extend_from_slice(&u32::MAX.to_le_bytes()); // uncompressed
+
+        let data_start = 0x18u32;
+        let name_addr = data_start + wdat.len() as u32;
+        let file_addr = name_addr + name_table.len() as u32;
+        let dir_addr = file_addr + file_table.len() as u32;
+        let head_size = (name_table.len() + file_table.len()) as u32;
+        let mut dxa = Vec::new();
+        dxa.extend_from_slice(b"DX");
+        dxa.extend_from_slice(&5u16.to_le_bytes());
+        dxa.extend_from_slice(&head_size.to_le_bytes());
+        dxa.extend_from_slice(&data_start.to_le_bytes());
+        dxa.extend_from_slice(&name_addr.to_le_bytes());
+        dxa.extend_from_slice(&file_addr.to_le_bytes());
+        dxa.extend_from_slice(&dir_addr.to_le_bytes());
+        dxa.extend_from_slice(&wdat);
+        dxa.extend_from_slice(&name_table);
+        dxa.extend_from_slice(&file_table);
+        fs::write(dxa_dir.join("Data.wolf"), &dxa).unwrap();
+        let (ext_cnt, enc_cnt) = inspect_wolf_archives(&dxa_dir);
+        assert_eq!((ext_cnt, enc_cnt), (1, 0));
+        let dxa_items: HashSet<String> = extract_wolf_static(&dxa_dir).into_iter().map(|(o, _)| o).collect();
+        assert!(dxa_items.contains("勇者の剣"));
+
+        let pro_dir = dir.0.join("wolf_pro");
+        fs::create_dir_all(&pro_dir).unwrap();
+        fs::write(pro_dir.join("Data.wolf"), vec![0x77u8; 64]).unwrap();
+        assert_eq!(inspect_wolf_archives(&pro_dir), (0, 1));
+
+        // 1c. Real DXA relative file_addr/dir_addr + WOLF 3-pass encrypted .dat and .mps
+        let rel_dir = dir.0.join("wolf_rel_enc");
+        fs::create_dir_all(&rel_dir).unwrap();
+        let mut enc_dat = vec![0x12, b'P', 0x00, 0x34, 0x00, b'T', b'U', b'K', 0x00, 0x56];
+        let enc_msg = "魔法の杖で攻撃！\0".as_bytes();
+        enc_dat.extend_from_slice(&(enc_msg.len() as u32).to_le_bytes());
+        enc_dat.extend_from_slice(enc_msg);
+        wolf_decrypt_3pass(&mut enc_dat, 0x0A, [0x12, 0x34, 0x56]); // XOR is self-inverse
+
+        let rel_file_addr = name_table.len() as u32;
+        let rel_dir_addr = (name_table.len() + file_table.len()) as u32;
+        let mut rel_ft = file_table.clone();
+        rel_ft[36..40].copy_from_slice(&(enc_dat.len() as u32).to_le_bytes());
+        let rel_name_addr = data_start + enc_dat.len() as u32;
+        let mut dxa_rel = Vec::new();
+        dxa_rel.extend_from_slice(b"DX");
+        dxa_rel.extend_from_slice(&5u16.to_le_bytes());
+        dxa_rel.extend_from_slice(&head_size.to_le_bytes());
+        dxa_rel.extend_from_slice(&data_start.to_le_bytes());
+        dxa_rel.extend_from_slice(&rel_name_addr.to_le_bytes());
+        dxa_rel.extend_from_slice(&rel_file_addr.to_le_bytes());
+        dxa_rel.extend_from_slice(&rel_dir_addr.to_le_bytes());
+        dxa_rel.extend_from_slice(&enc_dat);
+        dxa_rel.extend_from_slice(&name_table);
+        dxa_rel.extend_from_slice(&rel_ft);
+        fs::write(rel_dir.join("BasicData.wolf"), &dxa_rel).unwrap();
+        assert_eq!(inspect_wolf_archives(&rel_dir), (1, 0));
+        let rel_items: HashSet<String> = extract_wolf_static(&rel_dir).into_iter().map(|(o, _)| o).collect();
+        assert!(rel_items.contains("魔法の杖で攻撃！"));
+
+        // Loose encrypted .mps (header 0x14 bytes)
+        let mps_dir = dir.0.join("wolf_mps").join("Data").join("MapData");
+        fs::create_dir_all(&mps_dir).unwrap();
+        let mut enc_mps = vec![0u8; 0x14];
+        enc_mps[0] = 0x21;
+        enc_mps[3] = 0x43;
+        enc_mps[6] = b'U';
+        enc_mps[9] = 0x65;
+        let mps_msg = "王都の広場へようこそ！\0".as_bytes();
+        enc_mps.extend_from_slice(&(mps_msg.len() as u32).to_le_bytes());
+        enc_mps.extend_from_slice(mps_msg);
+        wolf_decrypt_3pass(&mut enc_mps, 0x14, [0x21, 0x43, 0x65]);
+        fs::write(mps_dir.join("Map001.mps"), &enc_mps).unwrap();
+        let mps_items: HashSet<String> = extract_wolf_static(&dir.0.join("wolf_mps")).into_iter().map(|(o, _)| o).collect();
+        assert!(mps_items.contains("王都の広場へようこそ！"));
+
         // 2. KiriKiri UTF-16LE BOM .ks + unencrypted .xp3
         let kr_dir = dir.0.join("krkr");
         fs::create_dir_all(&kr_dir).unwrap();
@@ -2539,7 +3719,8 @@ mod tests {
             .into_iter()
             .map(|(o, _)| o)
             .collect();
-        assert!(tyset.contains("ASAR内シナリオ台詞[p]"));
+        assert!(tyset.contains("ASAR内シナリオ台詞"));
+        assert!(!tyset.contains("ASAR内シナリオ台詞[p]"));
 
         // 4. Ren'Py .rpyc
         let rp_game = dir.0.join("renpy").join("game");
@@ -2735,5 +3916,182 @@ mod tests {
             assert!(is_clean_text_str(orig), "Unexpected garbled entry: {orig:?}");
             assert!(!orig.contains("renpy.ast"));
         }
+    }
+
+    #[test]
+    fn tyrano_renpy_rgss_tightened_extraction() {
+        let dir = TempDir::new("tight_ext");
+
+        // 1. Tyrano: splits [p]/[r], skips [iscript]/[html], strips #speaker, rejects &expr
+        let ty_scen = dir.0.join("tyrano").join("data").join("scenario");
+        fs::create_dir_all(&ty_scen).unwrap();
+        fs::write(
+            ty_scen.join("s1.ks"),
+            "#アリス\nこんにちは！[r]元気ですか？[p]\n[glink text=\"&f.day\"]\n[glink text=\"進む\"]\n[iscript]\nvar x = \"デバッグ\";\n[endscript]\n",
+        )
+        .unwrap();
+        let ty_items: HashSet<String> = extract_tyrano_deep(&dir.0.join("tyrano"))
+            .into_iter()
+            .map(|(o, _)| o)
+            .collect();
+        assert!(ty_items.contains("アリス"));
+        assert!(ty_items.contains("こんにちは！"));
+        assert!(ty_items.contains("元気ですか？"));
+        assert!(ty_items.contains("進む"));
+        assert!(!ty_items.contains("#アリス"));
+        assert!(!ty_items.contains("&f.day"));
+        assert!(!ty_items.contains("デバッグ"));
+
+        // 2. Ren'Py: English Character / textbutton / single quotes, skips Python/if/traceback
+        let rp_game = dir.0.join("renpy").join("game");
+        fs::create_dir_all(&rp_game).unwrap();
+        fs::write(
+            rp_game.join("en.rpy"),
+            "define a = Character(\"Alice\")\nscreen main_menu():\n    textbutton 'Start Game' action Start()\n    if flag == \"debug_flag\":\n        $ score = \"internal_var\"\n    \"Hello world!\"\n",
+        )
+        .unwrap();
+        let rp_items: HashSet<String> = extract_renpy_deep(&dir.0.join("renpy"))
+            .into_iter()
+            .map(|(o, _)| o)
+            .collect();
+        assert!(rp_items.contains("Alice"));
+        assert!(rp_items.contains("Start Game"));
+        assert!(rp_items.contains("Hello world!"));
+        assert!(!rp_items.contains("debug_flag"));
+        assert!(!rp_items.contains("internal_var"));
+
+        // 3. RGSS: skips Animations.rvdata2 & Ruby interpolation #{...}
+        let rg_data = dir.0.join("rgss").join("Data");
+        fs::create_dir_all(&rg_data).unwrap();
+        let mut anim = vec![0x04u8, 0x08, b'[', 0x06, b'"', 0x0b];
+        anim.extend_from_slice("斬撃".as_bytes());
+        fs::write(rg_data.join("Animations.rvdata2"), &anim).unwrap();
+        let rg_items: HashSet<String> = extract_rgss_static(&dir.0.join("rgss"))
+            .into_iter()
+            .map(|(o, _)| o)
+            .collect();
+        assert!(!rg_items.contains("斬撃"));
+    }
+
+    #[test]
+    fn renpy_pyexpr_tyrano_quotes_and_rgss_ruby_literals() {
+        // 1. Ren'Py .rpyc NEWOBJ(renpy.ast.PyExpr, ...) in SLDisplayable & PyCode Character(...)
+        let mut pk = vec![0x80u8, 0x02];
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.push(0x8c);
+            buf.push(s.len() as u8);
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let push_pyexpr = |buf: &mut Vec<u8>, s: &str| {
+            buf.push(0x63);
+            buf.extend_from_slice(b"renpy.ast\nPyExpr\n");
+            push_str(buf, s);
+            buf.push(0x85); // TUPLE1
+            buf.push(0x81); // NEWOBJ
+        };
+
+        // SLDisplayable("textbutton", positional=[PyExpr("_(\"Start Game\")")], keyword=[("tooltip", PyExpr("'Begin adventure'"))])
+        pk.push(0x63);
+        pk.extend_from_slice(b"renpy.ast\nSLDisplayable\n");
+        pk.push(0x4e);
+        pk.push(0x85);
+        pk.push(0x81);
+        pk.push(0x28); // MARK for dict
+        push_str(&mut pk, "displayable");
+        pk.push(0x63);
+        pk.extend_from_slice(b"renpy.sl2.sldisplayables\nsl2textbutton\n");
+        push_str(&mut pk, "positional");
+        pk.push(0x5d); // EMPTY_LIST
+        push_pyexpr(&mut pk, "_(\"Start Game\")");
+        pk.push(0x61); // APPEND
+        push_str(&mut pk, "keyword");
+        pk.push(0x5d);
+        push_str(&mut pk, "tooltip");
+        push_pyexpr(&mut pk, "'Begin adventure'");
+        pk.push(0x86); // TUPLE2
+        pk.push(0x61);
+        pk.push(0x64); // DICT
+        pk.push(0x62); // BUILD
+        pk.push(0x30); // POP
+
+        // SLDisplayable("add", positional=[PyExpr("\"images/bg.png\"")], keyword=[]) -> positional must be skipped
+        pk.push(0x63);
+        pk.extend_from_slice(b"renpy.ast\nSLDisplayable\n");
+        pk.push(0x4e);
+        pk.push(0x85);
+        pk.push(0x81);
+        pk.push(0x28);
+        push_str(&mut pk, "displayable");
+        pk.push(0x63);
+        pk.extend_from_slice(b"renpy.sl2.sldisplayables\nsl2add\n");
+        push_str(&mut pk, "positional");
+        pk.push(0x5d);
+        push_pyexpr(&mut pk, "\"images/bg.png\"");
+        pk.push(0x61);
+        pk.push(0x64);
+        pk.push(0x62);
+        pk.push(0x30);
+
+        // PyCode(source="define m = Character('Marie', color=\"#fff\")")
+        pk.push(0x63);
+        pk.extend_from_slice(b"renpy.ast\nPyCode\n");
+        pk.push(0x4e);
+        pk.push(0x85);
+        pk.push(0x81);
+        pk.push(0x28);
+        push_str(&mut pk, "source");
+        push_str(&mut pk, "define m = Character('Marie', color=\"#fff\")\ndefine a = Character(\"[A]\", color=\"#000\")");
+        pk.push(0x64);
+        pk.push(0x62);
+        pk.push(0x2e); // STOP
+
+        let mut rp_out = Vec::new();
+        let mut rp_seen = HashSet::new();
+        parse_pickle_stream(&pk, true, "screens.rpyc", &mut rp_out, &mut rp_seen);
+        let rp_texts: HashSet<String> = rp_out.into_iter().map(|(o, _)| o).collect();
+        assert!(rp_texts.contains("Start Game"));
+        assert!(rp_texts.contains("Begin adventure"));
+        assert!(rp_texts.contains("Marie"));
+        assert!(!rp_texts.contains("images/bg.png"));
+        assert!(!rp_texts.contains("[A]"));
+
+        // 2. Tyrano: quote-aware [tag] splitting + *.builder.js skip
+        let dir = TempDir::new("ty_rgss_fix");
+        let ty_scen = dir.0.join("ty").join("data").join("scenario");
+        let ty_others = dir.0.join("ty").join("data").join("others");
+        fs::create_dir_all(&ty_scen).unwrap();
+        fs::create_dir_all(&ty_others).unwrap();
+        fs::write(
+            ty_scen.join("config.ks"),
+            "[button x=\"&tf.config_x[0]\" y=\"&tf.config_y_bgm\" exp=\"tf.v=10\"]\nメニュー[p]\n",
+        )
+        .unwrap();
+        fs::write(
+            ty_others.join("tb_auto_save_load.builder.js"),
+            "var label = \"オートセーブ\";\n",
+        )
+        .unwrap();
+        let ty_texts: HashSet<String> = extract_tyrano_deep(&dir.0.join("ty"))
+            .into_iter()
+            .map(|(o, _)| o)
+            .collect();
+        assert!(ty_texts.contains("メニュー"));
+        assert!(!ty_texts.iter().any(|s| s.contains("tf.config_y_bgm")));
+        assert!(!ty_texts.contains("オートセーブ"));
+
+        // 3. RGSS Ruby literals: skip regex / raise / inline comment, preserve \G
+        let mut rg_out = Vec::new();
+        let mut rg_seen = HashSet::new();
+        extract_ruby_code_literals(
+            "msg = \"ソウルを %s\\\\G 手に入れた！\" # \"コメント内の文字\"\nre = \"/<フレーム速度=(\\d+)>/\"\nraise \"エラー：設定に誤り\"\n",
+            "Data/Scripts.rvdata2",
+            &mut rg_out,
+            &mut rg_seen,
+        );
+        let rg_texts: HashSet<String> = rg_out.into_iter().map(|(o, _)| o).collect();
+        assert!(rg_texts.contains("ソウルを %s\\G 手に入れた！"));
+        assert!(!rg_texts.contains("コメント内の文字"));
+        assert!(!rg_texts.iter().any(|s| s.contains("フレーム速度")));
+        assert!(!rg_texts.iter().any(|s| s.contains("エラー")));
     }
 }

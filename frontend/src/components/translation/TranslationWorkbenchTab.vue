@@ -26,8 +26,10 @@ import {
   getBatchTranslationStatus,
   importTranslationFile,
   importTranslationRaw,
+  isTranslationSupportedEngine,
   pickOpenTranslationFile,
   pickSaveTranslationFile,
+  clearTranslationProjectEntries,
   queryTranslationEntries,
   saveTermGlossary,
   startBatchTranslation,
@@ -58,6 +60,8 @@ const errorMsg = ref<string | null>(null);
 const selectedProviderId = ref<string>(store.aiSettings?.activeProviderId ?? "");
 const batchScope = ref<BatchScope>("untranslated-only");
 const extracting = ref(false);
+const clearingEntries = ref(false);
+const confirmClearEntries = ref(false);
 const rowBusy = ref<Record<string, boolean>>({});
 
 // Custom project modal & delete confirmation
@@ -83,9 +87,19 @@ const exportFormat = ref<ExportFormat>("manual-trans-json");
 const exportOnlyTranslated = ref(false);
 const exportPreviewText = ref("");
 
+const maskedLibraryIds = computed(
+  () =>
+    new Set(
+      store.library
+        .filter((g) => !isTranslationSupportedEngine(g.config.engineOverride || g.detectedEngine))
+        .map((g) => g.id)
+    )
+);
+
 const projectOptions = computed(() => {
   const map = new Map<string, { id: string; title: string; gameDir: string | null; engineId: string | null }>();
   for (const g of store.library) {
+    if (maskedLibraryIds.value.has(g.id)) continue;
     map.set(g.id, {
       id: g.id,
       title: g.title,
@@ -94,6 +108,7 @@ const projectOptions = computed(() => {
     });
   }
   for (const p of store.translationProjects) {
+    if (maskedLibraryIds.value.has(p.projectId)) continue;
     if (!map.has(p.projectId)) {
       map.set(p.projectId, {
         id: p.projectId,
@@ -103,7 +118,7 @@ const projectOptions = computed(() => {
       });
     }
   }
-  if (!map.has(store.activeTranslationProjectId)) {
+  if (!map.has(store.activeTranslationProjectId) && !maskedLibraryIds.value.has(store.activeTranslationProjectId)) {
     map.set(store.activeTranslationProjectId, {
       id: store.activeTranslationProjectId,
       title: t("translation.defaultProjectTitle"),
@@ -111,8 +126,26 @@ const projectOptions = computed(() => {
       engineId: null,
     });
   }
+  if (map.size === 0) {
+    map.set("custom-default", {
+      id: "custom-default",
+      title: t("translation.defaultProjectTitle"),
+      gameDir: null,
+      engineId: null,
+    });
+  }
   return Array.from(map.values());
 });
+
+watch(
+  [() => store.activeTranslationProjectId, maskedLibraryIds, projectOptions],
+  ([activeId]) => {
+    if (maskedLibraryIds.value.has(activeId) || !projectOptions.value.some((p) => p.id === activeId)) {
+      store.activeTranslationProjectId = projectOptions.value[0]?.id ?? "custom-default";
+    }
+  },
+  { immediate: true }
+);
 
 const currentProject = computed(
   () =>
@@ -130,7 +163,11 @@ const isLibraryGame = computed(() =>
 
 const activeTransSession = computed(() => {
   const readySess = store.readySessions.find((s) => s.sessionId === store.activeSessionId) ?? store.readySessions[0];
-  return readySess && readySess.ready?.capabilities.includes("translation.runtime") ? readySess : null;
+  return readySess &&
+    readySess.ready?.capabilities.includes("translation.runtime") &&
+    isTranslationSupportedEngine(readySess.ready?.engineId)
+    ? readySess
+    : null;
 });
 
 const batchStatus = computed(() => store.batchProgressMap[currentProject.value.id] ?? null);
@@ -220,6 +257,7 @@ watch(
   () => {
     offset.value = 0;
     confirmDeleteProj.value = false;
+    confirmClearEntries.value = false;
     void loadEntries();
     void syncBatchStatusOnce();
   }
@@ -301,8 +339,8 @@ async function handleDeleteProject() {
     store.batchProgressMap = nextMap;
     await store.refreshTranslationMeta();
     const fallbackId =
-      store.library[0]?.id ??
-      store.translationProjects.find((p) => p.projectId !== pid)?.projectId ??
+      projectOptions.value.find((p) => p.id !== pid)?.id ??
+      store.translationProjects.find((p) => p.projectId !== pid && !maskedLibraryIds.value.has(p.projectId))?.projectId ??
       "custom-default";
     store.activeTranslationProjectId = fallbackId;
     noticeMsg.value = t("translation.projectDeleted");
@@ -346,6 +384,40 @@ async function handleExtractText() {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
     extracting.value = false;
+  }
+}
+
+async function handleClearProjectEntries() {
+  clearingEntries.value = true;
+  confirmClearEntries.value = false;
+  noticeMsg.value = null;
+  errorMsg.value = null;
+  try {
+    const rep = await clearTranslationProjectEntries(
+      currentProject.value.id,
+      currentProject.value.title
+    );
+    stopBatchPolling();
+    offset.value = 0;
+    if (rep.cleared > 0) {
+      noticeMsg.value =
+        rep.keptLocked > 0
+          ? t("translation.clearAllDoneWithLocked", {
+              cleared: rep.cleared,
+              locked: rep.keptLocked,
+            })
+          : t("translation.clearAllDone", { cleared: rep.cleared });
+    } else if (rep.keptLocked > 0) {
+      noticeMsg.value = t("translation.clearAllOnlyLocked", { locked: rep.keptLocked });
+    } else {
+      noticeMsg.value = t("translation.clearAllEmpty");
+    }
+    await loadEntries();
+    await store.refreshTranslationMeta();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    clearingEntries.value = false;
   }
 }
 
@@ -501,11 +573,25 @@ async function handleImportFromRaw() {
   }
 }
 
+function sanitizeExportFileName(raw: string, fallback: string): string {
+  let name = raw
+    .replace(/[<>:"/\\|?*\u0000-\u001F]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/[. ]+$/g, "");
+  if (!name) name = fallback || "translation";
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(name)) {
+    name = `${name}_`;
+  }
+  return name.slice(0, 120);
+}
+
 function defaultExtForFormat(fmt: ExportFormat): { name: string; ext: string } {
-  if (fmt === "manual-trans-json") return { name: "ManualTransFile.json", ext: "json" };
-  if (fmt === "project-json") return { name: `${currentProject.value.id}_project.json`, ext: "json" };
-  if (fmt === "csv") return { name: `${currentProject.value.id}.csv`, ext: "csv" };
-  return { name: `${currentProject.value.id}.txt`, ext: "txt" };
+  const base = sanitizeExportFileName(currentProject.value.title, currentProject.value.id);
+  if (fmt === "manual-trans-json") return { name: `${base}.json`, ext: "json" };
+  if (fmt === "project-json") return { name: `${base}_project.json`, ext: "json" };
+  if (fmt === "csv") return { name: `${base}.csv`, ext: "csv" };
+  return { name: `${base}.txt`, ext: "txt" };
 }
 
 async function handleExportToFile() {
@@ -645,6 +731,36 @@ async function handlePushToRunningGame() {
           <Sparkles class="h-3.5 w-3.5 text-amber-400" />
           {{ extracting ? t("translation.extracting") : t("translation.extractBtn") }}
         </button>
+
+        <template v-if="!confirmClearEntries">
+          <button
+            type="button"
+            :disabled="clearingEntries || extracting"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/30 bg-slate-950/70 px-3 py-1.5 text-xs text-rose-300 hover:bg-rose-500/15 disabled:opacity-50"
+            @click="confirmClearEntries = true"
+          >
+            <Trash2 class="h-3.5 w-3.5 text-rose-400" />
+            {{ clearingEntries ? t("translation.clearingAll") : t("translation.clearAllBtn") }}
+          </button>
+        </template>
+        <template v-else>
+          <button
+            type="button"
+            :disabled="clearingEntries"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-500 disabled:opacity-50"
+            @click="handleClearProjectEntries"
+          >
+            {{ t("translation.confirmClearAll") }}
+          </button>
+          <button
+            type="button"
+            :disabled="clearingEntries"
+            class="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+            @click="confirmClearEntries = false"
+          >
+            {{ t("translation.cancel") }}
+          </button>
+        </template>
 
         <select
           v-model="selectedProviderId"

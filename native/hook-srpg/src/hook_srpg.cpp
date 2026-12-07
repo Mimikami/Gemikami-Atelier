@@ -36,14 +36,69 @@ std::atomic<DWORD> g_sta_tid{0};
 std::atomic<bool> g_agent_loaded{false};
 std::atomic<bool> g_ready_sent{false};
 std::atomic<bool> g_has_locks{false};
+std::atomic<bool> g_trans_font_unify{false};
+std::mutex g_title_mu;
+std::wstring g_orig_window_title_w;
+std::wstring g_last_applied_title_w;
 
 using CoCreateInstance_t = HRESULT(WINAPI*)(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
 using PeekMessageW_t = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
 using PeekMessageA_t = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
+using CreateFontIndirectW_t = HFONT(WINAPI*)(const LOGFONTW*);
+using CreateFontW_t = HFONT(WINAPI*)(int, int, int, int, int, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, LPCWSTR);
 
 CoCreateInstance_t g_orig_CoCreateInstance = nullptr;
 PeekMessageW_t g_orig_PeekMessageW = nullptr;
 PeekMessageA_t g_orig_PeekMessageA = nullptr;
+CreateFontIndirectW_t g_orig_CreateFontIndirectW = nullptr;
+CreateFontW_t g_orig_CreateFontW = nullptr;
+
+bool is_symbol_or_icon_font_w(const wchar_t* face) {
+    if (!face || !*face) return false;
+    std::wstring lower;
+    for (const wchar_t* p = face; *p; ++p) {
+        wchar_t ch = *p;
+        lower.push_back((ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch + (L'a' - L'A')) : ch);
+    }
+    static constexpr const wchar_t* kSkip[] = {
+        L"symbol", L"wingding", L"webding", L"marlett",
+        L"fontawesome", L"segoe mdl2", L"segoe fluent",
+    };
+    for (const wchar_t* pat : kSkip) {
+        if (lower.find(pat) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+HFONT WINAPI hook_CreateFontIndirectW(const LOGFONTW* lplf) {
+    if (!g_orig_CreateFontIndirectW) return nullptr;
+    if (g_trans_font_unify.load() && lplf && lplf->lfCharSet != SYMBOL_CHARSET && !is_symbol_or_icon_font_w(lplf->lfFaceName)) {
+        LOGFONTW copy = *lplf;
+        wcsncpy_s(copy.lfFaceName, LF_FACESIZE, L"Microsoft YaHei", _TRUNCATE);
+        copy.lfCharSet = GB2312_CHARSET;
+        return g_orig_CreateFontIndirectW(&copy);
+    }
+    return g_orig_CreateFontIndirectW(lplf);
+}
+
+HFONT WINAPI hook_CreateFontW(
+    int cHeight, int cWidth, int cEscapement, int cOrientation, int cWeight,
+    DWORD bItalic, DWORD bUnderline, DWORD bStrikeOut, DWORD iCharSet,
+    DWORD iOutPrecision, DWORD iClipPrecision, DWORD iQuality,
+    DWORD iPitchAndFamily, LPCWSTR pszFaceName) {
+    if (!g_orig_CreateFontW) return nullptr;
+    if (g_trans_font_unify.load() && iCharSet != SYMBOL_CHARSET && !is_symbol_or_icon_font_w(pszFaceName)) {
+        return g_orig_CreateFontW(
+            cHeight, cWidth, cEscapement, cOrientation, cWeight,
+            bItalic, bUnderline, bStrikeOut, GB2312_CHARSET,
+            iOutPrecision, iClipPrecision, iQuality, iPitchAndFamily,
+            L"Microsoft YaHei");
+    }
+    return g_orig_CreateFontW(
+        cHeight, cWidth, cEscapement, cOrientation, cWeight,
+        bItalic, bUnderline, bStrikeOut, iCharSet,
+        iOutPrecision, iClipPrecision, iQuality, iPitchAndFamily, pszFaceName);
+}
 
 struct StaTask {
     std::function<void()> fn;
@@ -397,11 +452,14 @@ void install_hooks() {
     if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) return;
     if (!GetModuleHandleW(L"ole32.dll")) LoadLibraryW(L"ole32.dll");
     if (!GetModuleHandleW(L"user32.dll")) LoadLibraryW(L"user32.dll");
+    if (!GetModuleHandleW(L"gdi32.dll")) LoadLibraryW(L"gdi32.dll");
     if (MH_CreateHookApi(L"combase", "CoCreateInstance", reinterpret_cast<LPVOID>(&hook_CoCreateInstance), reinterpret_cast<LPVOID*>(&g_orig_CoCreateInstance)) != MH_OK) {
         MH_CreateHookApi(L"ole32", "CoCreateInstance", reinterpret_cast<LPVOID>(&hook_CoCreateInstance), reinterpret_cast<LPVOID*>(&g_orig_CoCreateInstance));
     }
     MH_CreateHookApi(L"user32", "PeekMessageW", reinterpret_cast<LPVOID>(&hook_PeekMessageW), reinterpret_cast<LPVOID*>(&g_orig_PeekMessageW));
     MH_CreateHookApi(L"user32", "PeekMessageA", reinterpret_cast<LPVOID>(&hook_PeekMessageA), reinterpret_cast<LPVOID*>(&g_orig_PeekMessageA));
+    MH_CreateHookApi(L"gdi32", "CreateFontIndirectW", reinterpret_cast<LPVOID>(&hook_CreateFontIndirectW), reinterpret_cast<LPVOID*>(&g_orig_CreateFontIndirectW));
+    MH_CreateHookApi(L"gdi32", "CreateFontW", reinterpret_cast<LPVOID>(&hook_CreateFontW), reinterpret_cast<LPVOID*>(&g_orig_CreateFontW));
     MH_EnableHook(MH_ALL_HOOKS);
 }
 
@@ -422,10 +480,63 @@ void on_rpc_request(int64_t req_id, const char* method, const char* params_json,
     if (m == "lock.set") {
         g_has_locks.store(true);
     }
+    if (m == "translation.configure") {
+        g_trans_font_unify.store(okm::extract_json_bool(p, "enabled", g_trans_font_unify.load()));
+    }
 
+    auto find_main_process_hwnd = []() -> HWND {
+        struct Ctx { DWORD pid; HWND hwnd; } ctx{ GetCurrentProcessId(), nullptr };
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == c->pid && IsWindowVisible(hwnd) && GetWindowTextLengthW(hwnd) > 0) {
+                c->hwnd = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+        return ctx.hwnd;
+    };
+
+    const bool is_trans_title_sync = (m == "translation.configure" || m == "translation.setEntries");
     std::string raw;
     if (!run_on_sta_thread([&] {
+            if (is_trans_title_sync) {
+                std::lock_guard<std::mutex> tlk(g_title_mu);
+                if (g_orig_window_title_w.empty()) {
+                    HWND hwnd = find_main_process_hwnd();
+                    if (hwnd) {
+                        int len = GetWindowTextLengthW(hwnd);
+                        if (len > 0) {
+                            std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
+                            int got = GetWindowTextW(hwnd, buf.data(), len + 1);
+                            if (got > 0) {
+                                buf.resize(static_cast<size_t>(got));
+                                g_orig_window_title_w = buf;
+                                g_last_applied_title_w = buf;
+                                std::string lit = js_string_literal(wide_to_utf8(buf));
+                                exec_js_stmt(L"__okmOrigWindowTitle = " + utf8_to_wide(lit) + L";");
+                            }
+                        }
+                    }
+                }
+            }
             raw = call_global_js_fn(L"__okmSrpgDispatch", { m, p });
+            if (is_trans_title_sync) {
+                std::string desired = call_global_js_fn(L"__okmSrpgDesiredTitle", {});
+                if (!desired.empty()) {
+                    std::wstring desired_w = utf8_to_wide(desired);
+                    std::lock_guard<std::mutex> tlk(g_title_mu);
+                    if (!desired_w.empty() && desired_w != g_last_applied_title_w) {
+                        HWND hwnd = find_main_process_hwnd();
+                        if (hwnd) {
+                            SetWindowTextW(hwnd, desired_w.c_str());
+                            g_last_applied_title_w = desired_w;
+                        }
+                    }
+                }
+            }
         })) {
         std::lock_guard<std::mutex> lock(g_rt_mu);
         if (g_rt) okm_rt_reply_err(g_rt, req_id, -32002, "SRPG Studio STA thread busy/timed out", nullptr);

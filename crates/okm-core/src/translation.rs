@@ -274,21 +274,191 @@ pub fn delete_project(project_id: &str) -> Result<bool, CoreError> {
     delete_project_in(&default_data_dir(), project_id)
 }
 
+pub fn is_single_junk_char(trimmed: &str) -> bool {
+    if trimmed.chars().count() != 1 {
+        return false;
+    }
+    let ch = trimmed.chars().next().unwrap();
+    ch.is_ascii_punctuation()
+        || ch.is_ascii_control()
+        || matches!(
+            ch,
+            '\u{2000}'..='\u{206F}'
+                | '\u{2500}'..='\u{25FF}'
+                | '\u{3000}'..='\u{30FF}'
+                | '\u{31F0}'..='\u{31FF}'
+                | '\u{FF00}'..='\u{FF20}'
+                | '\u{FF3B}'..='\u{FF40}'
+                | '\u{FF5B}'..='\u{FF9F}'
+        )
+}
+
+fn has_any_letter_or_cjk(s: &str) -> bool {
+    s.chars().any(|c| c.is_alphabetic() || has_cjk_or_kana_char(c))
+}
+
+#[inline]
+fn has_cjk_or_kana_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+    )
+}
+
+fn is_pure_number_time_or_ratio(trimmed: &str) -> bool {
+    // Pure digits, signed numbers, decimals, percentages (100%, -50, 3.14),
+    // clock times (43:53:30, 00:00), or fractions (17/100, 0/60)
+    if trimmed.is_empty() {
+        return true;
+    }
+    let no_pct = trimmed.strip_suffix('%').unwrap_or(trimmed).trim();
+    if no_pct.is_empty() {
+        return true;
+    }
+    let has_digit = no_pct.chars().any(|c| c.is_ascii_digit());
+    if !has_digit {
+        return false;
+    }
+    no_pct.chars().all(|c| {
+        c.is_ascii_digit()
+            || matches!(c, '+' | '-' | '.' | ',' | ':' | '/' | ' ' | '\t')
+    })
+}
+
+fn strip_common_placeholders(s: &str) -> (String, bool) {
+    let mut out = String::with_capacity(s.len());
+    let mut had_placeholder = false;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        // RPG Maker \X[arg] or \X (e.g. \pop[960,700], \C[25], \N[1], \V[10], \.)
+        if c == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next.is_ascii_alphabetic() {
+                had_placeholder = true;
+                i += 2;
+                while i < chars.len() && chars[i].is_ascii_alphanumeric() {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '[' {
+                    while i < chars.len() && chars[i] != ']' {
+                        i += 1;
+                    }
+                    if i < chars.len() {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if matches!(next, '.' | '|' | '^' | '!' | '<' | '>' | '$' | '{' | '}' | '\\') {
+                had_placeholder = true;
+                i += 2;
+                continue;
+            }
+        }
+        // Ren'Py [var] or {tag}
+        if c == '[' || c == '{' {
+            let close = if c == '[' { ']' } else { '}' };
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&ch| ch == close) {
+                had_placeholder = true;
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    let trimmed = out.trim();
+    // Tyrano inline variable expression like "&f.day" or "& f.name"
+    if trimmed.starts_with('&')
+        && !trimmed.contains(' ')
+        && trimmed[1..].chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '[' | ']' | '\'' | '"'))
+    {
+        return (String::new(), true);
+    }
+    if trimmed.starts_with("& ") && trimmed[2..].chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ' ')) {
+        return (String::new(), true);
+    }
+    (out, had_placeholder)
+}
+
 pub fn is_translatable_text(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
     }
-    if trimmed.chars().all(|c| c.is_ascii_digit() || c.is_ascii_whitespace()) {
+    if trimmed
+        .chars()
+        .any(|c| (c.is_control() && c != '\n' && c != '\r' && c != '\t') || c == '\u{FFFD}')
+    {
         return false;
     }
     if trimmed.chars().count() == 1 {
         let ch = trimmed.chars().next().unwrap();
-        if ch.is_ascii_punctuation() || ch.is_ascii_control() {
+        if ch.is_ascii() || is_single_junk_char(trimmed) {
             return false;
         }
     }
+    if is_pure_number_time_or_ratio(trimmed) || !has_any_letter_or_cjk(trimmed) {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("file://")
+        || low.starts_with("mailto:")
+    {
+        return false;
+    }
+    let (stripped, had_ph) = strip_common_placeholders(trimmed);
+    if had_ph && !has_any_letter_or_cjk(&stripped) {
+        return false;
+    }
     true
+}
+
+pub fn is_transient_wolf_title(raw: &str) -> bool {
+    raw.contains("Starting up, initializing")
+        || raw.contains("Taking Screenshot")
+        || raw.contains("起動中です、初期化処理を行って")
+}
+
+pub fn prune_polluted_single_char_entries(project: &mut TranslationProject) -> usize {
+    let before = project.entries.len();
+    project.entries.retain(|e| {
+        if e.locked || e.status == TranslationStatus::Reviewed {
+            return true;
+        }
+        if e.context == "wolf.draw.seq" {
+            return false;
+        }
+        if e.context == "wolf.title" && is_transient_wolf_title(&e.original) {
+            return false;
+        }
+        let trimmed = e.original.trim();
+        if is_single_junk_char(trimmed) {
+            return false;
+        }
+        if trimmed.chars().count() == 1
+            && matches!(
+                e.context.as_str(),
+                "Window_Base.draw_text" | "Bitmap.draw_text" | "realtime"
+            )
+        {
+            return false;
+        }
+        true
+    });
+    let pruned = before.saturating_sub(project.entries.len());
+    if pruned > 0 {
+        project.updated_at = now_unix_secs();
+    }
+    pruned
 }
 
 pub fn prune_garbled_untranslated_entries(
@@ -300,14 +470,101 @@ pub fn prune_garbled_untranslated_entries(
         if !e.translated.trim().is_empty() || e.locked {
             return true;
         }
-        let has_bad_ctrl = e.original.chars().any(|c| {
-            (c.is_control() && c != '\n' && c != '\r' && c != '\t') || c == '\u{FFFD}'
-        });
-        if has_bad_ctrl {
+        if !is_translatable_text(&e.original) {
             return false;
         }
-        if engine_id == Some(EngineId::SrpgStudio) && e.context == "SRPG.dts" {
+        let orig = &e.original;
+        if (orig.contains("File \"") && (orig.contains("Exception:") || orig.contains("line ")))
+            || orig.contains("{a=edit:")
+        {
             return false;
+        }
+        match engine_id {
+            Some(EngineId::RmMvmz) => {
+                if e.context.starts_with("MapInfo#")
+                    || e.context.eq_ignore_ascii_case("PluginJS:GraphicalDesignMode.js")
+                    || e.context.eq_ignore_ascii_case("PluginJS:DevToolsManage.js")
+                {
+                    return false;
+                }
+                if e.context.ends_with(" choice") && is_pure_mvmz_choice_condition(orig) {
+                    return false;
+                }
+                if (e.context.starts_with("Plugin") || e.context.ends_with(".note"))
+                    && !is_safe_code_string(orig)
+                {
+                    return false;
+                }
+                if e.context.ends_with(".note") && is_comma_param_list(orig) {
+                    return false;
+                }
+            }
+            Some(EngineId::RmRgss) => {
+                if e.context.contains("Animations.")
+                    || e.context.contains("Tilesets.")
+                    || e.context.contains("MapInfos.")
+                {
+                    return false;
+                }
+                let tr = orig.trim();
+                if tr.contains("#{")
+                    || tr.contains("==マップフォグ")
+                    || tr.contains("<色調 ")
+                    || tr.contains("<天候 ")
+                    || ((tr.starts_with('$') || tr.starts_with('!')) && !tr.contains(' '))
+                    || (e.context.contains("Scripts.")
+                        && ((tr.starts_with('/') && tr.ends_with('/') && tr.len() >= 3)
+                            || tr.contains("導入されていません")
+                            || tr.contains("バージョンが一致しません")
+                            || tr.contains("既に不要なので")))
+                {
+                    return false;
+                }
+            }
+            Some(EngineId::TyranoWebshell) => {
+                let tr = orig.trim();
+                if e.context.to_ascii_lowercase().ends_with(".builder.js")
+                    || tr.starts_with('#')
+                    || tr.starts_with('&')
+                    || tr.contains("[p]")
+                    || tr.contains("[r]")
+                    || tr.contains("[l]")
+                    || tr.contains("[lr]")
+                    || tr.contains("[cm]")
+                    || tr.contains("[er]")
+                    || tr.contains("$(")
+                    || tr.contains("tf.")
+                    || tr.contains("sf.")
+                    || tr.contains("TG.")
+                    || tr.contains("if(")
+                    || tr.contains(".attr(")
+                    || tr.contains(".css(")
+                    || tr.contains("exp=\"")
+                    || tr.contains("storage=\"")
+                    || tr.contains("target=\"")
+                    || tr.contains("&mp.")
+                    || tr.contains("&tf.")
+                    || tr.contains("&sf.")
+                {
+                    return false;
+                }
+            }
+            Some(EngineId::Renpy) => {
+                if e.context == "renpy.text" && orig.trim().chars().count() == 1 {
+                    return false;
+                }
+            }
+            Some(EngineId::SrpgStudio) => {
+                if e.context == "SRPG.dts" {
+                    return false;
+                }
+            }
+            Some(EngineId::WolfRpg) => {
+                if e.context == "wolf.draw.seq" {
+                    return false;
+                }
+            }
+            _ => {}
         }
         true
     });
@@ -363,7 +620,9 @@ pub fn merge_extracted_items(
 pub fn to_dictionary_map(project: &TranslationProject) -> HashMap<String, String> {
     let mut map = HashMap::new();
     for e in &project.entries {
-        if !e.translated.trim().is_empty() {
+        if !e.translated.trim().is_empty()
+            && (e.locked || !is_single_junk_char(e.original.trim()))
+        {
             map.insert(e.original.clone(), e.translated.clone());
         }
     }
@@ -873,16 +1132,23 @@ pub(crate) fn collect_files_recursive(dir: &Path, ext: &str, out: &mut Vec<PathB
 }
 
 pub(crate) fn has_cjk_or_kana(s: &str) -> bool {
-    s.chars().any(|c| {
-        matches!(
-            c as u32,
-            0x3040..=0x30FF
-                | 0x3400..=0x4DBF
-                | 0x4E00..=0x9FFF
-                | 0xAC00..=0xD7AF
-                | 0xF900..=0xFAFF
-        )
-    })
+    s.chars().any(has_cjk_or_kana_char)
+}
+
+fn is_comma_param_list(raw: &str) -> bool {
+    let parts: Vec<&str> = raw.split(',').map(|p| p.trim()).collect();
+    if parts.len() < 3 {
+        return false;
+    }
+    let tech_count = parts
+        .iter()
+        .filter(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
+        })
+        .count();
+    tech_count >= 2
 }
 
 pub(crate) fn is_safe_code_string(raw: &str) -> bool {
@@ -891,6 +1157,9 @@ pub(crate) fn is_safe_code_string(raw: &str) -> bool {
     }
     let t = raw.trim();
     if t.chars().count() > 2000 {
+        return false;
+    }
+    if t.starts_with('<') && t.ends_with('>') {
         return false;
     }
     let lower = t.to_ascii_lowercase();
@@ -909,6 +1178,10 @@ pub(crate) fn is_safe_code_string(raw: &str) -> bool {
         "@arg",
         "@plugindesc",
         "@help",
+        "error:",
+        "warning:",
+        "throw ",
+        "new error",
     ] {
         if lower.starts_with(prefix) {
             return false;
@@ -926,26 +1199,55 @@ pub(crate) fn is_safe_code_string(raw: &str) -> bool {
     for tok in [
         "/*",
         "*/",
+        "// ",
         "function(",
         "function (",
         "=>",
         "===",
         "!==",
+        "==",
+        "!=",
+        "&&",
+        "||",
         "console.",
         "return ",
         "module.exports",
         "object.defineproperty",
+        "$game",
+        "scenemanager",
+        "datamanager",
+        "audiomanager",
+        "imagemanager",
+        "configmanager",
+        "storagemanager",
+        "battlemanager",
+        "textmanager.",
+        "item.meta",
+        "this._",
+        "$(",
+        ".attr(",
+        ".css(",
+        ".val(",
+        "#{",
+        "};",
+        "});",
+        "undefined",
     ] {
         if lower.contains(tok) {
             return false;
         }
     }
+    if t.ends_with(';') && (t.contains('(') || t.contains('=')) {
+        return false;
+    }
     true
 }
 
 fn is_technical_json_key(key: &str) -> bool {
-    matches!(
-        key.trim().to_ascii_lowercase().as_str(),
+    let trimmed = key.trim();
+    let low = trimmed.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
         "file"
             | "filename"
             | "image"
@@ -990,7 +1292,61 @@ fn is_technical_json_key(key: &str) -> bool {
             | "height"
             | "tone"
             | "shader"
-    )
+            | "keycode"
+            | "trigger"
+            | "offset"
+            | "coord"
+            | "zoom"
+            | "angle"
+            | "speed"
+            | "frame"
+            | "duration"
+            | "delay"
+            | "layer"
+            | "priority"
+            | "zindex"
+            | "bitmap"
+            | "sprite"
+            | "layout"
+            | "css"
+            | "fontsize"
+            | "lineheight"
+            | "margin"
+            | "padding"
+            | "indent"
+            | "prefix"
+            | "suffix"
+            | "condition"
+            | "cond"
+            | "filter"
+            | "hue"
+            | "pitch"
+            | "volume"
+            | "pan"
+            | "param"
+    ) {
+        return true;
+    }
+    for prefix in [
+        "资源-", "图片-", "平移-", "是否", "角度-", "位置-", "偏移-", "字体-", "透明", "缩放",
+        "ピクチャ", "座標", "スイッチ", "変数", "ファイル", "画像", "効果音",
+    ] {
+        if trimmed.starts_with(prefix) {
+            return true;
+        }
+    }
+    if has_cjk_or_kana(trimmed)
+        && (trimmed.ends_with("キー")
+            || trimmed.ends_with("番号")
+            || trimmed.ends_with("座標")
+            || trimmed.ends_with("サイズ")
+            || trimmed.ends_with("透明度")
+            || trimmed.ends_with('X')
+            || trimmed.ends_with('Y'))
+    {
+        return true;
+    }
+    false
 }
 
 fn strip_js_comments(src: &str) -> String {
@@ -1048,6 +1404,94 @@ fn strip_js_comments(src: &str) -> String {
     out
 }
 
+fn is_js_non_ui_literal_context(chars: &[char], lit_start: usize, lit_end: usize, s: &str) -> bool {
+    let t = s.trim();
+    if t.starts_with("!!!")
+        || t.contains("プラグインは本体バージョン")
+        || t.contains("パラメータで設定してください")
+        || t.contains("適用対象タイプが存在していない")
+    {
+        return true;
+    }
+
+    let mut prev_idx = lit_start;
+    while prev_idx > 0 && chars[prev_idx - 1].is_whitespace() {
+        prev_idx -= 1;
+    }
+    let prev_ch = if prev_idx > 0 {
+        Some(chars[prev_idx - 1])
+    } else {
+        None
+    };
+
+    let mut next_idx = lit_end;
+    while next_idx < chars.len() && chars[next_idx].is_whitespace() {
+        next_idx += 1;
+    }
+    let next_ch = chars.get(next_idx).copied();
+
+    // 1. Bracket lookup: parameters['...'], args['...'], meta['...']
+    if prev_ch == Some('[') && next_ch == Some(']') {
+        return true;
+    }
+    // 2. Object literal property key: { 'key': val } or , 'key': val
+    if next_ch == Some(':') && matches!(prev_ch, Some('{') | Some(',') | None) {
+        return true;
+    }
+
+    // Inspect preceding statement snippet (back to ';', '{', '}', '\n', up to 160 chars)
+    let mut stmt_start = prev_idx;
+    let floor = prev_idx.saturating_sub(160);
+    while stmt_start > floor {
+        let ch = chars[stmt_start - 1];
+        if ch == ';' || ch == '{' || ch == '}' || ch == '\n' {
+            break;
+        }
+        stmt_start -= 1;
+    }
+    let before: String = chars[stmt_start..prev_idx].iter().collect();
+    let before_trim = before.trim_end();
+    let before_low = before_trim.to_ascii_lowercase();
+
+    // 3. Equality / switch comparison
+    if before_trim.ends_with("===")
+        || before_trim.ends_with("!==")
+        || before_trim.ends_with("==")
+        || before_trim.ends_with("!=")
+        || before_low == "case"
+        || before_low.ends_with(" case")
+    {
+        return true;
+    }
+
+    // 4. Plugin command registration, param lookup, error/log/DOM APIs
+    for pat in [
+        "pluginmanager.registercommand(",
+        "pluginmanager.parameters(",
+        "getparam",
+        "getarg",
+        "getmeta",
+        "parseparam",
+        "console.",
+        "throw ",
+        "new error(",
+        "error(",
+        "alert(",
+        "regexp(",
+        "queryselector",
+        "addeventlistener(",
+        "createelement(",
+        "getelementbyid(",
+        "plugincommand",
+    ] {
+        if before_low.contains(pat) {
+            return true;
+        }
+    }
+
+    false
+}
+
 pub(crate) fn extract_js_string_literals(
     src: &str,
     ctx: &str,
@@ -1060,6 +1504,7 @@ pub(crate) fn extract_js_string_literals(
     while i < chars.len() {
         let q = chars[i];
         if q == '"' || q == '\'' || q == '`' {
+            let lit_start = i;
             i += 1;
             let mut s = String::new();
             let mut has_tpl_expr = false;
@@ -1097,7 +1542,12 @@ pub(crate) fn extract_js_string_literals(
                 s.push(c);
                 i += 1;
             }
-            if closed && !has_tpl_expr && is_safe_code_string(&s) {
+            let lit_end = i;
+            if closed
+                && !has_tpl_expr
+                && !is_js_non_ui_literal_context(&chars, lit_start, lit_end, &s)
+                && is_safe_code_string(&s)
+            {
                 push_extracted(out, seen, &s, ctx);
             }
         } else {
@@ -1121,7 +1571,7 @@ pub(crate) fn extract_note_values(
         let inside = &after[..gt];
         if let Some(colon) = inside.find(':') {
             let val = inside[colon + 1..].trim();
-            if is_safe_code_string(val) {
+            if is_safe_code_string(val) && !is_comma_param_list(val) {
                 push_extracted(out, seen, val, ctx);
             }
         }
@@ -1150,6 +1600,22 @@ fn extract_json_value_recursive(
                     return;
                 }
             }
+            if ctx.starts_with("PluginParam:")
+                && (matches!(
+                    t,
+                    "右クリック"
+                        | "左クリック"
+                        | "中クリック"
+                        | "シフト"
+                        | "コントロール"
+                        | "スペース"
+                        | "エンター"
+                        | "エスケープ"
+                        | "タブ"
+                ) || t.contains("メモ欄に<"))
+            {
+                return;
+            }
             if !is_technical_json_key(key_hint) && is_safe_code_string(s) {
                 push_extracted(out, seen, s, ctx);
             }
@@ -1169,6 +1635,37 @@ fn extract_json_value_recursive(
         }
         _ => {}
     }
+}
+
+fn is_pure_mvmz_choice_condition(raw: &str) -> bool {
+    let mut s = raw.trim().to_string();
+    for cond_fn in ["en(", "if(", "hide("] {
+        if let Some(pos) = s.find(cond_fn) {
+            if let Some(end) = s[pos..].find(')') {
+                s.replace_range(pos..pos + end + 1, "");
+            }
+        }
+    }
+    let mut cleaned = String::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1].is_ascii_alphabetic() {
+            i += 2;
+            if i < chars.len() && chars[i] == '[' {
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        cleaned.push(chars[i]);
+        i += 1;
+    }
+    cleaned.trim().is_empty()
 }
 
 fn extract_mvmz_event_commands(
@@ -1201,12 +1698,9 @@ fn extract_mvmz_event_commands(
                     }
                     i += 1;
                 }
-                if lines.len() > 1 {
-                    let joined = lines.join("\n");
+                let joined = lines.join("\n");
+                if is_translatable_text(&joined) {
                     push_extracted(out, seen, &joined, ctx);
-                }
-                for l in &lines {
-                    push_extracted(out, seen, l, ctx);
                 }
                 continue;
             }
@@ -1214,7 +1708,18 @@ fn extract_mvmz_event_commands(
                 if let Some(choices) = params.and_then(|p| p.first()).and_then(|v| v.as_array()) {
                     for c in choices {
                         if let Some(s) = c.as_str() {
-                            push_extracted(out, seen, s, &format!("{ctx} choice"));
+                            if !is_pure_mvmz_choice_condition(s) {
+                                push_extracted(out, seen, s, &format!("{ctx} choice"));
+                            }
+                        }
+                    }
+                }
+            }
+            122 => {
+                if let Some(p) = params {
+                    if p.get(3).and_then(|v| v.as_i64()) == Some(4) {
+                        if let Some(s) = p.get(4).and_then(|v| v.as_str()) {
+                            extract_js_string_literals(s, &format!("{ctx} varScript"), out, seen);
                         }
                     }
                 }
@@ -1397,16 +1902,6 @@ fn extract_mvmz_static(game_dir: &Path) -> Vec<(String, String)> {
         }
     }
 
-    if let Ok(raw) = fs::read_to_string(data_dir.join("MapInfos.json")) {
-        if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw) {
-            for (idx, item) in arr.iter().enumerate() {
-                if let Some(nm) = item["name"].as_str() {
-                    push_extracted(&mut out, &mut seen, nm, &format!("MapInfo#{idx}"));
-                }
-            }
-        }
-    }
-
     if let Ok(rd) = fs::read_dir(&data_dir) {
         let mut map_files: Vec<PathBuf> = Vec::new();
         let mut extra_json_files: Vec<PathBuf> = Vec::new();
@@ -1536,6 +2031,13 @@ fn extract_mvmz_static(game_dir: &Path) -> Vec<(String, String)> {
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("plugin.js");
+                let fname_low = fname.to_ascii_lowercase();
+                if fname_low == "graphicaldesignmode.js"
+                    || fname_low == "devtoolsmanage.js"
+                    || fname_low.ends_with(".min.js")
+                {
+                    continue;
+                }
                 if let Some(ref allow) = enabled_plugins {
                     if !allow.contains(fname) {
                         continue;
@@ -1565,13 +2067,33 @@ pub(crate) fn extract_quoted_attr(line: &str, attr: &str) -> Option<String> {
 pub(crate) fn strip_tyrano_inline_tags(line: &str) -> String {
     let mut out = String::new();
     let mut in_bracket = false;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
     for ch in line.chars() {
-        if ch == '[' {
-            in_bracket = true;
+        if !in_bracket {
+            if ch == '[' {
+                in_bracket = true;
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = in_quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
         } else if ch == ']' {
             in_bracket = false;
-        } else if !in_bracket {
-            out.push(ch);
         }
     }
     out
@@ -1651,7 +2173,8 @@ pub(crate) fn extract_rpy_quoted_strings(line: &str) -> Vec<String> {
     let chars: Vec<char> = line.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
-        if chars[i] == '"' {
+        let q = chars[i];
+        if q == '"' || q == '\'' {
             let mut s = String::new();
             i += 1;
             let mut closed = false;
@@ -1661,6 +2184,7 @@ pub(crate) fn extract_rpy_quoted_strings(line: &str) -> Vec<String> {
                         'n' => s.push('\n'),
                         't' => s.push('\t'),
                         '"' => s.push('"'),
+                        '\'' => s.push('\''),
                         '\\' => s.push('\\'),
                         other => {
                             s.push('\\');
@@ -1670,7 +2194,7 @@ pub(crate) fn extract_rpy_quoted_strings(line: &str) -> Vec<String> {
                     i += 2;
                     continue;
                 }
-                if chars[i] == '"' {
+                if chars[i] == q {
                     closed = true;
                     i += 1;
                     break;
@@ -1992,7 +2516,8 @@ mod tests {
             extract_static_game_text(&dir.0.join("tyrano"), EngineId::TyranoWebshell).unwrap();
         let ty_set: HashSet<String> = ty_items.into_iter().map(|(o, _)| o).collect();
         assert!(ty_set.contains("アリス"));
-        assert!(ty_set.contains("こんにちは！[r]"));
+        assert!(ty_set.contains("こんにちは！"));
+        assert!(!ty_set.contains("こんにちは！[r]"));
         assert!(ty_set.contains("進む"));
 
         // Ren'Py fixture
@@ -2030,7 +2555,7 @@ mod tests {
         .unwrap();
         fs::write(
             mv_data.join("Map001.json"),
-            r#"{"displayName":"街","note":"<Title:秘密の部屋>\n<Eval:if(a>1){}>","events":[null,{"pages":[{"list":[{"code":357,"parameters":["Plugin","Cmd","",{ "label":"クエスト開始", "picture":"btn.png" }]},{"code":355,"parameters":["showToast(\"セーブ完了\"); // コメント"]}]}]}]}"#,
+            r#"{"displayName":"街","note":"<Title:秘密の部屋>\n<Eval:if(a>1){}>","events":[null,{"pages":[{"list":[{"code":102,"parameters":[["\\N[39]en(s[37])","その他①","変更しない"]]},{"code":122,"parameters":[10,10,0,4,"\"変数スクリプト\""]},{"code":357,"parameters":["Plugin","Cmd","",{ "label":"クエスト開始", "picture":"btn.png" }]},{"code":355,"parameters":["showToast(\"セーブ完了\"); // コメント"]}]}]}]}"#,
         )
         .unwrap();
         fs::write(
@@ -2046,11 +2571,16 @@ mod tests {
 
         let mv_items = extract_static_game_text(&mv_root, EngineId::RmMvmz).unwrap();
         let mv_set: HashSet<String> = mv_items.into_iter().map(|(o, _)| o).collect();
-        assert!(mv_set.contains("王都広場"));
+        assert!(!mv_set.contains("王都広場")); // MapInfos.json editor tree skipped
+        assert!(mv_set.contains("街")); // Map001.displayName kept
         assert!(mv_set.contains("幻の薬草を探せ"));
         assert!(mv_set.contains("秘密の部屋"));
         assert!(mv_set.contains("クエスト開始"));
         assert!(mv_set.contains("セーブ完了"));
+        assert!(mv_set.contains("変数スクリプト"));
+        assert!(mv_set.contains("その他①"));
+        assert!(mv_set.contains("変更しない"));
+        assert!(!mv_set.contains("\\N[39]en(s[37])"));
         assert!(mv_set.contains("日程表"));
         assert!(mv_set.contains("体力ゲージ"));
         assert!(mv_set.contains("スタミナ不足"));
@@ -2128,5 +2658,224 @@ mod tests {
         assert_eq!(proj.entries.len(), 2);
         assert!(proj.entries.iter().any(|e| e.original == "locked_bad\u{0007}"));
         assert!(proj.entries.iter().any(|e| e.original == "鉄の剣"));
+
+        proj.entries.push(TranslationEntry {
+            original: "行行動動力力".into(),
+            translated: String::new(),
+            context: "wolf.draw.seq".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "勇者の剣".into(),
+            translated: String::new(),
+            context: "wolf.common".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        let wpruned = prune_garbled_untranslated_entries(&mut proj, Some(EngineId::WolfRpg));
+        assert_eq!(wpruned, 1);
+        assert!(proj.entries.iter().any(|e| e.original == "勇者の剣"));
+        assert!(!proj.entries.iter().any(|e| e.original == "行行動動力力"));
+
+        // Machine-translated wolf.draw.seq and transient wolf.title are also pruned by
+        // prune_polluted_single_char_entries while Reviewed/locked/real titles are preserved.
+        proj.entries.push(TranslationEntry {
+            original: "ここのの物物語語".into(),
+            translated: "这里的故事".into(),
+            context: "wolf.draw.seq".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Starting up, initializing system ////".into(),
+            translated: "正在启动".into(),
+            context: "wolf.title".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "妹！せいかつ　～ファンタジー～".into(),
+            translated: "妹！生活～幻想～".into(),
+            context: "wolf.title".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "手動確認済み".into(),
+            translated: "已人工校对".into(),
+            context: "wolf.draw.seq".into(),
+            status: TranslationStatus::Reviewed,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        let p2 = prune_polluted_single_char_entries(&mut proj);
+        assert_eq!(p2, 2);
+        assert!(!proj.entries.iter().any(|e| e.original == "ここのの物物語語"));
+        assert!(!proj.entries.iter().any(|e| e.original.contains("Starting up")));
+        assert!(proj.entries.iter().any(|e| e.original == "妹！せいかつ　～ファンタジー～"));
+        assert!(proj.entries.iter().any(|e| e.original == "手動確認済み"));
+    }
+
+    #[test]
+    fn single_kana_and_punct_rejected_and_pruned() {
+        assert!(!is_translatable_text("の"));
+        assert!(!is_translatable_text("ち"));
+        assert!(!is_translatable_text("を"));
+        assert!(!is_translatable_text("。"));
+        assert!(!is_translatable_text("ァ"));
+        assert!(!is_translatable_text("…"));
+        assert!(is_translatable_text("炎"));
+        assert!(is_translatable_text("薬草瓶"));
+        assert!(is_translatable_text("HP"));
+
+        let dir = TempDir::new("prune_single_char");
+        let mut proj = load_or_create_project_in(&dir.0, "p_single", "Test").unwrap();
+        let now = now_unix_secs();
+        proj.entries.push(TranslationEntry {
+            original: "の".into(),
+            translated: "加".into(),
+            context: "Window_Base.draw_text".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "鎧".into(),
+            translated: "铠".into(),
+            context: "Window_Base.draw_text".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "炎".into(),
+            translated: "火".into(),
+            context: "Elements".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "の".into(),
+            translated: "的".into(),
+            context: "Window_Base.draw_text".into(),
+            status: TranslationStatus::Reviewed,
+            locked: true,
+            warning: None,
+            updated_at: now,
+        });
+        let pruned = prune_polluted_single_char_entries(&mut proj);
+        assert_eq!(pruned, 2);
+        assert_eq!(proj.entries.len(), 2);
+        assert!(proj.entries.iter().any(|e| e.original == "炎" && e.context == "Elements"));
+        assert!(proj.entries.iter().any(|e| e.original == "の" && e.locked));
+    }
+
+    #[test]
+    fn tightened_filters_and_stale_junk_pruning() {
+        assert!(!is_translatable_text("100%"));
+        assert!(!is_translatable_text("43:53:30"));
+        assert!(!is_translatable_text("17/100"));
+        assert!(!is_translatable_text("-----"));
+        assert!(!is_translatable_text("……？"));
+        assert!(!is_translatable_text("「……」"));
+        assert!(!is_translatable_text("\\pop[960,700]..."));
+        assert!(!is_translatable_text("[config.version]"));
+        assert!(!is_translatable_text("&f.day"));
+        assert!(!is_translatable_text("H"));
+        assert!(is_translatable_text("円"));
+        assert!(is_translatable_text("はい"));
+        assert!(is_translatable_text("ON"));
+        assert!(is_translatable_text("HP"));
+
+        assert!(!is_safe_code_string("$gameParty.members(); // パーティメンバー"));
+        assert!(!is_safe_code_string("Error:(来自LiuYue)未知错误"));
+        assert!(!is_safe_code_string("イベント高速化禁止 - DisableFastForward.js"));
+        assert!(is_safe_code_string("秘密の部屋"));
+
+        let mut proj = TranslationProject::new("p", "Test");
+        let now = now_unix_secs();
+        let mut push = |orig: &str, tr: &str, ctx: &str, locked: bool| {
+            proj.entries.push(TranslationEntry {
+                original: orig.into(),
+                translated: tr.into(),
+                context: ctx.into(),
+                status: if tr.is_empty() {
+                    TranslationStatus::Untranslated
+                } else {
+                    TranslationStatus::Machine
+                },
+                locked,
+                warning: None,
+                updated_at: now,
+            });
+        };
+        push("43:53:30", "", "Window_Base.draw_text", false);
+        push("王都広場", "", "MapInfo#1", false);
+        push("$gameParty.members(); // メンバー", "", "PluginParam:SceneCustomMenu", false);
+        push("日差し,-30,0.35,3.5,0.6", "", "Map001.note", false);
+        push("こんにちは！", "", "Map001.E1", false);
+        push("43:53:30", "已翻译保留", "Window_Base.draw_text", false);
+
+        let pruned = prune_garbled_untranslated_entries(&mut proj, Some(EngineId::RmMvmz));
+        assert_eq!(pruned, 4);
+        assert_eq!(proj.entries.len(), 2);
+        assert!(proj.entries.iter().any(|e| e.original == "こんにちは！"));
+        assert!(proj.entries.iter().any(|e| e.translated == "已翻译保留"));
+    }
+
+    #[test]
+    fn js_and_plugin_param_filtering() {
+        let js = r#"
+            const p = PluginManager.parameters('MOG_ActorHud');
+            const x = Number(p['平移-整个固定框 X'] || 0);
+            PluginManager.registerCommand(pluginName, '選択肢表示', args => {});
+            const cfg = { '説明': 'desc', label: "本日の仕事" };
+            if (mode === "選択肢追加") { throw new Error("条件エラー"); }
+            const soldOut = "売切れ";
+        "#;
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        extract_js_string_literals(js, "PluginJS:Test.js", &mut out, &mut seen);
+        let texts: HashSet<String> = out.into_iter().map(|(o, _)| o).collect();
+        assert!(texts.contains("本日の仕事"));
+        assert!(texts.contains("売切れ"));
+        assert!(!texts.contains("平移-整个固定框 X"));
+        assert!(!texts.contains("選択肢表示"));
+        assert!(!texts.contains("説明"));
+        assert!(!texts.contains("選択肢追加"));
+        assert!(!texts.contains("条件エラー"));
+
+        let val: Value = serde_json::from_str(
+            r#"{
+                "平移-整个固定框 X": "10",
+                "资源-怒气数值": "HUD_Rage",
+                "key": "右クリック",
+                "helpText": "アクターを選択してください。"
+            }"#,
+        )
+        .unwrap();
+        let mut p_out = Vec::new();
+        let mut p_seen = HashSet::new();
+        extract_json_value_recursive(&val, "", "PluginParam:Test", 0, &mut p_out, &mut p_seen);
+        let p_texts: HashSet<String> = p_out.into_iter().map(|(o, _)| o).collect();
+        assert!(p_texts.contains("アクターを選択してください。"));
+        assert!(!p_texts.contains("右クリック"));
+        assert!(!p_texts.contains("HUD_Rage"));
     }
 }

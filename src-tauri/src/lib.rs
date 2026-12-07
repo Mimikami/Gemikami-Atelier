@@ -451,11 +451,17 @@ async fn launch_game(
     };
 
     if let Ok(mut last_g) = state.last_launched_game.lock() {
+        let eff_engine = game.config.engine_override.unwrap_or(game.detected_engine);
+        let eff_trans_mode = if eff_engine == EngineId::Krkr {
+            okm_protocol::TranslationLaunchMode::Original
+        } else {
+            game.config.translation_launch_mode
+        };
         *last_g = Some((
             game.id.clone(),
             game.title.clone(),
             game.config.glossary_path.clone(),
-            game.config.translation_launch_mode,
+            eff_trans_mode,
         ));
     }
 
@@ -565,6 +571,28 @@ fn open_logs_dir() -> Result<(), String> {
     {
         std::process::Command::new("explorer.exe")
             .arg(&dir)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http:// or https:// URLs are allowed".into());
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\0' | '"' | '`' | '|' | '&' | ';'))
+    {
+        return Err("Invalid characters in URL".into());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -816,6 +844,29 @@ async fn fetch_ai_provider_models(
     state.translation.fetch_models(&provider_id).await
 }
 
+fn is_translation_disabled_engine(engine: EngineId) -> bool {
+    matches!(engine, EngineId::WolfRpg | EngineId::Krkr)
+}
+
+fn resolve_project_engine(state: &AppState, project_id: &str) -> Option<EngineId> {
+    state.library.lock().ok().and_then(|lib| {
+        lib.games
+            .iter()
+            .find(|g| g.id == project_id)
+            .map(|g| g.config.engine_override.unwrap_or(g.detected_engine))
+    })
+}
+
+async fn resolve_session_engine(state: &AppState, session_id: &str) -> Option<EngineId> {
+    state
+        .sessions
+        .list_sessions()
+        .await
+        .into_iter()
+        .find(|s| s.session_id == session_id)
+        .and_then(|s| s.ready.map(|r| r.engine_id))
+}
+
 #[tauri::command]
 async fn list_translation_projects(
     state: State<'_, AppState>,
@@ -834,6 +885,47 @@ async fn delete_translation_project(
     okm_core::translation::delete_project(&project_id).map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearProjectEntriesReport {
+    cleared: usize,
+    kept_locked: usize,
+    total_entries: usize,
+}
+
+#[tauri::command]
+async fn clear_translation_project_entries(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+) -> Result<ClearProjectEntriesReport, String> {
+    state.translation.cancel_batch(&project_id).await;
+    let _io = state.translation.project_io_lock.lock().await;
+    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    let before = proj.entries.len();
+    proj.entries.retain(|e| e.locked);
+    let kept_locked = proj.entries.len();
+    let cleared = before.saturating_sub(kept_locked);
+    if cleared > 0 {
+        proj.updated_at = okm_core::translation::now_unix_secs();
+        okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+        state.translation.emit_project_updated(
+            &app,
+            &proj.project_id,
+            0,
+            0,
+            kept_locked,
+        );
+    }
+    Ok(ClearProjectEntriesReport {
+        cleared,
+        kept_locked,
+        total_entries: kept_locked,
+    })
+}
+
 #[tauri::command]
 async fn query_translation_entries(
     state: State<'_, AppState>,
@@ -846,8 +938,11 @@ async fn query_translation_entries(
     sort_by: Option<String>,
 ) -> Result<TranslationEntriesPage, String> {
     let _io = state.translation.project_io_lock.lock().await;
-    let proj = okm_core::translation::load_or_create_project(&project_id, &title)
+    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
         .map_err(|e| e.to_string())?;
+    if okm_core::translation::prune_polluted_single_char_entries(&mut proj) > 0 {
+        let _ = okm_core::translation::save_project_atomic(&proj);
+    }
     let q = query.trim().to_ascii_lowercase();
     let mut matched: Vec<okm_core::translation::TranslationEntry> = proj
         .entries
@@ -901,6 +996,10 @@ async fn extract_game_text(
     engine_id: Option<EngineId>,
     session_id: Option<String>,
 ) -> Result<okm_core::translation::ExtractReport, String> {
+    let effective_engine = engine_id.or_else(|| resolve_project_engine(&state, &project_id));
+    if effective_engine.is_some_and(is_translation_disabled_engine) {
+        return Err("WOLF RPG / KiriKiri 引擎的文本提取与翻译功能当前已屏蔽".into());
+    }
     let mut all_items: Vec<(String, String)> = Vec::new();
     let mut static_found = 0usize;
     let mut runtime_found = 0usize;
@@ -908,6 +1007,7 @@ async fn extract_game_text(
 
     let mut krkr_known_storages: Vec<String> = Vec::new();
     let mut krkr_encrypted_count = 0usize;
+    let mut wolf_encrypted_archives = 0usize;
 
     if let (Some(dir), Some(eng)) = (game_dir.as_deref(), engine_id) {
         if !dir.trim().is_empty() {
@@ -922,101 +1022,65 @@ async fn extract_game_text(
                 let (known, enc_cnt) = okm_core::extractors::inspect_krkr_xp3_scripts(Path::new(dir));
                 krkr_known_storages = known;
                 krkr_encrypted_count = enc_cnt;
+            } else if eng == EngineId::WolfRpg {
+                let (_ext_cnt, enc_cnt) = okm_core::extractors::inspect_wolf_archives(Path::new(dir));
+                wolf_encrypted_archives = enc_cnt;
             }
         }
     }
 
     if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        if engine_id == Some(EngineId::WolfRpg) {
-            for db_kind in ["sys", "user", "cdata"] {
-                if let Ok(types_val) = state
-                    .sessions
-                    .call(
-                        sid,
-                        "wolf.db.listTypes",
-                        serde_json::json!({ "dbKind": db_kind }),
-                        Duration::from_secs(8),
-                    )
-                    .await
-                {
-                    if let Some(arr) = types_val.as_array() {
-                        for (tidx, t_obj) in arr.iter().take(20).enumerate() {
-                            if let Some(tname) = t_obj["name"].as_str() {
-                                if okm_core::translation::is_translatable_text(tname) {
-                                    all_items.push((
-                                        tname.to_string(),
-                                        format!("WOLF.{db_kind}.Type#{tidx}"),
-                                    ));
-                                    runtime_found += 1;
-                                }
-                            }
-                            let type_idx = t_obj["index"].as_u64().unwrap_or(tidx as u64);
-                            if let Ok(data_val) = state
-                                .sessions
-                                .call(
-                                    sid,
-                                    "wolf.db.listData",
-                                    serde_json::json!({ "dbKind": db_kind, "typeIndex": type_idx }),
-                                    Duration::from_secs(8),
-                                )
-                                .await
-                            {
-                                if let Some(d_arr) = data_val.as_array() {
-                                    for (didx, d_obj) in d_arr.iter().enumerate() {
-                                        if let Some(dname) = d_obj["name"].as_str() {
-                                            if okm_core::translation::is_translatable_text(dname) {
-                                                all_items.push((
-                                                    dname.to_string(),
-                                                    format!("WOLF.{db_kind}.T{type_idx}.D{didx}"),
-                                                ));
-                                                runtime_found += 1;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+        let rt_params = if engine_id == Some(EngineId::Krkr) {
+            serde_json::json!({ "knownStorages": krkr_known_storages })
+        } else {
+            serde_json::json!({})
+        };
+        let rt_timeout = if engine_id == Some(EngineId::WolfRpg) {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(30)
+        };
+        match state
+            .sessions
+            .call(
+                sid,
+                "translation.extractRuntime",
+                rt_params,
+                rt_timeout,
+            )
+            .await
+        {
+            Ok(val) => {
+                if let Some(arr) = val["items"].as_array() {
+                    for it in arr {
+                        if let Some(orig) = it["original"].as_str() {
+                            let ctx = it["context"].as_str().unwrap_or("runtime").to_string();
+                            all_items.push((orig.to_string(), ctx));
+                            runtime_found += 1;
                         }
                     }
                 }
             }
-        } else {
-            let rt_params = if engine_id == Some(EngineId::Krkr) {
-                serde_json::json!({ "knownStorages": krkr_known_storages })
-            } else {
-                serde_json::json!({})
-            };
-            match state
-                .sessions
-                .call(
-                    sid,
-                    "translation.extractRuntime",
-                    rt_params,
-                    Duration::from_secs(30),
-                )
-                .await
-            {
-                Ok(val) => {
-                    if let Some(arr) = val["items"].as_array() {
-                        for it in arr {
-                            if let Some(orig) = it["original"].as_str() {
-                                let ctx = it["context"].as_str().unwrap_or("runtime").to_string();
-                                all_items.push((orig.to_string(), ctx));
-                                runtime_found += 1;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    let msg = format!("运行时提取失败: {e}");
-                    okm_core::logging::append_default_log("warn", "ai-extract", &msg);
-                    notes.push(msg);
-                }
+            Err(e) => {
+                let msg = format!("运行时提取失败: {e}");
+                okm_core::logging::append_default_log("warn", "ai-extract", &msg);
+                notes.push(msg);
             }
         }
+    } else if engine_id == Some(EngineId::SrpgStudio)
+        && game_dir
+            .as_deref()
+            .is_some_and(|d| okm_core::extractors::is_srpg_dts_encrypted(Path::new(d)))
+    {
+        notes.push("检测到加密 SRPG Studio data.dts，请先启动游戏后再点击「提取游戏文本」，将自动通过引擎运行时提取完整数据库与词表。".into());
     } else if static_found == 0 {
         if engine_id == Some(EngineId::Krkr) && krkr_encrypted_count > 0 {
             notes.push(format!(
                 "检测到加密 XP3 封包（共 {krkr_encrypted_count} 个加密脚本），请先启动游戏后再点击「提取游戏文本」，将自动通过 KiriKiri 引擎解密提取。"
+            ));
+        } else if engine_id == Some(EngineId::WolfRpg) && wolf_encrypted_archives > 0 {
+            notes.push(format!(
+                "检测到加密 WOLF Pro 封包（共 {wolf_encrypted_archives} 个加密 .wolf），请先启动游戏后再点击「提取游戏文本」，将自动从运行内存提取全库文本并支持游玩时即时捕捉补翻。"
             ));
         } else {
             notes.push("未在目录中找到明文脚本（游戏可能已封包/加密），请先启动游戏后再点击提取以执行运行时提取。".into());
@@ -1026,9 +1090,10 @@ async fn extract_game_text(
     let _io = state.translation.project_io_lock.lock().await;
     let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
         .map_err(|e| e.to_string())?;
-    let pruned = okm_core::translation::prune_garbled_untranslated_entries(&mut proj, engine_id);
+    let mut pruned = okm_core::translation::prune_polluted_single_char_entries(&mut proj);
+    pruned += okm_core::translation::prune_garbled_untranslated_entries(&mut proj, effective_engine);
     if pruned > 0 {
-        notes.push(format!("已自动清理 {pruned} 条历史乱码未译条目"));
+        notes.push(format!("已自动清理 {pruned} 条无效未译条目"));
     }
     let added = okm_core::translation::merge_extracted_items(&mut proj, &all_items);
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
@@ -1311,6 +1376,9 @@ async fn start_batch_translation(
     scope: translation_runtime::BatchScope,
     selected_originals: Vec<String>,
 ) -> Result<translation_runtime::BatchJobStatus, String> {
+    if resolve_project_engine(&state, &project_id).is_some_and(is_translation_disabled_engine) {
+        return Err("WOLF RPG / KiriKiri 引擎的批量翻译功能当前已屏蔽".into());
+    }
     state
         .translation
         .start_batch_translation(
@@ -1351,6 +1419,13 @@ async fn set_session_translation(
     mode: translation_runtime::RealtimeMode,
     provider_id: Option<String>,
 ) -> Result<translation_runtime::RealtimeTranslationStatus, String> {
+    if resolve_project_engine(&state, &project_id).is_some_and(is_translation_disabled_engine)
+        || resolve_session_engine(&state, &session_id)
+            .await
+            .is_some_and(is_translation_disabled_engine)
+    {
+        return Err("WOLF RPG / KiriKiri 引擎的实时翻译功能当前已屏蔽".into());
+    }
     let extra_glossary_path = state
         .library
         .lock()
@@ -1391,6 +1466,13 @@ async fn sync_session_translation_dict(
     project_id: String,
     title: String,
 ) -> Result<usize, String> {
+    if resolve_project_engine(&state, &project_id).is_some_and(is_translation_disabled_engine)
+        || resolve_session_engine(&state, &session_id)
+            .await
+            .is_some_and(is_translation_disabled_engine)
+    {
+        return Err("WOLF RPG / KiriKiri 引擎的实时翻译功能当前已屏蔽".into());
+    }
     let extra_glossary_path = state
         .library
         .lock()
@@ -1427,10 +1509,11 @@ pub fn run() {
                 loop {
                     match rx.recv().await {
                         Ok(SessionEvent::Ready { session_id, params }) => {
-                            let supports_trans = params
-                                .capabilities
-                                .iter()
-                                .any(|c| c == okm_protocol::capability::TRANSLATION);
+                            let supports_trans = !is_translation_disabled_engine(params.engine_id)
+                                && params
+                                    .capabilities
+                                    .iter()
+                                    .any(|c| c == okm_protocol::capability::TRANSLATION);
                             let sid_clone = session_id.clone();
                             let title_clone = params.game_title.clone();
                             let _ = app_handle.emit(
@@ -1594,6 +1677,7 @@ pub fn run() {
             append_frontend_log,
             get_logs_dir,
             open_logs_dir,
+            open_external_url,
             export_debug_logs,
             backup_game_saves,
             open_game_backups_dir,
@@ -1612,6 +1696,7 @@ pub fn run() {
             delete_translation_project,
             query_translation_entries,
             extract_game_text,
+            clear_translation_project_entries,
             upsert_translation_entry,
             delete_translation_entries,
             save_term_glossary,

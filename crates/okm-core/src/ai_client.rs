@@ -39,18 +39,29 @@ pub fn extract_control_tokens(text: &str) -> Vec<String> {
         let ch = chars[i];
         if ch == '\\' && i + 1 < chars.len() {
             let next = chars[i + 1];
-            if next == 'n' || next == 'r' || next == '\\' || matches!(next, 'G' | '{' | '}' | '.' | '|' | '!' | '$' | '%' | '^') {
+            let followed_by_bracket = i + 2 < chars.len() && chars[i + 2] == '[';
+            if next == 'n'
+                || (next == 'r' && !followed_by_bracket)
+                || next == '\\'
+                || matches!(next, 'G' | '{' | '}' | '.' | '|' | '!' | '$' | '%' | '^' | '@')
+            {
                 tokens.push(format!("\\{next}"));
                 i += 2;
                 continue;
             }
             if next.is_ascii_alphabetic() {
                 let mut end = i + 2;
+                while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
                 if end < chars.len() && chars[end] == '[' {
                     if let Some(rel_close) = chars[end + 1..].iter().position(|&c| c == ']') {
+                        let inner: String = chars[end + 1..end + 1 + rel_close].iter().collect();
                         end = end + 1 + rel_close + 1;
-                        let tok: String = chars[i..end].iter().collect();
-                        tokens.push(tok);
+                        if inner.is_ascii() {
+                            let tok: String = chars[i..end].iter().collect();
+                            tokens.push(tok);
+                        }
                         i = end;
                         continue;
                     }
@@ -148,7 +159,7 @@ pub fn build_batch_prompts(
          输出要求：\n\
          1. 仅返回合法的 JSON 对象，键名必须与输入 JSON 的数字字符串键名完全一致（例如 \"0\", \"1\"），值为对应译文字符串。\n\
          2. 不要输出 Markdown 代码块标记或任何解释。\n\
-         3. 严格保留全部控制符与格式标记（如 \\N[1]、\\C[2]、\\n、[r]、%1、{{var}} 等）及原有换行位置。"
+         3. 严格保留全部控制符与格式标记（如 \\N[1]、\\C[2]、\\cself[0]、\\s[1]、\\v[2]、\\cdb[0:0:0]、\\f[1]、\\r[汉字,注音]、\\@、\\n、[r]、%1、{{var}} 等）及原有换行位置。"
     ));
 
     if !matched_terms.is_empty() {
@@ -958,6 +969,20 @@ mod tests {
             "[[...还没...\\.这、这样...]]\\.\\.\\.\\^"
         )
         .is_none());
+
+        // WOLF RPG multi-letter control tokens & non-ASCII ruby
+        let wolf_tokens = extract_control_tokens("\\cself[0]のHPが\\cdb[0:1:2]回復\\@\\r[漢字,かんじ]");
+        assert_eq!(wolf_tokens, vec!["\\cself[0]", "\\cdb[0:1:2]", "\\@"]);
+        assert!(check_control_token_mismatch(
+            "\\cself[0]のHPが\\cdb[0:1:2]回復\\@\\r[漢字,かんじ]",
+            "\\cself[0]的HP恢复了\\cdb[0:1:2]\\@\\r[汉字,汉字]"
+        )
+        .is_none());
+        let wolf_warn = check_control_token_mismatch(
+            "\\cself[0]が攻撃",
+            "发动了攻击"
+        ).unwrap();
+        assert!(wolf_warn.contains("\\cself[0]"));
     }
 
     #[test]

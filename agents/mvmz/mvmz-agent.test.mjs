@@ -145,7 +145,15 @@ async function runTest() {
     Game_Player: { prototype: { canEncounter: () => true } },
     Game_Action: { prototype: { executeHpDamage: (_t, v) => v } },
     Game_Battler: { prototype: { gainHp: (v) => { mockActor._hp += v; } } },
-    Window_Base: { prototype: { standardFontFace: () => "GameFont", convertEscapeCharacters: (t) => t, drawTextEx: (t) => t } },
+    Window_Base: {
+      prototype: {
+        standardFontFace: () => "GameFont",
+        actorName: (n) => (n === 34 ? "ビキニメイド" : ""),
+        partyMemberName: (n) => (n === 1 ? "リード" : ""),
+        convertEscapeCharacters: (t) => String(t).replace(/\\N\[34\]/g, "ビキニメイド").replace(/\\V\[5\]/g, "\x1bC[1]キャットメイド\x1bC[0]"),
+        drawTextEx: (t) => t,
+      },
+    },
     Game_System: { prototype: { mainFontFace: () => "rmmz-mainfont, GameFont" } },
     Bitmap: {
       prototype: {
@@ -293,6 +301,18 @@ async function runTest() {
       await rpc(20, "translation.configure", { enabled: true, captureUntranslated: true });
       await rpc(21, "translation.setEntries", { entries: { "薬草": "草药", "残り5日": "剩余5天" }, replace: true });
       assert.equal(sandbox.Window_Base.prototype.convertEscapeCharacters("薬草"), "草药");
+      await rpc(209, "translation.setEntries", {
+        entries: {
+          "ビキニメイド": "比基尼女仆装",
+          "キャットメイド": "猫耳女仆装",
+          "リード": "里德",
+        },
+        replace: false,
+      });
+      assert.equal(sandbox.Window_Base.prototype.actorName(34), "比基尼女仆装");
+      assert.equal(sandbox.Window_Base.prototype.partyMemberName(1), "里德");
+      assert.equal(sandbox.Window_Base.prototype.convertEscapeCharacters("\\N[34]"), "比基尼女仆装");
+      assert.equal(sandbox.Window_Base.prototype.convertEscapeCharacters("\\V[5]"), "\x1bC[1]猫耳女仆装\x1bC[0]");
       assert.equal(sandbox.Game_Message.prototype.add("  薬草  "), "  草药  ");
       assert.equal(sandbox.Bitmap.prototype.drawText("残り12日"), "剩余12天");
       const pixiTxt = new sandbox.PIXI.Text();
@@ -377,7 +397,17 @@ async function runTest() {
       const snapTitle = await rpc(26, "data.snapshot");
       assert.equal(snapTitle.result.mapName, "");
 
-      console.log("mvmz-agent E2E test passed (26/26 RPCs + frame lock + RM parity + translation + title guard verified)");
+      // Window title capture, translation, and restore on disable
+      sandbox.document = { title: "DemoRPGTitle" };
+      sandbox.$dataSystem = { gameTitle: "DemoRPGTitle" };
+      await rpc(27, "translation.configure", { enabled: true, captureUntranslated: true });
+      await rpc(28, "translation.setEntries", { entries: { "DemoRPGTitle": "演示RPG标题" }, replace: false });
+      assert.equal(sandbox.document.title, "演示RPG标题");
+      await rpc(29, "translation.configure", { enabled: false });
+      assert.equal(sandbox.document.title, "DemoRPGTitle");
+      await rpc(30, "translation.configure", { enabled: true, captureUntranslated: true });
+
+      console.log("mvmz-agent E2E test passed (30/30 RPCs + frame lock + RM parity + translation + title guard verified)");
       transport.close();
       server.close();
     })().catch((err) => {

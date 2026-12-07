@@ -22,9 +22,9 @@
 
 ---
 
-## v0.2.0 Key Features
+## v0.2.5 Key Features
 
-### 1. Supported Engines (7 Engines)
+### 1. Supported Engines (7 Engines for Modification)
 - **RPG Maker MV / MZ (`rm-mvmz`)**: Dual-channel injection via OEP-suspended `main.js` redirection and CDP attach.
 - **RPG Maker XP / VX / VX Ace (`rm-rgss`)**: Dependency-free Rust hook (`okm_hook_rgss`) + Ruby 1.8/1.9/3.x bridge, compatible with packed official `RGSS301.dll` (`.vxdata`).
 - **WOLF RPG Editor (`wolf-rpg` 2.x / 3.x)**: External JSON AOB pattern matching to attach directly to original executables (`SysDB`, `UserDB`, `CDataBase`, `CommonVars`), plus optional official runtime auto-download and save isolation (`Save_Gemikami/`).
@@ -33,10 +33,32 @@
 - **KiriKiri 2 / KiriKiri Z (`krkr`)**: Native TJS2 `iTVPFunctionExporter` bridge (`okm_krkr_hook`) with runtime ABI calibration, `f` / `sf` / `tf` / `global` (`kag.flags`/`sflags`/`tflags`) editing & locking, `adv.control`, and TJS2 eval console.
 - **SRPG Studio (`srpg-studio`)**: Native `IActiveScript` JScript/COM bridge (`okm_srpg_hook`) for global switches/variables, currency/bonus points, unit stats & growth rates, safe title-screen handling, and JScript eval console.
 
-### 2. Built-in Japanese Locale Layer (28 Hooks)
+### 2. AI Translation Workbench & Live AI Translation (New in v0.2.5)
+- **5 Engines Supported for Extraction & Live Translation**:
+  - **RPG Maker MV / MZ (`rm-mvmz`)**: Offline extraction of dialogue, choices, database, and `Note` entries (filtering dev-only plugins and technical parameter keys), plus live dictionary replacement & AI fallback.
+  - **RPG Maker XP / VX / VX Ace (`rm-rgss`)**: Class/ivar-aware Ruby Marshal parsing (skipping animations/tilesets and Ruby comments/regexes), hooking `Window_Base` / `Game_Message` / `Bitmap` for live translation & title updates.
+  - **TyranoScript / Electron (`tyrano-webshell`)**: Quote-aware `.ks` scenario, `glink`, `ptext`, `chara`, and `speaker` extraction (including `app.asar`), paired with live text & UI redraw.
+  - **Ren'Py (`renpy` 7.x / 8.x)**: Extracts `.rpy` and `.rpyc` (`PyExpr` UI buttons, `Menu`, `Character`, `renpy.notify`) with live dialogue & window title translation.
+  - **SRPG Studio (`srpg-studio`)**: Static script scanning plus runtime extraction after launching the game when `data.dts` is encrypted, with live in-game translation.
+- **Workbench Capabilities**:
+  - Multi-provider AI configuration (OpenAI-compatible, Google Gemini native, Anthropic Claude native, custom endpoints; API keys encrypted locally via Windows DPAPI), model list fetching, prompt presets, and custom term glossary.
+  - Batch AI translation, single-entry re-translation, lock protection, auto-pruning of invalid entries on extraction, "Clear Unlocked Entries", and multi-format import/export (`ManualTransFile.json`, Project JSON, CSV, TXT using project titles as default filenames).
+- **In-Game Realtime AI Bar**: Switch between **Off**, **Local Dict (Auto-Capture)**, and **Local + Live AI Fallback** to translate newly encountered lines on the fly.
+
+### 3. Themes & About
+- **Icon-Inspired Light / Dark / System Themes**: Modeled after the app icon's cosmic indigo, violet, and warm gold palette, with a 3-way quick switcher in the bottom-left sidebar and Appearance + About cards (with GitHub repository link) in Settings.
+
+### 4. Known Limitations
+- **WOLF RPG & KiriKiri 2/Z translation is currently disabled/masked**: Memory modification remains fully available, while text extraction and live translation are masked due to unresolved mixed-language/blank-choice/rendering issues in custom text pipelines.
+- **Encrypted archives require runtime extraction**: Encrypted `data.dts` (SRPG Studio) or custom-packed scripts cannot be read offline; launch the game first, then click "Extract Game Text".
+- **Realtime AI latency & rate limits**: Live AI fallback depends on network latency and provider rate limits; batch pre-translation in the workbench is recommended for long scripts.
+- **Image-baked text & fixed-size UI boxes**: Text rendered inside PNG/CG assets cannot be translated via text hooks, and longer translations may wrap or clip in tight fixed-width UI containers.
+- **Heavily customized plugins / dynamic string concatenation**: Dynamic runtime formatting may require manual review and locking in the workbench.
+
+### 5. Built-in Japanese Locale Layer (28 Hooks)
 - Automatically detects Shift-JIS / CP932 Japanese games (including `Game.ini` inspection), applies synchronous early EXE IAT patches in `DllMain` plus 28 MinHook detours (`GetACP`/`LCID`/`MultiByteToWideChar`/`WideCharToMultiByte`, `ntdll!Rtl*`/`NtQueryDefaultLocale`/`NtQueryDefaultUILanguage`, `GetCommandLineA`/`GetModuleFileNameA`/`CreateFileA`/`FindFirstFileA`, and `DefWindowProcA`/`SetWindowTextA`/`MessageBoxA`) backed by dynamic Win32 `TlsAlloc` to prevent mojibake and crashes without external locale tools, with optional `LEProc.exe` fallback.
 
-### 3. Capability-Gated Workbench
+### 6. Capability-Gated Workbench
 - **Overview & Battle**: Currency editing, God Mode (HP/MP/TP max or custom lock), No Encounter, Noclip (`through`), move/game speed multiplier, quick scene jump, recovery actions, and one-click battle win/escape/lose.
 - **Inventory**: Search and edit items, weapons, and armors, plus unlock-all.
 - **Switches & Variables**: Filter and modify global Switches, Variables, and map Self-Switches.
@@ -49,7 +71,7 @@
 ## Quick Start
 
 ### Option 1: Portable Release (Recommended)
-1. Download `Gemikami-Atelier-v0.2.0-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
+1. Download `Gemikami-Atelier-v0.2.5-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
 2. Extract to a writable folder.
 3. Launch `gemikami-atelier.exe`, click **Select Game (.exe)** or drag & drop `Game.exe` / `GamePro.exe`, then click **Launch & Inject**.
 

@@ -5,6 +5,7 @@
 #endif
 #include <windows.h>
 #include <MinHook.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -20,6 +21,7 @@ constexpr LANGID kLangJaJp = 0x0411;
 inline DWORD g_jp_tls_index = TLS_OUT_OF_INDEXES;
 inline UINT g_real_acp = 0;
 inline LCID g_real_lcid = 0;
+inline std::atomic<bool> g_cjk_font_unify{false};
 
 inline void ensure_jp_tls() {
     if (g_jp_tls_index == TLS_OUT_OF_INDEXES) {
@@ -221,9 +223,74 @@ inline int WINAPI hook_LCMapStringA(LCID lcid, DWORD flags, LPCSTR src, int cchS
     return g_orig_LCMapStringA ? g_orig_LCMapStringA(remap_lcid(lcid), flags, src, cchSrc, dst, cchDst) : 0;
 }
 
+inline bool is_symbol_or_icon_font_a(const char* face) {
+    if (!face || !*face) return false;
+    size_t len = std::strlen(face);
+    std::string lower(len, '\0');
+    for (size_t i = 0; i < len; ++i) {
+        char ch = face[i];
+        lower[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+    }
+    static constexpr const char* kSkip[] = {
+        "symbol", "wingding", "webding", "marlett",
+        "fontawesome", "segoe mdl2", "segoe fluent",
+    };
+    for (const char* pat : kSkip) {
+        if (lower.find(pat) != std::string::npos) return true;
+    }
+    return false;
+}
+
+inline bool is_cjk_font_face_a(const char* face) {
+    if (!face || !*face) return false;
+    size_t len = std::strlen(face);
+    std::string lower(len, '\0');
+    for (size_t i = 0; i < len; ++i) {
+        char ch = face[i];
+        lower[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+    }
+    static constexpr const char* kAsciiCjk[] = {
+        "microsoft yahei", "yahei", "simhei", "simsun", "nsimsun",
+        "dengxian", "kaiti", "fangsong", "noto sans sc", "source han sans",
+    };
+    for (const char* pat : kAsciiCjk) {
+        if (lower.find(pat) != std::string::npos) return true;
+    }
+    std::string raw(face, len);
+    static constexpr const char* kRawCjk[] = {
+        "\xCE\xA2\xC8\xED\xD1\xC5\xBA\xDA", // 微软雅黑 (GBK)
+        "\xE5\xBE\xAE\xE8\xBD\xAF\xE9\x9B\x85\xE9\xBB\x91", // 微软雅黑 (UTF-8)
+        "\xBA\xDA\xCC\xE5", // 黑体 (GBK)
+        "\xE9\xBB\x91\xE4\xBD\x93", // 黑体 (UTF-8)
+        "\xCB\xCE\xCC\xE5", // 宋体 (GBK)
+        "\xE5\xAE\x8B\xE4\xBD\x93", // 宋体 (UTF-8)
+        "\xB5\xC8\xCF\xDF", // 等线 (GBK)
+        "\xE7\xAD\x89\xE7\xBA\xBF", // 等线 (UTF-8)
+    };
+    for (const char* pat : kRawCjk) {
+        if (raw.find(pat) != std::string::npos) return true;
+    }
+    return false;
+}
+
 inline HFONT WINAPI hook_CreateFontIndirectA(const LOGFONTA* lplf) {
     if (!g_orig_CreateFontIndirectA) return nullptr;
     if (!lplf) return g_orig_CreateFontIndirectA(lplf);
+    if (g_cjk_font_unify.load(std::memory_order_acquire) &&
+        lplf->lfCharSet != SYMBOL_CHARSET && !is_symbol_or_icon_font_a(lplf->lfFaceName)) {
+        LOGFONTA copy = *lplf;
+        strncpy_s(copy.lfFaceName, LF_FACESIZE, "Microsoft YaHei", _TRUNCATE);
+        copy.lfCharSet = GB2312_CHARSET;
+        return g_orig_CreateFontIndirectA(&copy);
+    }
+    if (is_cjk_font_face_a(lplf->lfFaceName)) {
+        if (lplf->lfCharSet == SHIFTJIS_CHARSET) {
+            LOGFONTA copy = *lplf;
+            copy.lfCharSet = GB2312_CHARSET;
+            return g_orig_CreateFontIndirectA(&copy);
+        }
+        return g_orig_CreateFontIndirectA(lplf);
+    }
     if (lplf->lfCharSet == DEFAULT_CHARSET || lplf->lfCharSet == GB2312_CHARSET ||
         lplf->lfCharSet == ANSI_CHARSET) {
         LOGFONTA copy = *lplf;
@@ -643,6 +710,21 @@ inline int WINAPI iat_LCMapStringA(LCID lcid, DWORD flags, LPCSTR src, int cchSr
 inline HFONT WINAPI iat_CreateFontIndirectA(const LOGFONTA* lplf) {
     if (!g_iat_orig_CreateFontIndirectA) return nullptr;
     if (!lplf) return g_iat_orig_CreateFontIndirectA(lplf);
+    if (g_cjk_font_unify.load(std::memory_order_acquire) &&
+        lplf->lfCharSet != SYMBOL_CHARSET && !is_symbol_or_icon_font_a(lplf->lfFaceName)) {
+        LOGFONTA copy = *lplf;
+        strncpy_s(copy.lfFaceName, LF_FACESIZE, "Microsoft YaHei", _TRUNCATE);
+        copy.lfCharSet = GB2312_CHARSET;
+        return g_iat_orig_CreateFontIndirectA(&copy);
+    }
+    if (is_cjk_font_face_a(lplf->lfFaceName)) {
+        if (lplf->lfCharSet == SHIFTJIS_CHARSET) {
+            LOGFONTA copy = *lplf;
+            copy.lfCharSet = GB2312_CHARSET;
+            return g_iat_orig_CreateFontIndirectA(&copy);
+        }
+        return g_iat_orig_CreateFontIndirectA(lplf);
+    }
     if (lplf->lfCharSet == DEFAULT_CHARSET || lplf->lfCharSet == GB2312_CHARSET || lplf->lfCharSet == ANSI_CHARSET) {
         LOGFONTA copy = *lplf;
         copy.lfCharSet = SHIFTJIS_CHARSET;
@@ -859,6 +941,10 @@ inline bool install_jp_locale_hooks(std::string* summary_out = nullptr) {
         *summary_out = "JP locale CP932/LCID=0x0411 hooks installed (" + std::to_string(ok_count) + "/28)";
     }
     return detail_jp::g_jp_hooks_installed;
+}
+
+inline void set_cjk_font_unify(bool enabled) {
+    detail_jp::g_cjk_font_unify.store(enabled, std::memory_order_release);
 }
 
 } // namespace okm

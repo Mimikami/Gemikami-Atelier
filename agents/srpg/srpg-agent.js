@@ -13,68 +13,163 @@
     captureUntranslated: false,
     maxCaptured: 2000,
     dict: {},
+    numTemplates: {},
     outputs: {},
     captured: [],
     capturedSet: {},
     hitCount: 0,
     missCount: 0,
     hooksInstalled: false,
+    hookedNames: [],
+    hookScanCount: 0,
+    origWindowTitle: "",
     inHook: false
   };
 
-  function translateStr(raw, ctx) {
+  function isSingleJunkChar(trimmed) {
+    if (!trimmed || trimmed.length !== 1) return false;
+    var cp = trimmed.charCodeAt(0);
+    if (cp < 0x30 || (cp >= 0x3a && cp <= 0x40) || (cp >= 0x5b && cp <= 0x60) || (cp >= 0x7b && cp <= 0x7f)) return true;
+    if ((cp >= 0x2000 && cp <= 0x206f) || (cp >= 0x2500 && cp <= 0x25ff)) return true;
+    if ((cp >= 0x3000 && cp <= 0x30ff) || (cp >= 0x31f0 && cp <= 0x31ff)) return true;
+    if ((cp >= 0xff00 && cp <= 0xff20) || (cp >= 0xff3b && cp <= 0xff40) || (cp >= 0xff5b && cp <= 0xff9f)) return true;
+    return false;
+  }
+
+  function normalizeLines(s) {
+    return String(s).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  }
+
+  function registerNumTemplate(orig, tr) {
+    if (!/\d/.test(orig) || /^\s*\d+\s*$/.test(orig)) return;
+    var oNums = orig.match(/\d+/g);
+    var tNums = tr.match(/\d+/g);
+    if (!oNums || !tNums || oNums.length !== tNums.length) return;
+    transState.numTemplates[orig.replace(/\d+/g, "\u0000N\u0000")] = tr.replace(/\d+/g, "\u0000N\u0000");
+  }
+
+  function tryNumTemplate(raw) {
+    if (!/\d/.test(raw)) return null;
+    var tpl = transState.numTemplates[raw.replace(/\d+/g, "\u0000N\u0000")];
+    if (typeof tpl !== "string" || !tpl) return null;
+    var nums = raw.match(/\d+/g) || [];
+    var idx = 0;
+    var out = tpl.replace(/\u0000N\u0000/g, function () {
+      return idx < nums.length ? nums[idx++] : "";
+    });
+    transState.outputs[out] = true;
+    return out;
+  }
+
+  function getGlobalObj(name, allowEval) {
+    if (globalScope && typeof globalScope[name] !== "undefined" && globalScope[name]) {
+      return globalScope[name];
+    }
+    if (!allowEval) return null;
+    try {
+      return eval("typeof " + name + " !== 'undefined' ? " + name + " : null");
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function syncWindowTitle() {
+    var orig = transState.origWindowTitle;
+    if (!orig) {
+      var seeded = getGlobalObj("__okmOrigWindowTitle", true);
+      if (typeof seeded === "string" && seeded !== "") {
+        orig = normalizeLines(seeded).replace(/^\s+|\s+$/g, "");
+        transState.origWindowTitle = orig;
+      }
+    }
+    if (!orig) return "";
+    if (transState.enabled) {
+      return translateStr(orig, "srpg.windowTitle", false);
+    }
+    return orig;
+  }
+
+  function translateStr(raw, ctx, noCapture) {
     if (!transState.enabled || typeof raw !== "string") return raw;
-    var trimmed = raw.replace(/^\s+|\s+$/g, "");
-    if (!trimmed || /^\d+$/.test(trimmed) || transState.outputs[raw]) return raw;
-    if (trimmed.length === 1 && /^[\x21-\x7e]$/.test(trimmed)) return raw;
-    var direct = transState.dict[raw];
+    var norm = normalizeLines(raw);
+    var trimmed = norm.replace(/^\s+|\s+$/g, "");
+    if (!trimmed || /^\d+$/.test(trimmed) || transState.outputs[norm]) return raw;
+    if (isSingleJunkChar(trimmed)) return raw;
+    var direct = transState.dict[norm];
     if (typeof direct === "string" && direct !== "") {
       transState.hitCount++;
       return direct;
     }
+    var tplHit = tryNumTemplate(norm);
+    if (tplHit !== null) {
+      transState.hitCount++;
+      return tplHit;
+    }
+    if (noCapture) return raw;
     transState.missCount++;
-    if (transState.captureUntranslated && transState.captured.length < transState.maxCaptured && !transState.capturedSet[raw]) {
-      transState.capturedSet[raw] = true;
-      transState.captured.push({ original: raw, context: ctx || "srpg" });
+    if (transState.captureUntranslated && transState.captured.length < transState.maxCaptured && !transState.capturedSet[norm]) {
+      transState.capturedSet[norm] = true;
+      transState.captured.push({ original: norm, context: ctx || "srpg" });
     }
     return raw;
   }
 
+  function wrapObjMethod(obj, methodName, argIdx, ctxName, noCapture, label) {
+    if (!obj || typeof obj[methodName] !== "function" || obj[methodName].__okmWrapped) return false;
+    var orig = obj[methodName];
+    var wrapped = function () {
+      var args = [];
+      for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+      if (transState.enabled && !transState.inHook && args.length > argIdx && typeof args[argIdx] === "string") {
+        transState.inHook = true;
+        try { args[argIdx] = translateStr(args[argIdx], ctxName, noCapture); } finally { transState.inHook = false; }
+      }
+      return orig.apply(this, args);
+    };
+    wrapped.__okmWrapped = true;
+    obj[methodName] = wrapped;
+    transState.hookedNames.push(label);
+    return true;
+  }
+
   function installTranslationHooks() {
-    if (transState.hooksInstalled) return;
-    transState.hooksInstalled = true;
-    if (typeof globalScope.MessageAnalyzer !== "undefined" && globalScope.MessageAnalyzer && globalScope.MessageAnalyzer.setMessageAnalyzerText) {
-      var origMsg = globalScope.MessageAnalyzer.setMessageAnalyzerText;
-      globalScope.MessageAnalyzer.setMessageAnalyzerText = function (text) {
-        if (transState.enabled && !transState.inHook && typeof text === "string") {
+    var allowEval = !transState.hooksInstalled;
+    var ma = getGlobalObj("MessageAnalyzer", allowEval);
+    if (ma && typeof ma.setMessageAnalyzerText === "function" && !ma.setMessageAnalyzerText.__okmWrapped) {
+      var origMsg = ma.setMessageAnalyzerText;
+      var wrappedMsg = function () {
+        var args = [];
+        for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+        if (transState.enabled && !transState.inHook && args.length > 0 && typeof args[0] === "string") {
           transState.inHook = true;
-          try { arguments[0] = translateStr(text, "srpg.message"); } finally { transState.inHook = false; }
+          try { args[0] = translateStr(args[0], "srpg.message", false); } finally { transState.inHook = false; }
         }
-        return origMsg.apply(this, arguments);
+        return origMsg.apply(this, args);
       };
+      wrappedMsg.__okmWrapped = true;
+      ma.setMessageAnalyzerText = wrappedMsg;
+      transState.hookedNames.push("MessageAnalyzer.setMessageAnalyzerText");
     }
-    if (typeof globalScope.TextRenderer !== "undefined" && globalScope.TextRenderer) {
-      if (globalScope.TextRenderer.drawText) {
-        var origDraw = globalScope.TextRenderer.drawText;
-        globalScope.TextRenderer.drawText = function (x, y, text) {
-          if (transState.enabled && !transState.inHook && typeof text === "string") {
-            transState.inHook = true;
-            try { arguments[2] = translateStr(text, "srpg.drawText"); } finally { transState.inHook = false; }
-          }
-          return origDraw.apply(this, arguments);
-        };
-      }
-      if (globalScope.TextRenderer.drawKeywordText) {
-        var origKw = globalScope.TextRenderer.drawKeywordText;
-        globalScope.TextRenderer.drawKeywordText = function (x, y, text) {
-          if (transState.enabled && !transState.inHook && typeof text === "string") {
-            transState.inHook = true;
-            try { arguments[2] = translateStr(text, "srpg.keyword"); } finally { transState.inHook = false; }
-          }
-          return origKw.apply(this, arguments);
-        };
-      }
+
+    var trObj = getGlobalObj("TextRenderer", allowEval);
+    if (trObj) {
+      wrapObjMethod(trObj, "drawText", 2, "srpg.drawText", false, "TextRenderer.drawText");
+      wrapObjMethod(trObj, "drawKeywordText", 2, "srpg.keyword", false, "TextRenderer.drawKeywordText");
+      wrapObjMethod(trObj, "drawRangeText", 2, "srpg.rangeText", false, "TextRenderer.drawRangeText");
+      wrapObjMethod(trObj, "drawRangeAlphaText", 2, "srpg.rangeText", false, "TextRenderer.drawRangeAlphaText");
+      wrapObjMethod(trObj, "drawAlphaText", 2, "srpg.drawText", false, "TextRenderer.drawAlphaText");
+      wrapObjMethod(trObj, "drawCharText", 2, "srpg.drawText", false, "TextRenderer.drawCharText");
+      wrapObjMethod(trObj, "drawTitleText", 2, "srpg.title", false, "TextRenderer.drawTitleText");
+      wrapObjMethod(trObj, "drawFixedTitleText", 2, "srpg.title", false, "TextRenderer.drawFixedTitleText");
+      wrapObjMethod(trObj, "drawSignText", 2, "srpg.sign", false, "TextRenderer.drawSignText");
+      wrapObjMethod(trObj, "drawScreenTopText", 0, "srpg.screenTop", false, "TextRenderer.drawScreenTopText");
+      wrapObjMethod(trObj, "drawScreenTopTextCenter", 0, "srpg.screenTop", false, "TextRenderer.drawScreenTopTextCenter");
+      wrapObjMethod(trObj, "drawScreenBottomText", 0, "srpg.screenBottom", false, "TextRenderer.drawScreenBottomText");
+      wrapObjMethod(trObj, "getTextWidth", 0, "srpg.measure", true, "TextRenderer.getTextWidth");
+      wrapObjMethod(trObj, "getTextHeight", 0, "srpg.measure", true, "TextRenderer.getTextHeight");
     }
+
+    transState.hooksInstalled = transState.hookedNames.length > 0;
   }
 
   function canCall(obj, prop) {
@@ -605,6 +700,7 @@
         if (params.captureUntranslated !== undefined) transState.captureUntranslated = Boolean(params.captureUntranslated);
         if (params.maxCaptured !== undefined) transState.maxCaptured = Math.max(100, Number(params.maxCaptured) || 2000);
         if (transState.enabled) installTranslationHooks();
+        syncWindowTitle();
         var dCount = 0;
         for (var dk in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dk)) dCount++; }
         res = {
@@ -614,28 +710,44 @@
           hitCount: transState.hitCount,
           missCount: transState.missCount,
           capturedCount: transState.captured.length,
-          hooksInstalled: transState.hooksInstalled
+          hooksInstalled: transState.hooksInstalled,
+          hookedTargets: transState.hookedNames
         };
       } else if (method === "translation.setEntries") {
         if (params.replace) {
           transState.dict = {};
+          transState.numTemplates = {};
           transState.outputs = {};
         }
+        if (transState.enabled) installTranslationHooks();
         var incoming = params.entries || {};
         var tAdded = 0;
         for (var tk in incoming) {
           if (!Object.prototype.hasOwnProperty.call(incoming, tk)) continue;
           var tv = incoming[tk];
           if (typeof tk === "string" && typeof tv === "string" && tv !== "") {
-            transState.dict[tk] = tv;
-            transState.outputs[tv] = true;
+            var uk = normalizeLines(tk);
+            var uv = normalizeLines(tv);
+            if (isSingleJunkChar(uk.replace(/^\s+|\s+$/g, ""))) continue;
+            transState.dict[uk] = uv;
+            registerNumTemplate(uk, uv);
+            transState.outputs[uv] = true;
             tAdded++;
           }
+        }
+        if (tAdded > 0 && transState.enabled) {
+          syncWindowTitle();
         }
         var dSize = 0;
         for (var dk2 in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dk2)) dSize++; }
         res = { ok: true, added: tAdded, dictSize: dSize };
       } else if (method === "translation.pollCaptured") {
+        if (transState.enabled) {
+          transState.hookScanCount++;
+          if (!transState.hooksInstalled || (transState.hookScanCount < 10 && transState.hookScanCount % 5 === 0)) {
+            installTranslationHooks();
+          }
+        }
         var lim = Math.max(1, Math.min(500, Number(params.limit || 100)));
         var batch = transState.captured.splice(0, lim);
         for (var ci = 0; ci < batch.length; ci++) {
@@ -654,15 +766,31 @@
         var extItems = [];
         var extSeen = {};
         function pushSrpg(s, ctx) {
-          if (typeof s !== "string") return;
-          var tr = s.replace(/^\s+|\s+$/g, "");
-          if (!tr || /^\d+$/.test(tr)) return;
-          if (!extSeen[s]) {
-            extSeen[s] = true;
-            extItems.push({ original: s, context: ctx });
+          if (typeof s !== "string" || extItems.length >= 15000) return;
+          var norm = normalizeLines(s);
+          var tr = norm.replace(/^\s+|\s+$/g, "");
+          if (!tr || /^\d+$/.test(tr) || isSingleJunkChar(tr)) return;
+          if (!extSeen[norm]) {
+            extSeen[norm] = true;
+            extItems.push({ original: norm, context: ctx });
           }
         }
-        if (active && r && canCall(r, "getBaseData")) {
+        function extractEventCommands(ev, ctxPrefix) {
+          if (!ev || !canCall(ev, "getEventCommandList") || extItems.length >= 15000) return;
+          try {
+            var cmdList = ev.getEventCommandList();
+            if (!cmdList || !canCall(cmdList, "getCount")) return;
+            var cCnt = cmdList.getCount();
+            for (var ci = 0; ci < cCnt && extItems.length < 15000; ci++) {
+              var cmd = cmdList.getData(ci);
+              if (!cmd) continue;
+              if (canCall(cmd, "getText")) pushSrpg(String(cmd.getText()), ctxPrefix + ".cmd");
+              if (canCall(cmd, "getMessage")) pushSrpg(String(cmd.getMessage()), ctxPrefix + ".msg");
+              if (canCall(cmd, "getTitle")) pushSrpg(String(cmd.getTitle()), ctxPrefix + ".title");
+            }
+          } catch (e) {}
+        }
+        if (r && canCall(r, "getBaseData")) {
           var bd = r.getBaseData();
           var listNames = [
             ["Weapon", "getWeaponList"],
@@ -678,9 +806,14 @@
             ["Quest", "getQuestList"],
             ["RestArea", "getRestAreaList"],
             ["WeaponType", "getWeaponTypeList"],
-            ["Recollection", "getRecollectionEventList"]
+            ["Recollection", "getRecollectionEventList"],
+            ["Race", "getRaceList"],
+            ["Fusion", "getFusionList"],
+            ["Metamorphoze", "getMetamorphozeList"],
+            ["Story", "getStoryList"],
+            ["Bookmark", "getBookmarkList"]
           ];
-          for (var lni = 0; lni < listNames.length; lni++) {
+          for (var lni = 0; lni < listNames.length && extItems.length < 15000; lni++) {
             var lbl = listNames[lni][0];
             var getter = listNames[lni][1];
             if (!bd || !canCall(bd, getter)) continue;
@@ -688,7 +821,7 @@
               var dl = bd[getter]();
               if (!dl || !canCall(dl, "getCount")) continue;
               var cnt = dl.getCount();
-              for (var di = 0; di < cnt; di++) {
+              for (var di = 0; di < cnt && extItems.length < 15000; di++) {
                 var obj = dl.getData(di);
                 if (!obj) continue;
                 if (canCall(obj, "getName")) {
@@ -697,8 +830,55 @@
                 if (canCall(obj, "getDescription")) {
                   pushSrpg(String(obj.getDescription()), "SRPG." + lbl + ".desc");
                 }
+                if (canCall(obj, "getTitle")) {
+                  pushSrpg(String(obj.getTitle()), "SRPG." + lbl + ".title");
+                }
+                if (canCall(obj, "getBody")) {
+                  pushSrpg(String(obj.getBody()), "SRPG." + lbl + ".body");
+                }
+                if (lbl === "Recollection") {
+                  extractEventCommands(obj, "SRPG.Recollection");
+                }
+                if (lbl === "Map" || lbl === "RestArea") {
+                  var subGetters = [
+                    "getOpeningEventList", "getEndingEventList", "getAutoEventList",
+                    "getPlaceEventList", "getTalkEventList", "getCommunicationEventList",
+                    "getEnemyList", "getAllyList"
+                  ];
+                  for (var sgi = 0; sgi < subGetters.length && extItems.length < 15000; sgi++) {
+                    var sg = subGetters[sgi];
+                    if (!canCall(obj, sg)) continue;
+                    try {
+                      var subList = obj[sg]();
+                      if (!subList || !canCall(subList, "getCount")) continue;
+                      var scnt = subList.getCount();
+                      for (var si = 0; si < scnt && extItems.length < 15000; si++) {
+                        var subObj = subList.getData(si);
+                        if (!subObj) continue;
+                        if (canCall(subObj, "getName")) pushSrpg(String(subObj.getName()), "SRPG." + lbl + "." + sg);
+                        if (canCall(subObj, "getDescription")) pushSrpg(String(subObj.getDescription()), "SRPG." + lbl + "." + sg);
+                        extractEventCommands(subObj, "SRPG." + lbl + "." + sg);
+                      }
+                    } catch (eSub) {}
+                  }
+                }
               }
             } catch (e) {}
+          }
+          if (bd && canCall(bd, "getOriginalDataList")) {
+            for (var odi = 0; odi < 10 && extItems.length < 15000; odi++) {
+              try {
+                var odList = bd.getOriginalDataList(odi);
+                if (!odList || !canCall(odList, "getCount")) continue;
+                var odCnt = odList.getCount();
+                for (var odj = 0; odj < odCnt && extItems.length < 15000; odj++) {
+                  var odObj = odList.getData(odj);
+                  if (!odObj) continue;
+                  if (canCall(odObj, "getName")) pushSrpg(String(odObj.getName()), "SRPG.OriginalData." + odi);
+                  if (canCall(odObj, "getDescription")) pushSrpg(String(odObj.getDescription()), "SRPG.OriginalData." + odi);
+                }
+              } catch (eOd) {}
+            }
           }
         }
         try {
@@ -728,6 +908,7 @@
 
   globalScope.__okmSrpgReadyInfo = getReadyInfo;
   globalScope.__okmSrpgDispatch = dispatchRpc;
+  globalScope.__okmSrpgDesiredTitle = syncWindowTitle;
   globalScope.__okmSrpgTickLocks = function () {
     applyLocks();
     return locks.length;

@@ -4,7 +4,7 @@ import { useI18n } from "vue-i18n";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { Upload, FolderOpen, SlidersHorizontal, Trash2, AlertTriangle, Play, Languages } from "lucide-vue-next";
 import { useAppStore } from "../stores/app";
-import { pickGameExe, type GameEntry, type TranslationLaunchMode } from "../api/tauri";
+import { isTranslationSupportedEngine, pickGameExe, type GameEntry, type TranslationLaunchMode } from "../api/tauri";
 import GameConfigDrawer from "../components/GameConfigDrawer.vue";
 
 const { t } = useI18n();
@@ -54,7 +54,7 @@ function effectiveTranslationMode(game: GameEntry): TranslationLaunchMode {
 
 function isRuntimeTransSupported(game: GameEntry): boolean {
   const eng = game.config.engineOverride || game.detectedEngine;
-  return eng !== "wolf-rpg";
+  return isTranslationSupportedEngine(eng);
 }
 
 async function setGameTranslationMode(game: GameEntry, mode: TranslationLaunchMode) {

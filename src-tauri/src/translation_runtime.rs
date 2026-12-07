@@ -9,8 +9,9 @@ use okm_core::ai_providers::{
 use okm_core::glossary::GlossaryStore;
 use okm_core::session::SessionManager;
 use okm_core::translation::{
-    load_or_create_project, merge_extracted_items, now_unix_secs, save_project_atomic,
-    to_dictionary_map, TranslationEntry, TranslationStatus,
+    is_translatable_text, load_or_create_project, merge_extracted_items, now_unix_secs,
+    prune_polluted_single_char_entries, save_project_atomic, to_dictionary_map, TranslationEntry,
+    TranslationStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -156,7 +157,16 @@ impl TranslationRuntime {
         merged.extend(self.get_external_glossary());
         {
             let _io = self.project_io_lock.lock().await;
-            let proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
+            let mut proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
+            let pruned = prune_polluted_single_char_entries(&mut proj);
+            if pruned > 0 {
+                let _ = save_project_atomic(&proj);
+                okm_core::logging::append_default_log(
+                    "info",
+                    "ai-trans",
+                    &format!("Pruned {pruned} polluted single-char entries from project={project_id}"),
+                );
+            }
             merged.extend(to_dictionary_map(&proj));
         }
         Ok(merged)
@@ -834,6 +844,7 @@ impl TranslationRuntime {
             let mut in_flight: HashSet<String> = HashSet::new();
             let mut pending_ai: Vec<(String, String)> = Vec::new();
             let mut last_flush = tokio::time::Instant::now();
+            let mut consecutive_poll_errors = 0u32;
 
             while !cancel_flag.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -846,13 +857,50 @@ impl TranslationRuntime {
                         &session_id,
                         "translation.pollCaptured",
                         json!({ "limit": 100 }),
-                        Duration::from_secs(4),
+                        Duration::from_secs(6),
                     )
                     .await;
 
-                let Ok(val) = poll_res else {
-                    // Session likely closed
-                    break;
+                let val = match poll_res {
+                    Ok(v) => {
+                        consecutive_poll_errors = 0;
+                        v
+                    }
+                    Err(e) => {
+                        let still_alive = sessions
+                            .list_sessions()
+                            .await
+                            .iter()
+                            .any(|s| s.session_id == session_id);
+                        if !still_alive {
+                            okm_core::logging::append_default_log(
+                                "info",
+                                "ai-trans",
+                                &format!("Realtime poller stopped: session {session_id} disconnected"),
+                            );
+                            break;
+                        }
+                        consecutive_poll_errors += 1;
+                        if consecutive_poll_errors == 1 || consecutive_poll_errors % 5 == 0 {
+                            okm_core::logging::append_default_log(
+                                "warn",
+                                "ai-trans",
+                                &format!(
+                                    "Realtime pollCaptured transient error #{consecutive_poll_errors} for {session_id}: {e}"
+                                ),
+                            );
+                        }
+                        if consecutive_poll_errors >= 20 {
+                            okm_core::logging::append_default_log(
+                                "warn",
+                                "ai-trans",
+                                &format!("Realtime poller aborted after 20 consecutive errors for {session_id}"),
+                            );
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
                 };
 
                 let hit_count = val["hitCount"].as_u64().unwrap_or(0);
@@ -897,6 +945,9 @@ impl TranslationRuntime {
                                 .flat_map(|(orig, _)| orig.lines().map(|l| l.to_string()))
                                 .collect();
                             for (orig, ctx) in &newly_captured {
+                                if !is_translatable_text(orig) {
+                                    continue;
+                                }
                                 if let Some(existing_tr) = translated_map.get(orig) {
                                     instant_hits.insert(orig.clone(), Value::String(existing_tr.clone()));
                                 } else if mode == RealtimeMode::LocalPlusAi {
@@ -937,9 +988,24 @@ impl TranslationRuntime {
                             | "tyrano.speaker"
                             | "tyrano.ptext"
                             | "Game_Message"
+                            | "Window_Base.draw_text"
+                            | "Window_Base.draw_text_ex"
+                            | "Bitmap.draw_text"
                             | "renpy.say"
                             | "kag.ch"
                             | "srpg.message"
+                            | "srpg.drawText"
+                            | "srpg.keyword"
+                            | "srpg.rangeText"
+                            | "srpg.title"
+                            | "srpg.screenTop"
+                            | "srpg.screenBottom"
+                            | "srpg.sign"
+                            | "wolf.message"
+                            | "wolf.choice"
+                            | "wolf.parse"
+                            | "wolf.draw"
+                            | "wolf.title"
                     )
                 });
                 let should_flush_ai = mode == RealtimeMode::LocalPlusAi

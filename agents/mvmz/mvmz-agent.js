@@ -58,6 +58,7 @@
     lastSpeakerRaw: "",
     pixiNodes: [],
     pendingBitmaps: [],
+    origWindowTitle: "",
     hitCount: 0,
     missCount: 0,
     hooksInstalled: false,
@@ -894,14 +895,33 @@
     }
   }
 
-  function refreshOpenWindows(newlyAddedMap) {
+  function syncWindowTitle() {
     try {
-      if (typeof document !== "undefined" && globalScope.$dataSystem && globalScope.$dataSystem.gameTitle) {
-        var trTitle = transState.dict[globalScope.$dataSystem.gameTitle];
-        if (typeof trTitle === "string" && trTitle !== "") {
-          document.title = trTitle;
+      if (typeof document === "undefined") return;
+      if (!transState.origWindowTitle) {
+        var rawTitle = (globalScope.$dataSystem && globalScope.$dataSystem.gameTitle)
+          ? String(globalScope.$dataSystem.gameTitle)
+          : String(document.title || "");
+        rawTitle = rawTitle.replace(/^\s+|\s+$/g, "");
+        if (rawTitle && !transState.outputs[rawTitle]) {
+          transState.origWindowTitle = rawTitle;
         }
       }
+      if (!transState.origWindowTitle) return;
+      if (transState.enabled) {
+        var trTitle = translateStr(transState.origWindowTitle, "system.gameTitle", false);
+        if (typeof trTitle === "string" && trTitle !== "" && document.title !== trTitle) {
+          document.title = trTitle;
+        }
+      } else if (document.title !== transState.origWindowTitle) {
+        document.title = transState.origWindowTitle;
+      }
+    } catch (_) {}
+  }
+
+  function refreshOpenWindows(newlyAddedMap) {
+    try {
+      syncWindowTitle();
 
       var scene = globalScope.SceneManager && globalScope.SceneManager._scene;
       if (scene) {
@@ -1048,6 +1068,35 @@
         return origMainFontFace.apply(this, arguments);
       };
     }
+    function translateExpandedEscapeText(out) {
+      if (typeof out !== "string" || out === "" || transState.outputs[out]) {
+        return out;
+      }
+      var whole = translateStr(out, "window.expanded", false);
+      if (whole !== out) {
+        return whole;
+      }
+      if (out.indexOf("\x1b") !== -1) {
+        var parts = out.split(/(\x1b[A-Za-z]+(?:\[[^\]]*\])?)/g);
+        var changed = false;
+        for (var pi = 0; pi < parts.length; pi++) {
+          var part = parts[pi];
+          if (!part || part.charAt(0) === "\x1b") continue;
+          var trPart = translateStr(part, "window.expanded", false);
+          if (trPart !== part) {
+            parts[pi] = trPart;
+            changed = true;
+          }
+        }
+        if (changed) {
+          var joined = parts.join("");
+          transState.outputs[joined] = true;
+          return joined;
+        }
+      }
+      return out;
+    }
+
     if (globalScope.Window_Base && globalScope.Window_Base.prototype) {
       if (typeof globalScope.Window_Base.prototype.standardFontFace === "function") {
         var origStdFontFace = globalScope.Window_Base.prototype.standardFontFace;
@@ -1056,6 +1105,28 @@
             return transState.fontFace;
           }
           return origStdFontFace.apply(this, arguments);
+        };
+      }
+      if (typeof globalScope.Window_Base.prototype.actorName === "function") {
+        var origActorName = globalScope.Window_Base.prototype.actorName;
+        globalScope.Window_Base.prototype.actorName = function () {
+          var res = origActorName.apply(this, arguments);
+          if (transState.enabled && !transState.inHook && typeof res === "string" && res !== "") {
+            transState.inHook = true;
+            try { res = translateStr(res, "window.actorName", false); } finally { transState.inHook = false; }
+          }
+          return res;
+        };
+      }
+      if (typeof globalScope.Window_Base.prototype.partyMemberName === "function") {
+        var origPartyName = globalScope.Window_Base.prototype.partyMemberName;
+        globalScope.Window_Base.prototype.partyMemberName = function () {
+          var res = origPartyName.apply(this, arguments);
+          if (transState.enabled && !transState.inHook && typeof res === "string" && res !== "") {
+            transState.inHook = true;
+            try { res = translateStr(res, "window.partyName", false); } finally { transState.inHook = false; }
+          }
+          return res;
         };
       }
       if (typeof globalScope.Window_Base.prototype.drawTextEx === "function") {
@@ -1071,6 +1142,7 @@
       if (typeof globalScope.Window_Base.prototype.convertEscapeCharacters === "function") {
         var origConv = globalScope.Window_Base.prototype.convertEscapeCharacters;
         globalScope.Window_Base.prototype.convertEscapeCharacters = function (text) {
+          var rawIn = text;
           if (transState.enabled && !transState.inHook && typeof text === "string") {
             if (text.indexOf("\n") !== -1 && transState.captured.length > 0) {
               var subLines = text.split(/\r?\n/);
@@ -1089,7 +1161,12 @@
             transState.inHook = true;
             try { text = translateStr(text, "window", false); } finally { transState.inHook = false; }
           }
-          return origConv.call(this, text);
+          var out = origConv.call(this, text);
+          if (transState.enabled && !transState.inHook && typeof out === "string" && out !== rawIn && !transState.outputs[out]) {
+            transState.inHook = true;
+            try { out = translateExpandedEscapeText(out); } finally { transState.inHook = false; }
+          }
+          return out;
         };
       }
     }
@@ -2125,6 +2202,7 @@
       } else if (transState.hooksInstalled) {
         refreshOpenWindows(null);
       }
+      syncWindowTitle();
       return {
         enabled: transState.enabled,
         captureUntranslated: transState.captureUntranslated,

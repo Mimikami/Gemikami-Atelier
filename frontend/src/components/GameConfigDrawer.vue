@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { X, AlertTriangle, ShieldAlert, Trash2 } from "lucide-vue-next";
+import { X, ShieldAlert, Trash2 } from "lucide-vue-next";
 import {
   inspectProxyStatus,
+  isTranslationSupportedEngine,
   uninstallGameProxy,
   type GameConfig,
   type GameEntry,
@@ -156,7 +157,7 @@ async function handleSave() {
         </div>
 
         <!-- Pre-Launch Translation Mode -->
-        <div v-if="(draft.engineOverride || game.detectedEngine) !== 'wolf-rpg'">
+        <div v-if="isTranslationSupportedEngine(draft.engineOverride || game.detectedEngine)">
           <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
             {{ t("library.translationLaunchLabel") }}
           </label>
@@ -232,24 +233,6 @@ async function handleSave() {
           <p v-else class="mt-2 text-xs text-slate-400">
             {{ t("library.proxyClean") }}
           </p>
-        </div>
-
-        <!-- Warnings -->
-        <div v-if="game.warnings.length > 0" class="space-y-2">
-          <div class="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            {{ t("library.warnings") }}
-          </div>
-          <div
-            v-for="w in game.warnings"
-            :key="w.code"
-            class="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200"
-          >
-            <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-            <div>
-              <div class="font-mono font-semibold">{{ w.code }}</div>
-              <div class="mt-0.5 text-amber-100/90">{{ w.message }}</div>
-            </div>
-          </div>
         </div>
       </div>
 

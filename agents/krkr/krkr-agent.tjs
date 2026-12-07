@@ -15,14 +15,46 @@ if (typeof global.__okmKrkrInstalled == "undefined") {
         "hits" => 0,
         "misses" => 0,
         "hooked" => 0,
-        "inHook" => 0
+        "inHook" => 0,
+        "origDefaultFace" => void,
+        "origHistoryFace" => void,
+        "origHistoryFontFace" => void,
+        "origMsgFaces" => %[],
+        "origLineLayerFaces" => %[],
+        "origCaption" => void,
+        "origMenu" => %[],
+        "fontHooked" => 0,
+        "deffontHooked" => 0,
+        "origCh" => void,
+        "origFontTag" => void,
+        "origDeffontTag" => void,
+        "seg" => void,
+        "segIdxKey" => "",
+        "segIdx" => 0,
+        "lastLookaheadKey" => "",
+        "scriptCache" => %[],
+        "buttonHooked" => 0,
+        "origButtonDrawState" => void,
+        "btnOrigByTr" => %[],
+        "drawTextHooked" => 0,
+        "origDrawText" => void
     ];
+
+    function __okmKrkrIsSingleJunkChar(trimmed) {
+        if (typeof trimmed != "String" || trimmed.length != 1) return false;
+        var cp = #trimmed;
+        if (cp < 0x30 || (cp >= 0x3A && cp <= 0x40) || (cp >= 0x5B && cp <= 0x60) || (cp >= 0x7B && cp <= 0x7F)) return true;
+        if ((cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x2500 && cp <= 0x25FF)) return true;
+        if ((cp >= 0x3000 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF)) return true;
+        if ((cp >= 0xFF00 && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF9F)) return true;
+        return false;
+    }
 
     function __okmKrkrTranslateStr(raw, ctx) {
         var st = global.__okmTrans;
         if (!st["enabled"] || typeof raw != "String") return raw;
         var trimmed = __okmTrim(raw);
-        if (trimmed == "" || st["outputs"][raw] !== void) return raw;
+        if (trimmed == "" || __okmKrkrIsSingleJunkChar(trimmed) || st["outputs"][raw] !== void) return raw;
         var direct = st["dict"][raw];
         if (typeof direct == "String" && direct != "") {
             st["hits"]++;
@@ -36,40 +68,636 @@ if (typeof global.__okmKrkrInstalled == "undefined") {
         return raw;
     }
 
-    function __okmKrkrInstallTransHooks() {
+    function __okmKrkrQueueCaptureOnly(raw, ctx) {
         var st = global.__okmTrans;
-        if (st["hooked"]) return;
-        st["hooked"] = 1;
-        try {
-            if (typeof global.kag != "undefined" && global.kag !== null) {
-                if (typeof global.kag.onConductorRegular != "undefined") {
-                    var origReg = global.kag.onConductorRegular;
-                    global.kag.onConductorRegular = function(elm) {
-                        if (st["enabled"] && !st["inHook"] && elm !== void && elm !== null && elm["tagname"] == "ch" && typeof elm["text"] == "String" && elm["text"].length > 1) {
-                            st["inHook"] = 1;
-                            try {
-                                elm["text"] = __okmKrkrTranslateStr(elm["text"], "kag.ch");
-                            } catch (e) {}
-                            st["inHook"] = 0;
-                        }
-                        return origReg(elm);
-                    } incontextof global.kag;
+        if (!st["enabled"] || !st["capture"] || typeof raw != "String") return 0;
+        var trimmed = __okmTrim(raw);
+        if (trimmed == "" || __okmKrkrIsSingleJunkChar(trimmed) || st["outputs"][raw] !== void) return 0;
+        if (typeof st["dict"][raw] == "String" && st["dict"][raw] != "") return 0;
+        if (st["captured"].count >= st["maxCaptured"] || st["capturedSet"][raw] !== void) return 0;
+        st["capturedSet"][raw] = 1;
+        st["captured"].add(%["original" => raw, "context" => ctx]);
+        return 1;
+    }
+
+    function __okmKrkrStripLeadIndent(str) {
+        var s = __okmTrim(str);
+        var idx = 0;
+        var len = s.length;
+        while (idx < len) {
+            var c0 = s.charAt(idx);
+            if (#c0 == 0x3000) idx++;
+            else break;
+        }
+        return idx > 0 ? s.substring(idx) : s;
+    }
+
+    function __okmKrkrIsNumericOrPunct(str) {
+        if (typeof str != "String") return true;
+        var s = __okmTrim(str);
+        if (s == "") return true;
+        var len = s.length;
+        for (var i = 0; i < len; i++) {
+            var c0 = s.charAt(i);
+            var cp = #c0;
+            if (cp >= 0x80) return false;
+            if ((cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A)) return false;
+        }
+        return true;
+    }
+
+    function __okmKrkrExtractLineSegments(line) {
+        var out = [];
+        if (typeof line != "String") return out;
+        var tr = __okmTrim(line);
+        if (tr == "" || tr.charAt(0) == ";" || tr.charAt(0) == "*" || tr.charAt(0) == "@") return out;
+        if (tr.length >= 2 && tr.substring(0, 2) == "//") return out;
+        var buf = "";
+        var inTag = false;
+        var quote = "";
+        var esc = false;
+        var len = line.length;
+        for (var i = 0; i < len; i++) {
+            var ch = line.charAt(i);
+            if (inTag) {
+                if (esc) {
+                    esc = false;
+                } else if (quote != "") {
+                    if (ch == "\\") esc = true;
+                    else if (ch == quote) quote = "";
+                } else {
+                    if (ch == "\"" || ch == "'") quote = ch;
+                    else if (ch == "]") inTag = false;
                 }
-                if (typeof global.kag.tagHandlers != "undefined" && global.kag.tagHandlers !== null && typeof global.kag.tagHandlers["ch"] != "undefined") {
-                    var origCh = global.kag.tagHandlers["ch"];
-                    global.kag.tagHandlers["ch"] = function(elm) {
-                        if (st["enabled"] && !st["inHook"] && elm !== void && elm !== null && typeof elm["text"] == "String" && elm["text"].length > 1) {
-                            st["inHook"] = 1;
-                            try {
-                                elm["text"] = __okmKrkrTranslateStr(elm["text"], "kag.tag.ch");
-                            } catch (e) {}
-                            st["inHook"] = 0;
-                        }
-                        return origCh(elm);
-                    } incontextof global.kag;
+            } else {
+                if (ch == "[") {
+                    var seg = global.__okmKrkrStripLeadIndent(buf);
+                    if (seg != "") out.add(seg);
+                    buf = "";
+                    inTag = true;
+                    quote = "";
+                    esc = false;
+                } else {
+                    buf += ch;
+                }
+            }
+        }
+        var tail = global.__okmKrkrStripLeadIndent(buf);
+        if (tail != "") out.add(tail);
+        return out;
+    }
+
+    function __okmKrkrGetScriptLines(storage) {
+        if (typeof storage != "String" || storage == "") return null;
+        var st = global.__okmTrans;
+        if (st["scriptCache"][storage] !== void) return st["scriptCache"][storage];
+        try {
+            if (typeof Storages != "undefined") {
+                var cands = [storage, "scenario/" + storage, "data/scenario/" + storage];
+                if (storage.indexOf(".") < 0) {
+                    cands.add(storage + ".ks");
+                    cands.add("scenario/" + storage + ".ks");
+                }
+                for (var i = 0; i < cands.count; i++) {
+                    if (Storages.isExistentStorage(cands[i])) {
+                        var arr = [];
+                        arr.load(cands[i]);
+                        st["scriptCache"][storage] = arr;
+                        return arr;
+                    }
                 }
             }
         } catch (e) {}
+        st["scriptCache"][storage] = null;
+        return null;
+    }
+
+    function __okmKrkrLookahead(cond) {
+        var st = global.__okmTrans;
+        if (!st["enabled"] || !st["capture"] || cond === void || cond === null) return;
+        try {
+            if (typeof cond.curLine == "undefined") return;
+            var curStorage = typeof cond.curStorage == "String" ? cond.curStorage : "";
+            var lines = (typeof cond.lines != "undefined" && (cond.lines instanceof "Array"))
+                ? cond.lines
+                : global.__okmKrkrGetScriptLines(curStorage);
+            if (lines === null || !(lines instanceof "Array")) return;
+            var curLine = (int)cond.curLine;
+            var lk = curStorage + ":" + (string)curLine;
+            if (st["lastLookaheadKey"] == lk) return;
+            st["lastLookaheadKey"] = lk;
+            var queued = 0;
+            var seen = 0;
+            var maxIdx = curLine + 80;
+            if (maxIdx >= lines.count) maxIdx = lines.count - 1;
+            for (var i = curLine + 1; i <= maxIdx && queued < 14 && seen < 24; i++) {
+                var rawLn = lines[i];
+                if (typeof rawLn != "String") continue;
+                var tr = __okmTrim(rawLn);
+                if (tr == "" || tr.charAt(0) == ";") continue;
+                if (tr.charAt(0) == "*") continue;
+                var low = tr.toLowerCase();
+                if (low.indexOf("@jump") == 0 || low.indexOf("[jump") == 0) {
+                    try {
+                        var tPos = low.indexOf("target=");
+                        if (tPos >= 0 && low.indexOf("storage=") < 0) {
+                            var after = tr.substring(tPos + 7);
+                            var q0 = after.length > 0 ? after.charAt(0) : "";
+                            if (q0 == "\"" || q0 == "'") {
+                                after = after.substring(1);
+                                var qEnd = after.indexOf(q0);
+                                if (qEnd >= 0) after = after.substring(0, qEnd);
+                            } else {
+                                var endIdx = 0;
+                                while (endIdx < after.length) {
+                                    var ac = after.charAt(endIdx);
+                                    if (ac == " " || ac == "\t" || ac == "]" || ac == "\r" || ac == "\n") break;
+                                    endIdx++;
+                                }
+                                after = after.substring(0, endIdx);
+                            }
+                            if (after.length > 1 && after.charAt(0) == "*") {
+                                var targetAdded = 0;
+                                for (var j = 0; j < lines.count; j++) {
+                                    if (typeof lines[j] != "String") continue;
+                                    var ltr = __okmTrim(lines[j]);
+                                    if (ltr.indexOf(after) == 0) {
+                                        var nextCh = ltr.length > after.length ? ltr.charAt(after.length) : "";
+                                        if (nextCh == "" || nextCh == " " || nextCh == "\t" || nextCh == "|") {
+                                            var jMax = j + 16;
+                                            if (jMax >= lines.count) jMax = lines.count - 1;
+                                            for (var k = j + 1; k <= jMax && targetAdded < 4 && queued < 14 && seen < 24; k++) {
+                                                var jSegs = global.__okmKrkrExtractLineSegments(lines[k]);
+                                                for (var jsi = 0; jsi < jSegs.count && targetAdded < 4 && queued < 14 && seen < 24; jsi++) {
+                                                    var js = jSegs[jsi];
+                                                    if (js.length > 1) {
+                                                        seen++;
+                                                        var qn = __okmKrkrQueueCaptureOnly(js, "kag.ch");
+                                                        queued += qn;
+                                                        targetAdded += qn;
+                                                    }
+                                                }
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e) {}
+                    continue;
+                }
+                if (low.indexOf("@call") == 0 || low.indexOf("[call") == 0 ||
+                    low.indexOf("@return") == 0 || low.indexOf("[return") == 0 ||
+                    low == "@s" || low.indexOf("@s ") == 0 || low.indexOf("[s]") == 0) {
+                    continue;
+                }
+                var segs = global.__okmKrkrExtractLineSegments(rawLn);
+                for (var si = 0; si < segs.count && queued < 14 && seen < 24; si++) {
+                    var s = segs[si];
+                    if (s.length > 1) {
+                        seen++;
+                        queued += __okmKrkrQueueCaptureOnly(s, "kag.ch");
+                    }
+                }
+            }
+        } catch (e) {}
+    }
+
+    function __okmKrkrApplyCjkFont(enable) {
+        var st = global.__okmTrans;
+        var target = "Microsoft YaHei";
+        try {
+            if (typeof global.kag == "undefined" || global.kag === null) return;
+            var kag = global.kag;
+            if (enable) {
+                if (typeof kag.chDefaultFace != "undefined") {
+                    if (st["origDefaultFace"] === void) st["origDefaultFace"] = kag.chDefaultFace;
+                    kag.chDefaultFace = target;
+                }
+                var groups = [];
+                if (typeof kag.fore != "undefined" && kag.fore !== null && typeof kag.fore.messages != "undefined" && (kag.fore.messages instanceof "Array")) {
+                    groups.add(%["prefix" => "f", "arr" => kag.fore.messages]);
+                }
+                if (typeof kag.back != "undefined" && kag.back !== null && typeof kag.back.messages != "undefined" && (kag.back.messages instanceof "Array")) {
+                    groups.add(%["prefix" => "b", "arr" => kag.back.messages]);
+                }
+                for (var g = 0; g < groups.count; g++) {
+                    var grp = groups[g];
+                    var arr = grp["arr"];
+                    for (var i = 0; i < arr.count; i++) {
+                        var ml = arr[i];
+                        if (ml === void || ml === null) continue;
+                        var key = grp["prefix"] + (string)i;
+                        if (st["origMsgFaces"][key] === void) {
+                            st["origMsgFaces"][key] = %[
+                                "defaultFace" => (typeof ml.defaultFace != "undefined" ? ml.defaultFace : void),
+                                "userFace" => (typeof ml.userFace != "undefined" ? ml.userFace : void),
+                                "fontFace" => (typeof ml.font != "undefined" && ml.font !== null && typeof ml.font.face != "undefined" ? ml.font.face : void)
+                            ];
+                        }
+                        if (typeof ml.defaultFace != "undefined") ml.defaultFace = target;
+                        if (typeof ml.userFace != "undefined") ml.userFace = target;
+                        if (typeof ml.font != "undefined" && ml.font !== null && typeof ml.font.face != "undefined") ml.font.face = target;
+                        if (typeof ml.lineLayer != "undefined" && ml.lineLayer !== null &&
+                            typeof ml.lineLayer.font != "undefined" && ml.lineLayer.font !== null &&
+                            typeof ml.lineLayer.font.face != "undefined") {
+                            if (st["origLineLayerFaces"][key] === void) st["origLineLayerFaces"][key] = ml.lineLayer.font.face;
+                            ml.lineLayer.font.face = target;
+                        }
+                    }
+                }
+                if (typeof kag.historyLayer != "undefined" && kag.historyLayer !== null) {
+                    var hl = kag.historyLayer;
+                    if (typeof hl.fontName != "undefined") {
+                        if (st["origHistoryFace"] === void) st["origHistoryFace"] = hl.fontName;
+                        hl.fontName = target;
+                    }
+                    if (typeof hl.font != "undefined" && hl.font !== null && typeof hl.font.face != "undefined") {
+                        if (st["origHistoryFontFace"] === void) st["origHistoryFontFace"] = hl.font.face;
+                        hl.font.face = target;
+                    }
+                }
+                if (!st["fontHooked"] && typeof kag.tagHandlers != "undefined" && kag.tagHandlers !== null && typeof kag.tagHandlers["font"] != "undefined") {
+                    st["fontHooked"] = 1;
+                    st["origFontTag"] = kag.tagHandlers["font"];
+                    kag.tagHandlers["font"] = function(elm) {
+                        return global.__okmKrkrHandleFontTag(elm);
+                    } incontextof kag;
+                }
+                if (!st["deffontHooked"] && typeof kag.tagHandlers != "undefined" && kag.tagHandlers !== null && typeof kag.tagHandlers["deffont"] != "undefined") {
+                    st["deffontHooked"] = 1;
+                    st["origDeffontTag"] = kag.tagHandlers["deffont"];
+                    kag.tagHandlers["deffont"] = function(elm) {
+                        return global.__okmKrkrHandleDeffontTag(elm);
+                    } incontextof kag;
+                }
+            } else {
+                if (st["origDefaultFace"] !== void && typeof kag.chDefaultFace != "undefined") {
+                    kag.chDefaultFace = st["origDefaultFace"];
+                }
+                var groups2 = [];
+                if (typeof kag.fore != "undefined" && kag.fore !== null && typeof kag.fore.messages != "undefined" && (kag.fore.messages instanceof "Array")) {
+                    groups2.add(%["prefix" => "f", "arr" => kag.fore.messages]);
+                }
+                if (typeof kag.back != "undefined" && kag.back !== null && typeof kag.back.messages != "undefined" && (kag.back.messages instanceof "Array")) {
+                    groups2.add(%["prefix" => "b", "arr" => kag.back.messages]);
+                }
+                for (var g = 0; g < groups2.count; g++) {
+                    var grp = groups2[g];
+                    var arr = grp["arr"];
+                    for (var i = 0; i < arr.count; i++) {
+                        var ml = arr[i];
+                        if (ml === void || ml === null) continue;
+                        var saved = st["origMsgFaces"][grp["prefix"] + (string)i];
+                        if (saved !== void) {
+                            if (saved["defaultFace"] !== void && typeof ml.defaultFace != "undefined") ml.defaultFace = saved["defaultFace"];
+                            if (saved["userFace"] !== void && typeof ml.userFace != "undefined") ml.userFace = saved["userFace"];
+                            if (saved["fontFace"] !== void && typeof ml.font != "undefined" && ml.font !== null && typeof ml.font.face != "undefined") ml.font.face = saved["fontFace"];
+                        }
+                        var savedLl = st["origLineLayerFaces"][grp["prefix"] + (string)i];
+                        if (savedLl !== void && typeof ml.lineLayer != "undefined" && ml.lineLayer !== null &&
+                            typeof ml.lineLayer.font != "undefined" && ml.lineLayer.font !== null &&
+                            typeof ml.lineLayer.font.face != "undefined") {
+                            ml.lineLayer.font.face = savedLl;
+                        }
+                    }
+                }
+                if (typeof kag.historyLayer != "undefined" && kag.historyLayer !== null) {
+                    var hl = kag.historyLayer;
+                    if (st["origHistoryFace"] !== void && typeof hl.fontName != "undefined") hl.fontName = st["origHistoryFace"];
+                    if (st["origHistoryFontFace"] !== void && typeof hl.font != "undefined" && hl.font !== null && typeof hl.font.face != "undefined") hl.font.face = st["origHistoryFontFace"];
+                }
+            }
+        } catch (e) {}
+    }
+
+    function __okmKrkrHandleFontTag(elm) {
+        var st = global.__okmTrans;
+        var origFn = st["origFontTag"];
+        if (st["enabled"] && elm !== void && elm !== null && elm["face"] !== void) {
+            elm["face"] = "Microsoft YaHei";
+        }
+        return origFn(elm);
+    }
+
+    function __okmKrkrHandleDeffontTag(elm) {
+        var st = global.__okmTrans;
+        var origFn = st["origDeffontTag"];
+        if (st["enabled"] && elm !== void && elm !== null && elm["face"] !== void) {
+            elm["face"] = "Microsoft YaHei";
+        }
+        return origFn(elm);
+    }
+
+    function __okmKrkrWalkMenu(node, prefix, out) {
+        var st = global.__okmTrans;
+        if (node === void || node === null || typeof node.children == "undefined" || !(node.children instanceof "Array")) return;
+        var vIdx = 0;
+        for (var i = 0; i < node.children.count; i++) {
+            var ch = node.children[i];
+            if (ch === void || ch === null) continue;
+            if (typeof ch.visible != "undefined" && !ch.visible) continue;
+            var path = (prefix == "" ? (string)vIdx : (prefix + "." + (string)vIdx));
+            if (typeof ch.caption == "String" && ch.caption != "" && ch.caption != "-") {
+                if (st["origMenu"][path] === void) st["origMenu"][path] = ch.caption;
+                var origCap = st["origMenu"][path];
+                var desired = st["enabled"] ? global.__okmKrkrTranslateStr(origCap, "kag.menu") : origCap;
+                if (typeof desired == "String" && desired != "") {
+                    out.add(path + "\t" + desired);
+                }
+            }
+            if (typeof ch.children != "undefined" && (ch.children instanceof "Array") && ch.children.count > 0) {
+                global.__okmKrkrWalkMenu(ch, path, out);
+            }
+            vIdx++;
+        }
+    }
+
+    function __okmKrkrMenuDesired() {
+        try {
+            if (typeof global.kag == "undefined" || global.kag === null || typeof global.kag.menu == "undefined" || global.kag.menu === null) return "";
+            var out = [];
+            global.__okmKrkrWalkMenu(global.kag.menu, "", out);
+            return out.join("\n");
+        } catch (e) {
+            return "";
+        }
+    }
+
+    function __okmKrkrHandleChTag(kagObj, elm) {
+        var st = global.__okmTrans;
+        var origCh = st["origCh"];
+        if (!st["enabled"] || st["inHook"] || elm === void || elm === null || typeof elm["text"] != "String") {
+            return origCh(elm);
+        }
+        var txt = elm["text"];
+        if (txt.length > 1) {
+            st["inHook"] = 1;
+            try {
+                elm["text"] = global.__okmKrkrTranslateStr(txt, "kag.ch");
+            } catch (e) {}
+            st["inHook"] = 0;
+            return origCh(elm);
+        }
+        if (txt.length != 1) {
+            return origCh(elm);
+        }
+
+        var ch = txt;
+        var cond = null;
+        try {
+            if (typeof kagObj.conductor != "undefined" && kagObj.conductor !== null) cond = kagObj.conductor;
+            else if (typeof kagObj.mainConductor != "undefined" && kagObj.mainConductor !== null) cond = kagObj.mainConductor;
+        } catch (e) { cond = null; }
+        if (cond === null) return origCh(elm);
+
+        var curStorage = "";
+        var curLine = -1;
+        var curLineStr = "";
+        try {
+            if (typeof cond.curStorage == "String") curStorage = cond.curStorage;
+            if (typeof cond.curLine != "undefined") curLine = (int)cond.curLine;
+            if (typeof cond.curLineStr == "String") curLineStr = cond.curLineStr;
+        } catch (e) {}
+
+        var pos = 0;
+        var seg = st["seg"];
+        if (seg !== void && seg["storage"] == curStorage && seg["line"] == curLine &&
+            seg["pos"] < seg["orig"].length && seg["orig"].charAt(seg["pos"]) == ch) {
+            pos = seg["pos"];
+            seg["pos"] = pos + 1;
+        } else {
+            var lineKey = curStorage + ":" + (string)curLine;
+            if (st["segIdxKey"] != lineKey) {
+                st["segIdxKey"] = lineKey;
+                st["segIdx"] = 0;
+            }
+            var candLines = [];
+            if (curLineStr != "") candLines.add(curLineStr);
+            var fLines = global.__okmKrkrGetScriptLines(curStorage);
+            if (fLines !== null && (fLines instanceof "Array")) {
+                if (curLine >= 0 && curLine < fLines.count && typeof fLines[curLine] == "String" && fLines[curLine] != curLineStr) {
+                    candLines.add(fLines[curLine]);
+                }
+                if (curLine - 1 >= 0 && curLine - 1 < fLines.count && typeof fLines[curLine - 1] == "String" && fLines[curLine - 1] != curLineStr) {
+                    candLines.add(fLines[curLine - 1]);
+                }
+            }
+            var matchedSeg = "";
+            for (var cli = 0; cli < candLines.count && matchedSeg == ""; cli++) {
+                var segs = global.__okmKrkrExtractLineSegments(candLines[cli]);
+                var startIdx = (cli == 0) ? st["segIdx"] : 0;
+                for (var si = startIdx; si < segs.count; si++) {
+                    var s = segs[si];
+                    if (s.length > 1 && s.charAt(0) == ch) {
+                        matchedSeg = s;
+                        if (cli == 0) st["segIdx"] = si + 1;
+                        break;
+                    }
+                    var s2 = s;
+                    while (s2.length > 0) {
+                        var sc = s2.charAt(0);
+                        if (#sc == 0x3000) s2 = s2.substring(1);
+                        else break;
+                    }
+                    if (s2.length > 1 && s2.charAt(0) == ch) {
+                        matchedSeg = s2;
+                        if (cli == 0) st["segIdx"] = si + 1;
+                        break;
+                    }
+                }
+            }
+            if (matchedSeg == "") {
+                st["seg"] = void;
+                return origCh(elm);
+            }
+            st["inHook"] = 1;
+            var tr = matchedSeg;
+            try {
+                tr = global.__okmKrkrTranslateStr(matchedSeg, "kag.ch");
+            } catch (e) {}
+            st["inHook"] = 0;
+            global.__okmKrkrLookahead(cond);
+            seg = %[
+                "storage" => curStorage,
+                "line" => curLine,
+                "orig" => matchedSeg,
+                "tr" => tr,
+                "pos" => 1,
+                "matched" => (tr != matchedSeg ? 1 : 0)
+            ];
+            st["seg"] = seg;
+            pos = 0;
+        }
+
+        if (!seg["matched"]) {
+            return origCh(elm);
+        }
+        var trStr = seg["tr"];
+        var origLen = seg["orig"].length;
+        if (pos < origLen - 1) {
+            if (pos < trStr.length) {
+                elm["text"] = trStr.charAt(pos);
+                return origCh(elm);
+            }
+            return 0;
+        }
+        if (pos >= trStr.length) {
+            return 0;
+        }
+        if (pos == trStr.length - 1) {
+            elm["text"] = trStr.charAt(pos);
+            return origCh(elm);
+        }
+        st["inHook"] = 1;
+        try {
+            for (var k = pos; k < trStr.length - 1; k++) {
+                origCh(%["text" => trStr.charAt(k)]);
+            }
+        } catch (e) {}
+        st["inHook"] = 0;
+        elm["text"] = trStr.charAt(trStr.length - 1);
+        return origCh(elm);
+    }
+
+    function __okmKrkrSyncWindowTitle() {
+        var st = global.__okmTrans;
+        try {
+            if (st["origCaption"] === void) {
+                if (typeof global.kag != "undefined" && global.kag !== null && typeof global.kag.caption == "String" && global.kag.caption != "") {
+                    st["origCaption"] = global.kag.caption;
+                } else if (typeof global.__okmOrigWindowTitle == "String" && global.__okmOrigWindowTitle != "") {
+                    st["origCaption"] = global.__okmOrigWindowTitle;
+                }
+            }
+            if (st["origCaption"] === void || st["origCaption"] == "") return "";
+            if (st["enabled"]) {
+                return global.__okmKrkrTranslateStr(st["origCaption"], "kag.caption");
+            }
+            return st["origCaption"];
+        } catch (e) {
+            return "";
+        }
+    }
+
+    function __okmKrkrHandleButtonDrawState(inst, s) {
+        var st = global.__okmTrans;
+        var origFn = st["origButtonDrawState"];
+        try {
+            if (inst !== void && inst !== null && !st["inHook"] &&
+                typeof inst.caption == "String" && inst.caption.length > 1) {
+                if (st["enabled"]) {
+                    if (st["outputs"][inst.caption] === void && !global.__okmKrkrIsNumericOrPunct(inst.caption)) {
+                        st["inHook"] = 1;
+                        var tr = global.__okmKrkrTranslateStr(inst.caption, "kag.ui");
+                        st["inHook"] = 0;
+                        if (typeof tr == "String" && tr != "" && tr != inst.caption) {
+                            if (st["btnOrigByTr"][tr] === void) st["btnOrigByTr"][tr] = inst.caption;
+                            inst.caption = tr;
+                        }
+                    }
+                } else {
+                    var origCap = st["btnOrigByTr"][inst.caption];
+                    if (typeof origCap == "String" && origCap != "") {
+                        st["inHook"] = 1;
+                        inst.caption = origCap;
+                        st["inHook"] = 0;
+                    }
+                }
+            }
+        } catch (e) {
+            st["inHook"] = 0;
+        }
+        return (origFn incontextof inst)(s);
+    }
+
+    function __okmKrkrHandleDrawText(inst, args*) {
+        var st = global.__okmTrans;
+        var origDt = st["origDrawText"];
+        if (st["enabled"] && !st["inHook"] && args.count >= 3 &&
+            typeof args[2] == "String" && args[2].length > 1) {
+            var skip = false;
+            try {
+                if (inst !== void && inst !== null &&
+                    typeof global.HistoryLayer != "undefined" && (inst instanceof "HistoryLayer")) {
+                    skip = true;
+                }
+            } catch (e) {}
+            if (!skip && !global.__okmKrkrIsNumericOrPunct(args[2])) {
+                st["inHook"] = 1;
+                try {
+                    args[2] = global.__okmKrkrTranslateStr(args[2], "kag.ui");
+                } catch (e) {}
+                st["inHook"] = 0;
+            }
+        }
+        return (origDt incontextof inst)(args*);
+    }
+
+    function __okmKrkrInstallTransHooks() {
+        var st = global.__okmTrans;
+        if (!st["hooked"]) {
+            try {
+                if (typeof global.kag != "undefined" && global.kag !== null &&
+                    typeof global.kag.tagHandlers != "undefined" && global.kag.tagHandlers !== null &&
+                    typeof global.kag.tagHandlers["ch"] != "undefined") {
+                    st["hooked"] = 1;
+                    st["origCh"] = global.kag.tagHandlers["ch"];
+                    global.kag.tagHandlers["ch"] = function(elm) {
+                        return global.__okmKrkrHandleChTag(this, elm);
+                    } incontextof global.kag;
+                }
+            } catch (e) {}
+        }
+        if (!st["buttonHooked"]) {
+            try {
+                if (typeof global.ButtonLayer != "undefined" && global.ButtonLayer !== null &&
+                    typeof global.ButtonLayer.drawState != "undefined") {
+                    var origB = global.ButtonLayer.drawState;
+                    var wrapB = function(s) {
+                        return global.__okmKrkrHandleButtonDrawState(this, s);
+                    } incontextof null;
+                    global.ButtonLayer.drawState = wrapB;
+                    if (global.ButtonLayer.drawState === wrapB) {
+                        st["origButtonDrawState"] = origB;
+                        st["buttonHooked"] = 1;
+                    }
+                }
+            } catch (e) {}
+        }
+        if (!st["drawTextHooked"]) {
+            try {
+                if (typeof global.Layer != "undefined" && global.Layer !== null &&
+                    typeof global.Layer.drawText != "undefined") {
+                    var origL = global.Layer.drawText;
+                    var wrapL = function(args*) {
+                        return global.__okmKrkrHandleDrawText(this, args*);
+                    } incontextof null;
+                    global.Layer.drawText = wrapL;
+                    if (global.Layer.drawText === wrapL) {
+                        st["origDrawText"] = origL;
+                        st["drawTextHooked"] = 1;
+                    }
+                }
+            } catch (e) {}
+        }
+        if (!st["drawTextHooked"]) {
+            try {
+                if (typeof global.KAGLayer != "undefined" && global.KAGLayer !== null &&
+                    typeof global.KAGLayer.drawText != "undefined") {
+                    var origK = global.KAGLayer.drawText;
+                    var wrapK = function(args*) {
+                        return global.__okmKrkrHandleDrawText(this, args*);
+                    } incontextof null;
+                    global.KAGLayer.drawText = wrapK;
+                    if (global.KAGLayer.drawText === wrapK) {
+                        st["origDrawText"] = origK;
+                        st["drawTextHooked"] = 1;
+                    }
+                }
+            } catch (e) {}
+        }
     }
 
     function __okmJsonEscape(str) {
@@ -399,7 +1027,7 @@ if (typeof global.__okmKrkrInstalled == "undefined") {
             "engineId" => "krkr",
             "engineVersion" => ver,
             "gameTitle" => title,
-            "capabilities" => ["krkr.panel", "store.kv", "adv.control", "scripts.custom", "locks", "translation.runtime"]
+            "capabilities" => ["krkr.panel", "store.kv", "adv.control", "scripts.custom", "locks"]
         ]);
     };
 
@@ -583,6 +1211,12 @@ if (typeof global.__okmKrkrInstalled == "undefined") {
                     st["maxCaptured"] = mc > 100 ? mc : 2000;
                 }
                 if (st["enabled"]) __okmKrkrInstallTransHooks();
+                __okmKrkrApplyCjkFont(st["enabled"]);
+                __okmKrkrSyncWindowTitle();
+                if (st["enabled"] && st["capture"] && typeof global.kag != "undefined" && global.kag !== null) {
+                    var c0 = typeof global.kag.conductor != "undefined" ? global.kag.conductor : (typeof global.kag.mainConductor != "undefined" ? global.kag.mainConductor : null);
+                    if (c0 !== null) global.__okmKrkrLookahead(c0);
+                }
                 var dKeys = __okmDictKeys(st["dict"]);
                 res = %[
                     "enabled" => st["enabled"],
@@ -606,17 +1240,22 @@ if (typeof global.__okmKrkrInstalled == "undefined") {
                     for (var i = 0; i < ks.count; i++) {
                         var tk = ks[i];
                         var tv = incoming[tk];
-                        if (typeof tv == "String" && tv != "") {
+                        if (typeof tv == "String" && tv != "" && !__okmKrkrIsSingleJunkChar(__okmTrim(tk))) {
                             st["dict"][tk] = tv;
                             st["outputs"][tv] = 1;
                             tAdded++;
                         }
                     }
                 }
+                if (st["enabled"]) {
+                    if (!st["hooked"] || !st["buttonHooked"] || !st["drawTextHooked"]) __okmKrkrInstallTransHooks();
+                    if (tAdded > 0) __okmKrkrSyncWindowTitle();
+                }
                 var dKeys2 = __okmDictKeys(st["dict"]);
                 res = %["ok" => 1, "added" => tAdded, "dictSize" => dKeys2.count];
             } else if (method == "translation.pollCaptured") {
                 var st = global.__okmTrans;
+                if (st["enabled"] && (!st["hooked"] || !st["buttonHooked"] || !st["drawTextHooked"])) __okmKrkrInstallTransHooks();
                 var lim = params["limit"] !== void ? (int)params["limit"] : 100;
                 if (lim < 1) lim = 1;
                 if (lim > 500) lim = 500;
@@ -741,4 +1380,15 @@ if (typeof global.__okmKrkrInstalled == "undefined") {
             return __okmJsonEncode(%["ok" => 0, "code" => -32000, "message" => (string)e.message]);
         }
     };
+
+    global.__okmKrkrTranslateStr = __okmKrkrTranslateStr;
+    global.__okmKrkrExtractLineSegments = __okmKrkrExtractLineSegments;
+    global.__okmKrkrGetScriptLines = __okmKrkrGetScriptLines;
+    global.__okmKrkrLookahead = __okmKrkrLookahead;
+    global.__okmKrkrHandleFontTag = __okmKrkrHandleFontTag;
+    global.__okmKrkrHandleDeffontTag = __okmKrkrHandleDeffontTag;
+    global.__okmKrkrWalkMenu = __okmKrkrWalkMenu;
+    global.__okmKrkrMenuDesired = __okmKrkrMenuDesired;
+    global.__okmKrkrHandleChTag = __okmKrkrHandleChTag;
+    global.__okmKrkrDesiredTitle = __okmKrkrSyncWindowTitle;
 }

@@ -6,6 +6,7 @@ import { useAppStore } from "../../stores/app";
 import {
   extractGameText,
   getSessionTranslationStatus,
+  isTranslationSupportedEngine,
   setSessionTranslation,
   syncSessionTranslationDict,
   type RealtimeMode,
@@ -29,21 +30,45 @@ const errorMsg = ref<string | null>(null);
 
 const liveStatus = computed(() => store.realtimeStatusMap[props.sessionId] ?? null);
 
+const maskedLibraryIds = computed(
+  () =>
+    new Set(
+      store.library
+        .filter((g) => !isTranslationSupportedEngine(g.config.engineOverride || g.detectedEngine))
+        .map((g) => g.id)
+    )
+);
+
 const projectOptions = computed(() => {
   const map = new Map<string, string>();
   for (const g of store.library) {
+    if (maskedLibraryIds.value.has(g.id)) continue;
     map.set(g.id, g.title);
   }
   for (const p of store.translationProjects) {
+    if (maskedLibraryIds.value.has(p.projectId)) continue;
     if (!map.has(p.projectId)) {
       map.set(p.projectId, p.title);
     }
   }
-  if (!map.has(projectId.value)) {
+  if (!map.has(projectId.value) && !maskedLibraryIds.value.has(projectId.value)) {
     map.set(projectId.value, props.gameTitle || projectId.value);
+  }
+  if (map.size === 0) {
+    map.set("custom-default", t("translation.defaultProjectTitle"));
   }
   return Array.from(map.entries()).map(([id, title]) => ({ id, title }));
 });
+
+watch(
+  [maskedLibraryIds, projectOptions],
+  () => {
+    if (maskedLibraryIds.value.has(projectId.value) || !projectOptions.value.some((o) => o.id === projectId.value)) {
+      projectId.value = projectOptions.value[0]?.id ?? "custom-default";
+    }
+  },
+  { immediate: true }
+);
 
 const selectedTitle = computed(
   () => projectOptions.value.find((o) => o.id === projectId.value)?.title || props.gameTitle || projectId.value

@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { Wifi, WifiOff, Unplug, Terminal, ChevronDown, ChevronRight, Gamepad2, FolderOpen, FileArchive } from "lucide-vue-next";
-import { exportDebugLogs, openLogsDir } from "../api/tauri";
+import { exportDebugLogs, isTranslationSupportedEngine, openLogsDir } from "../api/tauri";
 import { useAppStore } from "../stores/app";
 import OverviewBattleTab from "../components/session/OverviewBattleTab.vue";
 import ActorsTab from "../components/session/ActorsTab.vue";
@@ -195,7 +195,7 @@ const formatName = (raw: string) => store.formatWithGlossary(raw);
       </div>
 
       <RealtimeTranslationBar
-        v-if="capabilities.includes('translation.runtime')"
+        v-if="capabilities.includes('translation.runtime') && isTranslationSupportedEngine(currentSession.ready?.engineId)"
         :session-id="currentSession.sessionId"
         :game-title="currentSession.ready?.gameTitle || 'Game'"
       />

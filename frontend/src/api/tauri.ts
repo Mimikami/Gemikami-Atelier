@@ -261,13 +261,20 @@ export interface WolfSignatureFile {
   peTimestamp?: string;
 }
 
+export const TRANSLATION_DISABLED_ENGINES = new Set<string>(["wolf-rpg", "krkr"]);
+
+export function isTranslationSupportedEngine(engineId?: string | null): boolean {
+  if (!engineId) return true;
+  return !TRANSLATION_DISABLED_ENGINES.has(engineId);
+}
+
 function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriEnv()) {
-    return { name: "Gemikami Atelier", version: "0.2.0-preview", license: "GPL-3.0-only", arch: "browser" };
+    return { name: "Gemikami Atelier", version: "0.2.5-preview", license: "GPL-3.0-only", arch: "browser" };
   }
   return invoke<AppInfo>("get_app_info");
 }
@@ -391,6 +398,14 @@ export async function getLogsDir(): Promise<string> {
 export async function openLogsDir(): Promise<void> {
   if (!isTauriEnv()) return;
   return invoke<void>("open_logs_dir");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriEnv()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke<void>("open_external_url", { url });
 }
 
 export async function exportDebugLogs(): Promise<string> {
@@ -788,6 +803,22 @@ export async function extractGameText(
     gameDir,
     engineId,
     sessionId,
+  });
+}
+
+export interface ClearProjectEntriesReport {
+  cleared: number;
+  keptLocked: number;
+  totalEntries: number;
+}
+
+export async function clearTranslationProjectEntries(
+  projectId: string,
+  title: string
+): Promise<ClearProjectEntriesReport> {
+  return invoke<ClearProjectEntriesReport>("clear_translation_project_entries", {
+    projectId,
+    title,
   });
 }
 

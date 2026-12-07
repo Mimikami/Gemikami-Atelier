@@ -13,6 +13,7 @@ import {
   getLanWebUiStatus,
   getLaunchLogs,
   getProjectDictionary,
+  isTranslationSupportedEngine,
   launchGame,
   listAiProviderPresets,
   listEngines,
@@ -51,10 +52,65 @@ import {
 import type { SupportedLocale } from "../i18n";
 
 export type NavTab = "library" | "session" | "glossary" | "settings";
+export type ThemeMode = "system" | "light" | "dark";
+
+const THEME_STORAGE_KEY = "gemikami.theme";
+
+function loadStoredTheme(): ThemeMode {
+  try {
+    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === "light" || raw === "dark" || raw === "system") return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return "system";
+}
 
 export const useAppStore = defineStore("app", () => {
   const activeTab = ref<NavTab>("library");
   const locale = ref<SupportedLocale>("zh-CN");
+  const themeMode = ref<ThemeMode>(loadStoredTheme());
+  const resolvedTheme = ref<"light" | "dark">("dark");
+  let themeMediaBound = false;
+
+  function applyTheme(mode: ThemeMode) {
+    const prefersDark =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-color-scheme: dark)").matches;
+    const resolved: "light" | "dark" =
+      mode === "system" ? (prefersDark ? "dark" : "light") : mode;
+    resolvedTheme.value = resolved;
+    if (typeof document !== "undefined") {
+      const root = document.documentElement;
+      root.classList.remove("dark", "light");
+      root.classList.add(resolved);
+      root.style.colorScheme = resolved;
+    }
+  }
+
+  function setThemeMode(mode: ThemeMode) {
+    themeMode.value = mode;
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, mode);
+    } catch {
+      // ignore storage errors
+    }
+    applyTheme(mode);
+  }
+
+  function initTheme() {
+    applyTheme(themeMode.value);
+    if (!themeMediaBound && typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      themeMediaBound = true;
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      mq.addEventListener("change", () => {
+        if (themeMode.value === "system") {
+          applyTheme("system");
+        }
+      });
+    }
+  }
   const appInfo = ref<AppInfo | null>(null);
   const engines = ref<EngineMetadata[]>([]);
   const library = ref<GameEntry[]>([]);
@@ -157,7 +213,12 @@ export const useAppStore = defineStore("app", () => {
     promptPresets.value = prmPre;
     translationProjects.value = trProjs;
     if (lib.length > 0 && activeTranslationProjectId.value === "custom-default") {
-      activeTranslationProjectId.value = lib[0].id;
+      const firstSupported = lib.find((g) =>
+        isTranslationSupportedEngine(g.config.engineOverride || g.detectedEngine)
+      );
+      if (firstSupported) {
+        activeTranslationProjectId.value = firstSupported.id;
+      }
     }
     syncSessionWatcher();
 
@@ -332,7 +393,9 @@ export const useAppStore = defineStore("app", () => {
     if (g) {
       activeGameId.value = g.id;
       activeGameDir.value = g.workDir;
-      activeTranslationProjectId.value = g.id;
+      if (isTranslationSupportedEngine(g.config.engineOverride || g.detectedEngine)) {
+        activeTranslationProjectId.value = g.id;
+      }
     }
     try {
       await launchGame(gameId);
@@ -487,6 +550,10 @@ export const useAppStore = defineStore("app", () => {
   return {
     activeTab,
     locale,
+    themeMode,
+    resolvedTheme,
+    setThemeMode,
+    initTheme,
     appInfo,
     engines,
     library,
