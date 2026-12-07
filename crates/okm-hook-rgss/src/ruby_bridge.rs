@@ -58,15 +58,360 @@ module OkmRgss
   @exp_rate = 1
   @font_size_offset = 0
   @base_fps = (defined?(Graphics) && Graphics.respond_to?(:frame_rate)) ? Graphics.frame_rate : 60
+  @trans_enabled = false
+  @trans_capture = false
+  @trans_max_captured = 2000
+  @trans_dict = {{}}
+  @trans_num_tpl = {{}}
+  @trans_outputs = {{}}
+  @trans_captured = []
+  @trans_captured_set = {{}}
+  @trans_last_msg = ''
+  @trans_hits = 0
+  @trans_misses = 0
+  @trans_hooked = false
+  @in_trans = false
+  @in_draw_text_ex = 0
+  @orig_font_default = nil
+  @cjk_font_name = nil
+  @cjk_font_checked = false
+
+  def self.resolve_cjk_font
+    return @cjk_font_name if @cjk_font_checked && @cjk_font_name
+    msyh_cn = force_utf8([0x5FAE, 0x8F6F, 0x96C5, 0x9ED1].pack('U*'))
+    simhei_cn = force_utf8([0x9ED1, 0x4F53].pack('U*'))
+    dengxian_cn = force_utf8([0x7B49, 0x7EBF].pack('U*'))
+    simsun_cn = force_utf8([0x5B8B, 0x4F53].pack('U*'))
+    cands = [msyh_cn, 'Microsoft YaHei', msyh_cn + ' UI', 'Microsoft YaHei UI', simhei_cn, 'SimHei', dengxian_cn, 'DengXian', simsun_cn, 'SimSun']
+    if defined?(Font) && Font.respond_to?(:exist?)
+      cands.each do |c|
+        ok = false
+        begin
+          ok = !!Font.exist?(c)
+        rescue Exception
+          ok = false
+        end
+        if ok
+          @cjk_font_name = c
+          @cjk_font_checked = true
+          return c
+        end
+      end
+      @cjk_font_checked = true
+    end
+    if defined?(Font) && Font.respond_to?(:default_name) && Font.default_name.is_a?(Array)
+      cands
+    else
+      'Microsoft YaHei'
+    end
+  rescue Exception
+    'Microsoft YaHei'
+  end
+
+  def self.ensure_bitmap_cjk_font(bmp)
+    return unless bmp && bmp.respond_to?(:font)
+    f = bmp.font
+    return unless f && f.respond_to?(:name) && f.respond_to?(:name=)
+    if @trans_enabled
+      target = resolve_cjk_font
+      return unless target
+      unless f.instance_variable_defined?(:@okm_orig_fn)
+        orig = (f.name.dup rescue f.name)
+        f.instance_variable_set(:@okm_orig_fn, orig)
+      end
+      f.name = target if f.name != target
+    elsif f.instance_variable_defined?(:@okm_orig_fn)
+      orig = f.instance_variable_get(:@okm_orig_fn)
+      f.name = orig if orig && f.name != orig
+    end
+  rescue Exception
+  end
+
+  def self.apply_cjk_font(enable)
+    return unless defined?(Font) && Font.respond_to?(:default_name) && Font.respond_to?(:default_name=)
+    if enable
+      begin
+        @orig_font_default = Font.default_name.dup if @orig_font_default.nil? && Font.default_name
+      rescue Exception
+        @orig_font_default = Font.default_name if @orig_font_default.nil?
+      end
+      target = resolve_cjk_font
+      begin
+        Font.default_name = target
+      rescue Exception
+        begin
+          Font.default_name = 'Microsoft YaHei'
+        rescue Exception
+        end
+      end
+    elsif !@orig_font_default.nil?
+      begin
+        Font.default_name = @orig_font_default.dup
+      rescue Exception
+        begin
+          Font.default_name = @orig_font_default
+        rescue Exception
+        end
+      end
+    end
+  rescue Exception
+  end
+
+  def self.single_junk_char?(str)
+    cps = utf8_str(str).strip.unpack('U*') rescue []
+    return false unless cps.length == 1
+    cp = cps[0]
+    return true if cp < 0x30 || (cp >= 0x3A && cp <= 0x40) || (cp >= 0x5B && cp <= 0x60) || (cp >= 0x7B && cp <= 0x7F)
+    return true if (cp >= 0x2000 && cp <= 0x206F) || (cp >= 0x2500 && cp <= 0x25FF)
+    return true if (cp >= 0x3000 && cp <= 0x30FF) || (cp >= 0x31F0 && cp <= 0x31FF)
+    return true if (cp >= 0xFF00 && cp <= 0xFF20) || (cp >= 0xFF3B && cp <= 0xFF40) || (cp >= 0xFF5B && cp <= 0xFF9F)
+    false
+  end
+
+  def self.register_num_template(orig, tr)
+    orig = utf8_str(orig).gsub("\r\n", "\n").gsub("\r", "\n")
+    tr = utf8_str(tr).gsub("\r\n", "\n").gsub("\r", "\n")
+    return unless orig =~ /\d/ && !(orig.strip =~ /\A\d+\z/)
+    onums = orig.scan(/\d+/)
+    tnums = tr.scan(/\d+/)
+    return if onums.empty? || onums.length != tnums.length
+    okey = orig.gsub(/\d+/, "\0N\0")
+    tval = tr.gsub(/\d+/, "\0N\0")
+    @trans_num_tpl[okey] = tval
+  end
+
+  def self.translate_str(raw, ctx = 'rgss')
+    return raw unless @trans_enabled && raw.is_a?(String)
+    key = utf8_str(raw).gsub("\r\n", "\n").gsub("\r", "\n")
+    tr = key.strip
+    return raw if tr.empty? || tr =~ /\A\d+\z/ || @trans_outputs[key] || single_junk_char?(key)
+    hit = @trans_dict[key]
+    if hit && !hit.empty?
+      @trans_hits += 1
+      return hit
+    end
+    if key =~ /\d/
+      okey = key.gsub(/\d+/, "\0N\0")
+      tpl = @trans_num_tpl[okey]
+      if tpl && !tpl.empty?
+        nums = key.scan(/\d+/)
+        idx = 0
+        out = tpl.gsub("\0N\0") {{ nums[idx] ? (v = nums[idx]; idx += 1; v) : '' }}
+        @trans_outputs[out] = true
+        @trans_hits += 1
+        return out
+      end
+    end
+    @trans_misses += 1
+    if @trans_capture && @trans_captured.length < @trans_max_captured && !@trans_captured_set[key]
+      @trans_captured_set[key] = true
+      @trans_captured << {{ 'original' => key, 'context' => ctx }}
+    end
+    raw
+  rescue Exception
+    raw
+  end
+
+  def self.refresh_single_window(w)
+    return unless w && w.respond_to?(:visible) && w.visible
+    return if w.respond_to?(:openness) && w.openness <= 0
+    ensure_bitmap_cjk_font(w.contents) if w.respond_to?(:contents) && w.contents
+    if defined?(Window_Message) && w.is_a?(Window_Message)
+      last_m = @trans_last_msg
+      tr_m = (last_m && !last_m.empty?) ? (@trans_dict[last_m] || nil) : nil
+      if tr_m && w.respond_to?(:contents) && w.contents
+        was_p = w.respond_to?(:pause) ? w.pause : false
+        begin
+          w.contents.clear
+          if w.respond_to?(:draw_text_ex)
+            w.draw_text_ex(0, 0, tr_m)
+          elsif w.contents.respond_to?(:draw_text)
+            w.contents.draw_text(0, 0, w.contents.width, 32, tr_m)
+          end
+        rescue Exception
+        end
+        w.pause = was_p if w.respond_to?(:pause=)
+      end
+    elsif w.respond_to?(:refresh)
+      w.refresh rescue nil
+    end
+  end
+
+  def self.refresh_open_windows
+    return unless @trans_enabled && defined?(SceneManager) && SceneManager.respond_to?(:scene) && SceneManager.scene
+    sc = SceneManager.scene
+    sc.instance_variables.each do |iv|
+      val = sc.instance_variable_get(iv)
+      if val.is_a?(Array)
+        val.each {{ |item| refresh_single_window(item) }}
+      else
+        refresh_single_window(val)
+      end
+    end
+  rescue Exception
+  end
+
+  def self.install_translation_hooks
+    hooked_any = false
+    if defined?(Bitmap) && Bitmap.method_defined?(:draw_text) && !Bitmap.method_defined?(:okm_orig_draw_text)
+      Bitmap.class_eval do
+        alias_method :okm_orig_draw_text, :draw_text
+        def draw_text(*args)
+          if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && OkmRgss.instance_variable_get(:@in_draw_text_ex).to_i <= 0
+            s_idx = args[0].is_a?(Rect) ? 1 : (args.length >= 5 ? 4 : -1)
+            if s_idx >= 0 && args[s_idx].is_a?(String)
+              OkmRgss.instance_variable_set(:@in_trans, true)
+              begin
+                args[s_idx] = OkmRgss.translate_str(args[s_idx], 'Bitmap.draw_text')
+              ensure
+                OkmRgss.instance_variable_set(:@in_trans, false)
+              end
+            end
+          end
+          OkmRgss.ensure_bitmap_cjk_font(self)
+          okm_orig_draw_text(*args)
+        end
+      end
+      if Bitmap.method_defined?(:text_size) && !Bitmap.method_defined?(:okm_orig_text_size)
+        Bitmap.class_eval do
+          alias_method :okm_orig_text_size, :text_size
+          def text_size(*args)
+            OkmRgss.ensure_bitmap_cjk_font(self)
+            okm_orig_text_size(*args)
+          end
+        end
+      end
+      hooked_any = true
+    end
+    if defined?(Window_Base)
+      if Window_Base.method_defined?(:draw_text) && !Window_Base.method_defined?(:okm_orig_wb_draw_text)
+        Window_Base.class_eval do
+          alias_method :okm_orig_wb_draw_text, :draw_text
+          def draw_text(*args)
+            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && OkmRgss.instance_variable_get(:@in_draw_text_ex).to_i <= 0
+              s_idx = args[0].is_a?(Rect) ? 1 : (args.length >= 5 ? 4 : -1)
+              if s_idx >= 0 && args[s_idx].is_a?(String)
+                OkmRgss.instance_variable_set(:@in_trans, true)
+                begin
+                  args[s_idx] = OkmRgss.translate_str(args[s_idx], 'Window_Base.draw_text')
+                ensure
+                  OkmRgss.instance_variable_set(:@in_trans, false)
+                end
+              end
+            end
+            okm_orig_wb_draw_text(*args)
+          end
+        end
+        hooked_any = true
+      end
+      if Window_Base.method_defined?(:draw_text_ex) && !Window_Base.method_defined?(:okm_orig_draw_text_ex)
+        Window_Base.class_eval do
+          alias_method :okm_orig_draw_text_ex, :draw_text_ex
+          def draw_text_ex(*args)
+            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && args.length >= 3 && args[2].is_a?(String)
+              OkmRgss.instance_variable_set(:@in_trans, true)
+              begin
+                args[2] = OkmRgss.translate_str(args[2], 'Window_Base.draw_text_ex')
+              ensure
+                OkmRgss.instance_variable_set(:@in_trans, false)
+              end
+            end
+            cur_ex = OkmRgss.instance_variable_get(:@in_draw_text_ex).to_i
+            OkmRgss.instance_variable_set(:@in_draw_text_ex, cur_ex + 1)
+            begin
+              okm_orig_draw_text_ex(*args)
+            ensure
+              OkmRgss.instance_variable_set(:@in_draw_text_ex, cur_ex)
+            end
+          end
+        end
+        hooked_any = true
+      end
+      if Window_Base.method_defined?(:convert_escape_characters) && !Window_Base.method_defined?(:okm_orig_convert_escape_characters)
+        Window_Base.class_eval do
+          alias_method :okm_orig_convert_escape_characters, :convert_escape_characters
+          def convert_escape_characters(text)
+            raw_in = text
+            in_ex = OkmRgss.instance_variable_get(:@in_draw_text_ex).to_i > 0
+            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && !in_ex && text.is_a?(String)
+              OkmRgss.instance_variable_set(:@in_trans, true)
+              begin
+                text = OkmRgss.translate_str(text, 'Window_Base.escape')
+              ensure
+                OkmRgss.instance_variable_set(:@in_trans, false)
+              end
+            end
+            out = okm_orig_convert_escape_characters(text)
+            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && out.is_a?(String)
+              norm_in = OkmRgss.utf8_str(raw_in).gsub("\r\n", "\n").gsub("\r", "\n")
+              norm_out = OkmRgss.utf8_str(out).gsub("\r\n", "\n").gsub("\r", "\n")
+              outputs = OkmRgss.instance_variable_get(:@trans_outputs)
+              if norm_out != norm_in && !(outputs && outputs[norm_out])
+                OkmRgss.instance_variable_set(:@in_trans, true)
+                begin
+                  out = OkmRgss.translate_str(out, 'Window_Base.escape_expanded')
+                ensure
+                  OkmRgss.instance_variable_set(:@in_trans, false)
+                end
+              end
+            end
+            out
+          end
+        end
+        hooked_any = true
+      end
+    end
+    if defined?(Game_Message) && Game_Message.method_defined?(:add) && !Game_Message.method_defined?(:okm_orig_add)
+      Game_Message.class_eval do
+        alias_method :okm_orig_add, :add
+        def add(text)
+          if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && text.is_a?(String)
+            OkmRgss.instance_variable_set(:@trans_last_msg, OkmRgss.utf8_str(text))
+            OkmRgss.instance_variable_set(:@in_trans, true)
+            begin
+              text = OkmRgss.translate_str(text, 'Game_Message')
+            ensure
+              OkmRgss.instance_variable_set(:@in_trans, false)
+            end
+          end
+          okm_orig_add(text)
+        end
+      end
+      hooked_any = true
+    end
+    @trans_hooked = true if hooked_any
+  rescue Exception
+  end
   @started = Time.now
   @dll_path = '{dll_escaped}'
   @reply_api = nil
+  @title_api = nil
+  @orig_window_title = nil
+  @last_window_title = nil
   begin
     if defined?(Win32API) && !@dll_path.empty?
       @reply_api = Win32API.new(@dll_path, 'okm_rgss_reply_win32', 'llpl', 'l')
+      @title_api = Win32API.new(@dll_path, 'okm_rgss_set_title_win32', 'pl', 'l')
     end
   rescue Exception
     @reply_api = nil
+    @title_api = nil
+  end
+
+  def self.sync_window_title
+    if @orig_window_title.nil? && defined?($data_system) && $data_system && $data_system.respond_to?(:game_title)
+      gt = utf8_str($data_system.game_title.to_s).strip
+      @orig_window_title = gt unless gt.empty?
+    end
+    return unless @orig_window_title && !@orig_window_title.empty? && @title_api
+    desired = @trans_enabled ? translate_str(@orig_window_title, 'System.game_title') : @orig_window_title
+    desired = utf8_str(desired)
+    if !desired.empty? && desired != @last_window_title
+      blen = desired.respond_to?(:bytesize) ? desired.bytesize : desired.length
+      @title_api.call(desired, blen)
+      @last_window_title = desired
+    end
+  rescue Exception
   end
 
   def self.send_reply(tid, ok_flag, payload)
@@ -80,22 +425,37 @@ module OkmRgss
   end
 
   def self.dispatch_hex(tid, method, hex_params)
-    params_json = [hex_params.to_s].pack('H*')
     begin
+      params_json = [hex_params.to_s].pack('H*')
+      params_json = force_utf8(params_json)
       res = handle_rpc(method.to_s, params_json)
       send_reply(tid, 1, res)
-    rescue => err
-      send_reply(tid, 0, err.to_s)
+    rescue Exception => err
+      begin
+        send_reply(tid, 0, err.class.to_s + ': ' + err.to_s)
+      rescue Exception
+      end
+    end
+  end
+
+  def self.force_utf8(s)
+    return s unless s.is_a?(String) && s.respond_to?(:force_encoding)
+    begin
+      t = s.frozen? ? s.dup : s
+      t.force_encoding('UTF-8')
+      t
+    rescue Exception
+      s
     end
   end
 
   def self.utf8_str(s)
     str = s.to_s
-    if defined?(Encoding) && str.respond_to?(:encode)
+    if str.respond_to?(:encode)
       begin
-        return str.encoding == Encoding::UTF_8 ? str : str.encode(Encoding::UTF_8)
+        return str.encode('UTF-8')
       rescue Exception
-        return str.dup.force_encoding(Encoding::UTF_8) rescue str
+        return force_utf8(str)
       end
     end
     str
@@ -253,18 +613,27 @@ module OkmRgss
   def self.parse_str(s, i)
     i = skip_ws(s, i)
     i += 1 if s[i, 1] == '"'
-    out = ''
+    out = utf8_str('')
     len = s.length
     while i < len
       c = s[i, 1]
       if c == '"'
-        return [out, i + 1]
+        return [utf8_str(out), i + 1]
       elsif c == '\\'
         nxt = s[i + 1, 1]
         case nxt
         when 'n' then out << "\n"
         when 'r' then out << "\r"
         when 't' then out << "\t"
+        when 'u'
+          hex4 = s[i + 2, 4]
+          if hex4 && hex4.length == 4
+            ch = force_utf8([hex4.to_i(16)].pack('U'))
+            out << ch
+            i += 6
+            next
+          end
+          out << 'u'
         else out << nxt.to_s
         end
         i += 2
@@ -273,7 +642,7 @@ module OkmRgss
         i += 1
       end
     end
-    [out, i]
+    [utf8_str(out), i]
   end
 
   def self.party_members
@@ -286,6 +655,7 @@ module OkmRgss
   end
 
   def self.apply_locks
+    install_translation_hooks if @trans_enabled
     return unless $game_party
     @locks.each do |rule|
       next unless rule['enabled']
@@ -853,6 +1223,208 @@ module OkmRgss
       e = $game_troop ? $game_troop.members[p['index'].to_i] : nil
       e.hp = p['hp'].to_i if e && p.key?('hp')
       return to_json({{ 'ok' => true }})
+    when 'translation.configure'
+      @trans_enabled = !!p['enabled'] if p.key?('enabled')
+      @trans_capture = !!p['captureUntranslated'] if p.key?('captureUntranslated')
+      if p.key?('maxCaptured')
+        mc = p['maxCaptured'].to_i
+        @trans_max_captured = mc > 100 ? mc : 2000
+      end
+      apply_cjk_font(@trans_enabled)
+      install_translation_hooks if @trans_enabled
+      sync_window_title
+      refresh_open_windows if @trans_enabled
+      return to_json({{
+        'enabled' => @trans_enabled,
+        'captureUntranslated' => @trans_capture,
+        'dictSize' => @trans_dict.length,
+        'hitCount' => @trans_hits,
+        'missCount' => @trans_misses,
+        'capturedCount' => @trans_captured.length,
+        'hooksInstalled' => @trans_hooked
+      }})
+    when 'translation.setEntries'
+      if p['replace']
+        @trans_dict.clear
+        @trans_num_tpl.clear
+        @trans_outputs.clear
+      end
+      incoming = p['entries'].is_a?(Hash) ? p['entries'] : {{}}
+      t_added = 0
+      incoming.each do |tk, tv|
+        if tk.is_a?(String) && tv.is_a?(String) && !tv.empty?
+          uk = utf8_str(tk).gsub("\r\n", "\n").gsub("\r", "\n")
+          uv = utf8_str(tv).gsub("\r\n", "\n").gsub("\r", "\n")
+          next if single_junk_char?(uk)
+          @trans_dict[uk] = uv
+          register_num_template(uk, uv)
+          @trans_outputs[uv] = true
+          t_added += 1
+        end
+      end
+      if @trans_enabled
+        install_translation_hooks
+        sync_window_title if t_added > 0
+        refresh_open_windows if t_added > 0
+      end
+      return to_json({{ 'ok' => true, 'added' => t_added, 'dictSize' => @trans_dict.length }})
+    when 'translation.pollCaptured'
+      if @trans_enabled
+        install_translation_hooks
+        sync_window_title
+      end
+      lim = p['limit'] ? p['limit'].to_i : 100
+      lim = 1 if lim < 1
+      lim = 500 if lim > 500
+      batch = @trans_captured.slice!(0, lim) || []
+      batch.each {{ |it| @trans_captured_set.delete(it['original']) }}
+      return to_json({{
+        'items' => batch,
+        'remaining' => @trans_captured.length,
+        'hitCount' => @trans_hits,
+        'missCount' => @trans_misses,
+        'dictSize' => @trans_dict.length
+      }})
+    when 'translation.extractRuntime'
+      ext_items = []
+      ext_seen = {{}}
+      add_ext = lambda do |s, ctx|
+        next unless s.is_a?(String) && ext_items.length < 15000
+        tr = s.strip
+        next if tr.empty? || tr =~ /\A\d+\z/
+        unless ext_seen[s]
+          ext_seen[s] = true
+          ext_items << {{ 'original' => s, 'context' => ctx }}
+        end
+      end
+      safe_cjk = lambda do |s|
+        next false unless s.is_a?(String)
+        t = s.strip
+        next false if t.empty? || t.length > 2000 || t =~ /\A\d+\z/
+        has_jp_cn = false
+        t.each_codepoint do |cp|
+          if (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x3400 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF)
+            has_jp_cn = true
+            break
+          end
+        end
+        next false unless has_jp_cn
+        low = t.downcase
+        next false if low.start_with?('http://', 'https://', 'file://')
+        next false if low =~ /\.(png|jpg|jpeg|bmp|ogg|wav|mp3|mid|rvdata2|rvdata|rxdata|rb)\z/
+        true
+      end
+      extract_rb_lits = lambda do |src, ctx|
+        next unless src.is_a?(String) && !src.empty?
+        src.each_line do |ln|
+          st_ln = ln.lstrip
+          next if st_ln.start_with?('#')
+          ln.scan(/"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'/) do |m1, m2|
+            lit = m1 || m2
+            add_ext.call(lit, ctx) if lit && safe_cjk.call(lit)
+          end
+        end
+      end
+      ext_cmds = lambda do |cmds, ctx|
+        next unless cmds.is_a?(Array)
+        i = 0
+        while i < cmds.length
+          c = cmds[i]
+          if c
+            code = c.respond_to?(:code) ? c.code : 0
+            pr = c.respond_to?(:parameters) && c.parameters.is_a?(Array) ? c.parameters : []
+            if code == 101
+              add_ext.call(pr[4], ctx + ' speaker') if pr[4].is_a?(String)
+            elsif code == 401
+              lines = []
+              while i < cmds.length && cmds[i] && cmds[i].respond_to?(:code) && cmds[i].code == 401
+                lp = cmds[i].respond_to?(:parameters) && cmds[i].parameters.is_a?(Array) ? cmds[i].parameters : []
+                lines << lp[0] if lp[0].is_a?(String)
+                i += 1
+              end
+              add_ext.call(lines.join("\n"), ctx) if lines.length > 1
+              lines.each {{ |ln| add_ext.call(ln, ctx) }}
+              next
+            elsif code == 102 && pr[0].is_a?(Array)
+              pr[0].each {{ |ch| add_ext.call(ch, ctx + ' choice') }}
+            elsif code == 405
+              add_ext.call(pr[0], ctx)
+            elsif code == 320 || code == 324 || code == 325
+              add_ext.call(pr[1], ctx) if pr[1].is_a?(String)
+            elsif (code == 355 || code == 655) && pr[0].is_a?(String)
+              extract_rb_lits.call(pr[0], ctx + ' script')
+            end
+          end
+          i += 1
+        end
+      end
+      if $data_system
+        add_ext.call($data_system.game_title, 'System.game_title') if $data_system.respond_to?(:game_title)
+        add_ext.call($data_system.currency_unit, 'System.currency_unit') if $data_system.respond_to?(:currency_unit)
+        [:elements, :skill_types, :weapon_types, :armor_types].each do |sym|
+          if $data_system.respond_to?(sym) && $data_system.send(sym).is_a?(Array)
+            $data_system.send(sym).each {{ |s| add_ext.call(s, 'System.' + sym.to_s) }}
+          end
+        end
+      end
+      [['Actors', $data_actors], ['Classes', $data_classes], ['Skills', $data_skills], ['Items', $data_items], ['Weapons', $data_weapons], ['Armors', $data_armors], ['Enemies', $data_enemies], ['States', $data_states]].each do |pair|
+        lbl, arr = pair[0], pair[1]
+        next unless arr.is_a?(Array)
+        arr.each_with_index do |row, idx|
+          next unless row
+          add_ext.call(row.name, lbl.to_s + ':' + idx.to_s + '.name') if row.respond_to?(:name)
+          add_ext.call(row.description, lbl.to_s + ':' + idx.to_s + '.description') if row.respond_to?(:description)
+          if row.respond_to?(:note) && row.note.is_a?(String)
+            row.note.scan(/<[^:<>]+:([^<>]+)>/) {{ |nv| add_ext.call(nv[0].strip, lbl.to_s + ':' + idx.to_s + '.note') if safe_cjk.call(nv[0]) }}
+          end
+        end
+      end
+      if $data_common_events.is_a?(Array)
+        $data_common_events.each_with_index do |ce, idx|
+          ext_cmds.call(ce.list, 'CommonEvent:' + idx.to_s) if ce && ce.respond_to?(:list)
+        end
+      end
+      if $data_troops.is_a?(Array)
+        $data_troops.each_with_index do |trp, idx|
+          if trp && trp.respond_to?(:pages) && trp.pages.is_a?(Array)
+            trp.pages.each {{ |pg| ext_cmds.call(pg.list, 'Troop:' + idx.to_s) if pg && pg.respond_to?(:list) }}
+          end
+        end
+      end
+      if $data_mapinfos.is_a?(Hash) && Kernel.respond_to?(:load_data)
+        $data_mapinfos.keys.sort.first(200).each do |mid|
+          info = $data_mapinfos[mid]
+          add_ext.call(info.name, 'MapInfo:' + mid.to_s) if info && info.respond_to?(:name)
+          m_data = nil
+          ['rvdata2', 'rvdata', 'rxdata'].each do |ext_name|
+            begin
+              m_data = load_data(sprintf('Data/Map%03d.%s', mid.to_i, ext_name))
+              break if m_data
+            rescue
+            end
+          end
+          if m_data
+            add_ext.call(m_data.display_name, 'Map:' + mid.to_s + '.display_name') if m_data.respond_to?(:display_name)
+            if m_data.respond_to?(:events) && m_data.events.is_a?(Hash)
+              m_data.events.each do |eid, ev|
+                if ev && ev.respond_to?(:pages) && ev.pages.is_a?(Array)
+                  ev.pages.each {{ |pg| ext_cmds.call(pg.list, 'Map:' + mid.to_s + '.E' + eid.to_s) if pg && pg.respond_to?(:list) }}
+                end
+              end
+            end
+          end
+        end
+      end
+      if defined?($RGSS_SCRIPTS) && $RGSS_SCRIPTS.is_a?(Array) && defined?(Zlib::Inflate)
+        $RGSS_SCRIPTS.each_with_index do |sc, sidx|
+          break if ext_items.length >= 15000
+          next unless sc.is_a?(Array)
+          src_code = sc[3].is_a?(String) ? sc[3] : (sc[2].is_a?(String) ? (Zlib::Inflate.inflate(sc[2]) rescue '') : '')
+          extract_rb_lits.call(src_code, 'Script:' + (sc[1] || sidx).to_s)
+        end
+      end
+      @trans_captured.each {{ |it| add_ext.call(it['original'], it['context'] || 'captured') }}
+      return to_json({{ 'items' => ext_items }})
     else
       return to_json({{ 'ok' => true }})
     end

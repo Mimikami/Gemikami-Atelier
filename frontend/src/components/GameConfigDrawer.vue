@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { X, AlertTriangle, ShieldAlert, Trash2 } from "lucide-vue-next";
+import { X, ShieldAlert, Trash2 } from "lucide-vue-next";
 import {
   inspectProxyStatus,
+  isTranslationSupportedEngine,
   uninstallGameProxy,
   type GameConfig,
   type GameEntry,
   type LaunchMode,
   type ProxyStatus,
+  type TranslationLaunchMode,
 } from "../api/tauri";
 import { useAppStore } from "../stores/app";
 
@@ -22,17 +24,23 @@ function normalizeWolfMode(v: string | null | undefined): string | null {
   return v === "isolated_save" ? "isolated_save" : null;
 }
 
+function normalizeLaunchMode(m: LaunchMode): LaunchMode {
+  return m === "pid" ? "oep" : m;
+}
+
 const draft = ref<GameConfig>({
   ...props.game.config,
+  launchMode: normalizeLaunchMode(props.game.config.launchMode),
   wolfRuntimeVersion: normalizeWolfMode(props.game.config.wolfRuntimeVersion),
   localeMode: props.game.config.localeMode ?? "auto",
   localeEmulatorPath: props.game.config.localeEmulatorPath ?? null,
+  translationLaunchMode: props.game.config.translationLaunchMode ?? "original",
 });
-const extraArgsText = ref(props.game.config.extraArgs.join(" "));
 const proxyStatus = ref<ProxyStatus | null>(null);
 const saving = ref(false);
 
-const launchModes: LaunchMode[] = ["oep", "proxy", "pid", "wait_external"];
+const launchModes: LaunchMode[] = ["oep", "proxy", "wait_external"];
+const supportedEngines = computed(() => store.engines.filter((e) => e.phase <= 2));
 
 async function refreshProxy() {
   proxyStatus.value = await inspectProxyStatus(props.game.workDir);
@@ -43,11 +51,12 @@ watch(
   (g) => {
     draft.value = {
       ...g.config,
+      launchMode: normalizeLaunchMode(g.config.launchMode),
       wolfRuntimeVersion: normalizeWolfMode(g.config.wolfRuntimeVersion),
       localeMode: g.config.localeMode ?? "auto",
       localeEmulatorPath: g.config.localeEmulatorPath ?? null,
+      translationLaunchMode: g.config.translationLaunchMode ?? "original",
     };
-    extraArgsText.value = g.config.extraArgs.join(" ");
     void refreshProxy();
   }
 );
@@ -64,13 +73,8 @@ async function handleUninstallProxy() {
 async function handleSave() {
   saving.value = true;
   try {
-    const args = extraArgsText.value
-      .split(/\s+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
     await store.saveGameConfig(props.game.id, {
       ...draft.value,
-      extraArgs: args,
     });
     emit("close");
   } finally {
@@ -146,15 +150,34 @@ async function handleSave() {
             <option :value="null">
               {{ t("library.autoDetected") }} ({{ game.detectedEngine }})
             </option>
-            <option v-for="eng in store.engines" :key="eng.id" :value="eng.id">
+            <option v-for="eng in supportedEngines" :key="eng.id" :value="eng.id">
               {{ eng.displayName }} ({{ eng.id }})
             </option>
           </select>
         </div>
 
+        <!-- Pre-Launch Translation Mode -->
+        <div v-if="isTranslationSupportedEngine(draft.engineOverride || game.detectedEngine)">
+          <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
+            {{ t("library.translationLaunchLabel") }}
+          </label>
+          <select
+            v-model="draft.translationLaunchMode"
+            class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-indigo-500"
+          >
+            <option
+              v-for="tmode in (['original', 'local', 'local-plus-ai'] as TranslationLaunchMode[])"
+              :key="tmode"
+              :value="tmode"
+            >
+              {{ t(`library.translationModes.${tmode}`) }} — {{ t(`library.translationLaunchDesc.${tmode}`) }}
+            </option>
+          </select>
+        </div>
+
         <!-- Japanese Locale Compatibility -->
-        <div class="space-y-2">
-          <label class="block text-xs font-semibold uppercase tracking-wider text-slate-400">
+        <div>
+          <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
             日区语言 / Shift-JIS 兼容模式
           </label>
           <select
@@ -165,17 +188,6 @@ async function handleSave() {
             <option value="force_ja">强制日区兼容（内置 CP932 转区 + --lang=ja）</option>
             <option value="off">关闭日区兼容</option>
           </select>
-          <div>
-            <label class="mb-1 block text-[11px] text-slate-400">
-              可选：外部 Locale Emulator (LEProc.exe) 路径（留空则使用零依赖内置转区）
-            </label>
-            <input
-              v-model="draft.localeEmulatorPath"
-              type="text"
-              placeholder="C:\Tools\LocaleEmulator\LEProc.exe"
-              class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-indigo-500"
-            />
-          </div>
         </div>
 
         <!-- Official WOLF Runtime Mode -->
@@ -192,34 +204,11 @@ async function handleSave() {
           </select>
         </div>
 
-        <!-- Glossary Path -->
-        <div>
-          <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
-            {{ t("library.glossaryPath") }}
-          </label>
-          <input
-            v-model="draft.glossaryPath"
-            type="text"
-            placeholder="D:\Games\MyRPG\ManualTransFile.json"
-            class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-indigo-500"
-          />
-        </div>
-
-        <!-- Extra Args -->
-        <div>
-          <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
-            {{ t("library.extraArgs") }}
-          </label>
-          <input
-            v-model="extraArgsText"
-            type="text"
-            placeholder="--force-color-profile=srgb"
-            class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-indigo-500"
-          />
-        </div>
-
-        <!-- Proxy Status -->
-        <div class="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5">
+        <!-- Proxy Status (only shown when relevant) -->
+        <div
+          v-if="draft.launchMode === 'proxy' || proxyStatus?.deployed || proxyStatus?.foreignConflict"
+          class="rounded-lg border border-slate-800 bg-slate-900/60 p-3.5"
+        >
           <div class="flex items-center justify-between">
             <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">
               {{ t("library.proxyStatus") }}
@@ -244,24 +233,6 @@ async function handleSave() {
           <p v-else class="mt-2 text-xs text-slate-400">
             {{ t("library.proxyClean") }}
           </p>
-        </div>
-
-        <!-- Warnings -->
-        <div v-if="game.warnings.length > 0" class="space-y-2">
-          <div class="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            {{ t("library.warnings") }}
-          </div>
-          <div
-            v-for="w in game.warnings"
-            :key="w.code"
-            class="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200"
-          >
-            <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-            <div>
-              <div class="font-mono font-semibold">{{ w.code }}</div>
-              <div class="mt-0.5 text-amber-100/90">{{ w.message }}</div>
-            </div>
-          </div>
         </div>
       </div>
 

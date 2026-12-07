@@ -2,12 +2,41 @@
 from __future__ import print_function, unicode_literals
 
 import json
+import os
+import re
 import sys
 import time
+import weakref
 
 _STARTED_AT = time.time()
 _LOCKS = []
 _PY2 = sys.version_info[0] < 3
+_TRANS = {
+    "enabled": False,
+    "capture": False,
+    "max_captured": 2000,
+    "dict": {},
+    "num_tpl": {},
+    "outputs": set(),
+    "captured": [],
+    "captured_set": set(),
+    "live_texts": [],
+    "orig_window_title": None,
+    "cjk_font": None,
+    "cjk_font_path": None,
+    "cjk_font_token": None,
+    "cjk_font_checked": False,
+    "loader_hooked": False,
+    "font_hooked": False,
+    "hits": 0,
+    "misses": 0,
+    "hooked": False,
+    "in_hook": False,
+    "in_do_display": 0,
+}
+_NUM_RE = re.compile(r"\d+")
+_PURE_INTERP_RE = re.compile(r"^\s*(?:\[[^\]]+\]\s*)+$")
+_OUTER_TAG_RE = re.compile(r"^((?:\{[^}/][^}]*\})+)(.*?)((?:\{/[^}]+\})+)$", re.DOTALL)
 
 try:
     _TEXT_TYPE = unicode  # Python 2
@@ -34,6 +63,545 @@ def _to_wire(s):
     if _PY2 and isinstance(s, _TEXT_TYPE):
         return s.encode("utf-8")
     return s
+
+
+def _register_num_template(orig, tr):
+    if not _NUM_RE.search(orig) or orig.strip().isdigit():
+        return
+    onums = _NUM_RE.findall(orig)
+    tnums = _NUM_RE.findall(tr)
+    if not onums or len(onums) != len(tnums):
+        return
+    okey = _NUM_RE.sub("\x00N\x00", orig)
+    tval = _NUM_RE.sub("\x00N\x00", tr)
+    _TRANS["num_tpl"][okey] = tval
+
+
+def _translate_text(raw, ctx="renpy"):
+    if not _TRANS["enabled"]:
+        return raw
+    txt = _safe_text(raw)
+    stripped = txt.strip()
+    if not stripped or stripped.isdigit() or txt in _TRANS["outputs"] or _PURE_INTERP_RE.match(stripped):
+        return raw
+    if len(stripped) == 1 and ord(stripped) < 128:
+        return raw
+    if "{a=edit:" in stripped or ('File "' in stripped and ("Exception:" in stripped or "line " in stripped)):
+        return raw
+    hit = _TRANS["dict"].get(txt)
+    if hit:
+        _TRANS["hits"] += 1
+        return hit
+    if _NUM_RE.search(txt):
+        okey = _NUM_RE.sub("\x00N\x00", txt)
+        tpl = _TRANS["num_tpl"].get(okey)
+        if tpl:
+            nums = _NUM_RE.findall(txt)
+            it = iter(nums)
+            out = _TEXT_TYPE(tpl)
+            while "\x00N\x00" in out:
+                out = out.replace("\x00N\x00", next(it, ""), 1)
+            _TRANS["outputs"].add(out)
+            _TRANS["hits"] += 1
+            return out
+    _TRANS["misses"] += 1
+    if _TRANS["capture"] and len(_TRANS["captured"]) < _TRANS["max_captured"] and txt not in _TRANS["captured_set"]:
+        _TRANS["captured_set"].add(txt)
+        _TRANS["captured"].append({"original": txt, "context": ctx})
+    return raw
+
+
+def _has_cjk(s):
+    if not s:
+        return False
+    txt = _safe_text(s)
+    for ch in txt:
+        cp = ord(ch)
+        if (0x3000 <= cp <= 0x9FFF) or (0xFF00 <= cp <= 0xFFEF):
+            return True
+    return False
+
+
+def _has_cjk_any(val):
+    if isinstance(val, (list, tuple)):
+        for it in val:
+            if _has_cjk_any(it):
+                return True
+        return False
+    return _has_cjk(val)
+
+
+def _has_renpy_interp(val):
+    if isinstance(val, (list, tuple)):
+        for it in val:
+            if _has_renpy_interp(it):
+                return True
+        return False
+    if not isinstance(val, (_TEXT_TYPE, bytes)):
+        return False
+    txt = _safe_text(val).replace("[[", "")
+    l_idx = txt.find("[")
+    return l_idx != -1 and txt.find("]", l_idx + 1) != -1
+
+
+def _is_okm_font_name(name):
+    token = _TRANS["cjk_font_token"]
+    if not token or not name:
+        return False
+    norm = _safe_text(name).replace("\\", "/")
+    return norm == token or norm.endswith("/" + token)
+
+
+def _install_font_loader_hooks(r):
+    if _TRANS["loader_hooked"] or r is None:
+        return
+    loader = getattr(r, "loader", None)
+    if loader is None:
+        return
+    _TRANS["loader_hooked"] = True
+    if hasattr(loader, "load"):
+        orig_load = loader.load
+        def hooked_load(name, *args, **kwargs):
+            if _is_okm_font_name(name) and _TRANS["cjk_font_path"]:
+                return open(_TRANS["cjk_font_path"], "rb")
+            return orig_load(name, *args, **kwargs)
+        loader.load = hooked_load
+    if hasattr(loader, "load_core"):
+        orig_load_core = loader.load_core
+        def hooked_load_core(name, *args, **kwargs):
+            if _is_okm_font_name(name) and _TRANS["cjk_font_path"]:
+                return open(_TRANS["cjk_font_path"], "rb")
+            return orig_load_core(name, *args, **kwargs)
+        loader.load_core = hooked_load_core
+    if hasattr(loader, "loadable"):
+        orig_loadable = loader.loadable
+        def hooked_loadable(name, *args, **kwargs):
+            if _is_okm_font_name(name) and _TRANS["cjk_font_path"]:
+                return True
+            return orig_loadable(name, *args, **kwargs)
+        loader.loadable = hooked_loadable
+    if hasattr(loader, "transfn"):
+        orig_transfn = loader.transfn
+        def hooked_transfn(filename, *args, **kwargs):
+            if _is_okm_font_name(filename) and _TRANS["cjk_font_path"]:
+                return _TRANS["cjk_font_path"]
+            return orig_transfn(filename, *args, **kwargs)
+        loader.transfn = hooked_transfn
+
+
+def _is_icon_font_name(fn):
+    if not isinstance(fn, (_TEXT_TYPE, bytes)) or not fn:
+        return False
+    low = _safe_text(fn).lower()
+    for pat in ("fontawesome", "icon", "symbol", "emoji", "wingding", "glyph"):
+        if pat in low:
+            return True
+    return False
+
+
+def _install_font_get_hooks(r):
+    if _TRANS["font_hooked"] or r is None:
+        return
+    text_pkg = getattr(r, "text", None)
+    font_mod = (getattr(text_pkg, "font", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.font")
+    text_mod = (getattr(text_pkg, "text", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.text")
+    if font_mod is None or not hasattr(font_mod, "get_font"):
+        return
+    _TRANS["font_hooked"] = True
+    orig_get_font = font_mod.get_font
+    def hooked_get_font(fn, *args, **kwargs):
+        if _TRANS["enabled"] and _TRANS["cjk_font_token"]:
+            if isinstance(fn, (_TEXT_TYPE, bytes)):
+                if not _is_icon_font_name(fn):
+                    fn = _TRANS["cjk_font_token"]
+            elif type(fn).__name__ == "FontGroup":
+                fn = _TRANS["cjk_font_token"]
+        return orig_get_font(fn, *args, **kwargs)
+    font_mod.get_font = hooked_get_font
+    if text_mod is not None and getattr(text_mod, "get_font", None) is orig_get_font:
+        text_mod.get_font = hooked_get_font
+
+
+def _ensure_cjk_font(r):
+    if not _TRANS["cjk_font_checked"]:
+        _TRANS["cjk_font_checked"] = True
+        for name in ("msyh.ttf", "msyh.ttc", "Deng.ttf", "simhei.ttf", "simsun.ttc", "msgothic.ttc"):
+            full = "C:/Windows/Fonts/" + name
+            if os.path.isfile(full):
+                ext = os.path.splitext(name)[1].lower() or ".ttf"
+                token = "__okm_cjk_font__" + ext
+                _TRANS["cjk_font_path"] = full
+                _TRANS["cjk_font_token"] = token
+                _TRANS["cjk_font"] = token
+                break
+    token = _TRANS["cjk_font_token"]
+    if token and r is not None:
+        _install_font_loader_hooks(r)
+        _install_font_get_hooks(r)
+        cfg = getattr(r, "config", None)
+        if cfg is not None:
+            sp = getattr(cfg, "searchpath", None)
+            if isinstance(sp, list) and "C:/Windows/Fonts" not in sp:
+                sp.append("C:/Windows/Fonts")
+            fnm = getattr(cfg, "font_name_map", None)
+            if isinstance(fnm, dict) and token not in fnm:
+                fnm[token] = token
+    return token
+
+
+def _apply_cjk_font_to_text(text_obj, rendered, r):
+    style = getattr(text_obj, "style", None)
+    if style is None:
+        return
+    txt = ""
+    if isinstance(rendered, (list, tuple)):
+        txt = "".join([_safe_text(x) for x in rendered if x is not None])
+    elif rendered is not None:
+        txt = _safe_text(rendered)
+    if _TRANS["enabled"] and _has_cjk(txt):
+        cjk_font = _ensure_cjk_font(r)
+        if cjk_font:
+            try:
+                if not hasattr(text_obj, "_okm_orig_font"):
+                    text_obj._okm_orig_font = getattr(style, "font", None)
+                style.font = cjk_font
+            except Exception:
+                pass
+    elif hasattr(text_obj, "_okm_orig_font"):
+        try:
+            style.font = text_obj._okm_orig_font
+        except Exception:
+            pass
+
+
+def _track_live_text(text_obj):
+    try:
+        ref = weakref.ref(text_obj)
+    except Exception:
+        return
+    live = _TRANS["live_texts"]
+    for existing in live:
+        if existing is ref or existing() is text_obj:
+            return
+    if len(live) >= 400:
+        live[:] = [r for r in live if r() is not None][-300:]
+    live.append(ref)
+
+
+def _translate_renpy_text_arg(text_arg, ctx="renpy.text"):
+    if isinstance(text_arg, (list, tuple)):
+        changed = False
+        out_list = []
+        for item in text_arg:
+            if isinstance(item, (_TEXT_TYPE, bytes)):
+                tr_item = _translate_renpy_text_arg(item, ctx)
+                if tr_item != item:
+                    changed = True
+                out_list.append(tr_item)
+            else:
+                out_list.append(item)
+        if not changed:
+            return text_arg
+        return tuple(out_list) if isinstance(text_arg, tuple) else out_list
+    if not isinstance(text_arg, (_TEXT_TYPE, bytes)):
+        return text_arg
+    tr = _translate_text(text_arg, ctx)
+    if tr != text_arg:
+        return tr
+    txt = _safe_text(text_arg)
+    m = _OUTER_TAG_RE.match(txt)
+    if m:
+        inner = m.group(2)
+        tr_inner = _translate_text(inner, ctx)
+        if tr_inner != inner:
+            wrapped = m.group(1) + _safe_text(tr_inner) + m.group(3)
+            _TRANS["outputs"].add(wrapped)
+            return wrapped
+    return text_arg
+
+
+def _refresh_live_renpy_texts():
+    r = _get_renpy()
+    if r is None:
+        return
+
+    def _do_refresh():
+        # 1. Update active screen scopes (say / choice screens)
+        try:
+            game = getattr(r, "game", None)
+            ctx_fn = getattr(game, "context", None) if game is not None else None
+            ctx_obj = ctx_fn() if callable(ctx_fn) else None
+            scene_lists = getattr(ctx_obj, "scene_lists", None) if ctx_obj is not None else None
+            disps = []
+            if scene_lists is not None and hasattr(scene_lists, "get_all_displayables"):
+                disps = scene_lists.get_all_displayables() or []
+            for d in disps:
+                scr = getattr(d, "screen", d)
+                scope = getattr(scr, "scope", None)
+                if not isinstance(scope, dict):
+                    continue
+                orig_scope = getattr(scr, "_okm_orig_scope", None)
+                if orig_scope is None:
+                    orig_scope = {}
+                    try:
+                        scr._okm_orig_scope = orig_scope
+                    except Exception:
+                        pass
+                for k in ("what", "who"):
+                    if k not in scope or not isinstance(scope[k], (_TEXT_TYPE, bytes)):
+                        continue
+                    cur_v = scope[k]
+                    if k not in orig_scope and cur_v not in _TRANS["outputs"]:
+                        orig_scope[k] = cur_v
+                    base_v = orig_scope.get(k, cur_v)
+                    if _TRANS["enabled"]:
+                        tr_v = _translate_renpy_text_arg(base_v, "renpy." + k)
+                        if tr_v != cur_v:
+                            scope[k] = tr_v
+                    elif k in orig_scope and cur_v != base_v:
+                        scope[k] = base_v
+        except Exception:
+            pass
+
+        # 2. Update live Text displayables (skip interpolated templates, only update changed items)
+        live = _TRANS["live_texts"]
+        alive = []
+        render_mod = getattr(getattr(r, "display", None), "render", None)
+        redraw_fn = getattr(render_mod, "redraw", None) if render_mod is not None else None
+        for ref in live:
+            t_obj = ref()
+            if t_obj is None:
+                continue
+            alive.append(ref)
+            orig_t = getattr(t_obj, "_okm_orig_text", None)
+            if orig_t is None or getattr(t_obj, "_okm_has_interp", False) or _has_renpy_interp(orig_t):
+                continue
+            if _TRANS["enabled"]:
+                desired = _translate_renpy_text_arg(orig_t, "renpy.text")
+                if desired == orig_t or getattr(t_obj, "_okm_applied_tr", None) == desired:
+                    continue
+                t_obj._okm_applied_tr = desired
+            else:
+                if getattr(t_obj, "_okm_applied_tr", None) is None:
+                    continue
+                desired = orig_t
+                t_obj._okm_applied_tr = None
+            if hasattr(t_obj, "set_text"):
+                prev_hook = _TRANS["in_hook"]
+                _TRANS["in_hook"] = True
+                try:
+                    t_obj.set_text(desired)
+                except Exception:
+                    pass
+                finally:
+                    _TRANS["in_hook"] = prev_hook
+            if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
+                try:
+                    t_obj.kill_layout()
+                except Exception:
+                    pass
+            if hasattr(t_obj, "update") and callable(t_obj.update):
+                try:
+                    t_obj.update()
+                except Exception:
+                    pass
+            if callable(redraw_fn):
+                try:
+                    redraw_fn(t_obj, 0)
+                except Exception:
+                    pass
+        _TRANS["live_texts"] = alive
+
+        # 3. Clear text layout cache & trigger interaction restart so screens re-evaluate immediately
+        try:
+            t_cls_mod = getattr(getattr(r, "text", None), "text", None)
+            lcc = getattr(t_cls_mod, "layout_cache_clear", None) if t_cls_mod is not None else None
+            if callable(lcc):
+                lcc()
+        except Exception:
+            pass
+        restart_fn = getattr(r, "restart_interaction", None)
+        if callable(restart_fn):
+            try:
+                restart_fn()
+            except Exception:
+                pass
+
+    try:
+        if _TRANS["enabled"]:
+            _ensure_cjk_font(r)
+        _run_main_thread(_do_refresh)
+    except Exception:
+        pass
+
+
+def _sync_window_title():
+    r = _get_renpy()
+    if r is None:
+        return
+    cfg = getattr(r, "config", None)
+    if cfg is not None:
+        raw_wt = _safe_text(getattr(cfg, "window_title", None)).strip()
+        if raw_wt and raw_wt not in _TRANS["outputs"] and raw_wt != _TRANS["orig_window_title"]:
+            _TRANS["orig_window_title"] = raw_wt
+        elif _TRANS["orig_window_title"] is None:
+            raw_nm = _safe_text(getattr(cfg, "name", None)).strip()
+            if raw_nm:
+                _TRANS["orig_window_title"] = raw_nm
+    orig = _TRANS["orig_window_title"]
+    if not orig:
+        return
+    desired = _translate_text(orig, "renpy.title") if _TRANS["enabled"] else orig
+    if not desired:
+        return
+    if cfg is not None:
+        try:
+            if getattr(cfg, "window_title", None) != desired:
+                cfg.window_title = desired
+        except Exception:
+            pass
+    try:
+        disp = getattr(r, "display", None)
+        core = getattr(disp, "core", None) if disp is not None else None
+        iface = getattr(core, "interface", None) if core is not None else None
+        if iface is not None and hasattr(iface, "set_title"):
+            iface.set_title(desired)
+    except Exception:
+        pass
+    try:
+        import pygame_sdl2
+        if hasattr(pygame_sdl2, "display") and hasattr(pygame_sdl2.display, "set_caption"):
+            pygame_sdl2.display.set_caption(desired)
+    except Exception:
+        pass
+
+
+def _install_translation_hooks():
+    if _TRANS["hooked"]:
+        return
+    _TRANS["hooked"] = True
+    r = _get_renpy()
+    if r is None:
+        return
+    _ensure_cjk_font(r)
+    tr_mod = getattr(r, "translation", None) or sys.modules.get("renpy.translation")
+    if tr_mod is not None and hasattr(tr_mod, "translate_string"):
+        orig_ts = tr_mod.translate_string
+        def hooked_translate_string(s, *args, **kwargs):
+            res = orig_ts(s, *args, **kwargs)
+            if _TRANS["enabled"] and not _TRANS["in_hook"]:
+                _TRANS["in_hook"] = True
+                try:
+                    return _translate_renpy_text_arg(res, "renpy.string")
+                finally:
+                    _TRANS["in_hook"] = False
+            return res
+        tr_mod.translate_string = hooked_translate_string
+    char_mod = getattr(r, "character", None) or sys.modules.get("renpy.character")
+    adv_cls = getattr(char_mod, "ADVCharacter", None) if char_mod is not None else None
+    if adv_cls is not None and hasattr(adv_cls, "do_display"):
+        orig_disp = adv_cls.do_display
+        def hooked_do_display(self, who, what, *args, **kwargs):
+            if _TRANS["enabled"] and not _TRANS["in_hook"]:
+                _TRANS["in_hook"] = True
+                try:
+                    if who is not None:
+                        who = _translate_renpy_text_arg(who, "renpy.who")
+                    if what is not None:
+                        what = _translate_renpy_text_arg(what, "renpy.say")
+                finally:
+                    _TRANS["in_hook"] = False
+            _TRANS["in_do_display"] += 1
+            try:
+                return orig_disp(self, who, what, *args, **kwargs)
+            finally:
+                _TRANS["in_do_display"] -= 1
+        adv_cls.do_display = hooked_do_display
+    text_pkg = getattr(r, "text", None)
+    text_mod = (getattr(text_pkg, "text", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.text")
+    text_cls = getattr(text_mod, "Text", None) if text_mod is not None else None
+    if text_cls is not None:
+        if hasattr(text_cls, "__init__"):
+            orig_t_init = text_cls.__init__
+            def hooked_text_init(self, text, *args, **kwargs):
+                raw_text = text
+                has_interp = False
+                if not _TRANS["in_hook"]:
+                    has_interp = _has_renpy_interp(raw_text)
+                    try:
+                        self._okm_has_interp = has_interp
+                        if not isinstance(raw_text, _TEXT_TYPE) or raw_text not in _TRANS["outputs"]:
+                            self._okm_orig_text = raw_text
+                    except Exception:
+                        pass
+                    if _TRANS["enabled"] and _TRANS["in_do_display"] == 0 and kwargs.get("id") != "what":
+                        _TRANS["in_hook"] = True
+                        try:
+                            text = _translate_renpy_text_arg(text, "renpy.text")
+                        finally:
+                            _TRANS["in_hook"] = False
+                    try:
+                        self._okm_applied_tr = text if text != raw_text else None
+                    except Exception:
+                        pass
+                if _TRANS["enabled"]:
+                    cjk_tok = _ensure_cjk_font(r)
+                    if cjk_tok and not _is_icon_font_name(kwargs.get("font")):
+                        kwargs["font"] = cjk_tok
+                res = orig_t_init(self, text, *args, **kwargs)
+                if not has_interp:
+                    _track_live_text(self)
+                return res
+            text_cls.__init__ = hooked_text_init
+        if hasattr(text_cls, "set_text"):
+            orig_set_text = text_cls.set_text
+            def hooked_set_text(self, text, *args, **kwargs):
+                raw_text = text
+                has_interp = False
+                if not _TRANS["in_hook"]:
+                    has_interp = _has_renpy_interp(raw_text)
+                    try:
+                        self._okm_has_interp = has_interp
+                        if not isinstance(text, _TEXT_TYPE) or text not in _TRANS["outputs"]:
+                            self._okm_orig_text = text
+                    except Exception:
+                        pass
+                    if _TRANS["enabled"] and _TRANS["in_do_display"] == 0:
+                        _TRANS["in_hook"] = True
+                        try:
+                            text = _translate_renpy_text_arg(text, "renpy.text")
+                        finally:
+                            _TRANS["in_hook"] = False
+                    try:
+                        self._okm_applied_tr = text if text != raw_text else None
+                    except Exception:
+                        pass
+                res = orig_set_text(self, text, *args, **kwargs)
+                if not has_interp:
+                    _track_live_text(self)
+                return res
+            text_cls.set_text = hooked_set_text
+    exp_mod = getattr(r, "exports", None) or sys.modules.get("renpy.exports")
+    menu_host = exp_mod if (exp_mod is not None and hasattr(exp_mod, "display_menu")) else (r if hasattr(r, "display_menu") else None)
+    if menu_host is not None:
+        orig_menu = menu_host.display_menu
+        def hooked_display_menu(items, *args, **kwargs):
+            if _TRANS["enabled"] and not _TRANS["in_hook"] and isinstance(items, (list, tuple)):
+                _TRANS["in_hook"] = True
+                try:
+                    new_items = []
+                    for it in items:
+                        if isinstance(it, tuple) and len(it) >= 2 and isinstance(it[0], (_TEXT_TYPE, bytes)):
+                            new_items.append((_translate_renpy_text_arg(it[0], "renpy.menu"),) + it[1:])
+                        elif isinstance(it, list) and len(it) >= 2 and isinstance(it[0], (_TEXT_TYPE, bytes)):
+                            new_items.append([_translate_renpy_text_arg(it[0], "renpy.menu")] + it[1:])
+                        else:
+                            new_items.append(it)
+                    items = new_items
+                finally:
+                    _TRANS["in_hook"] = False
+            return orig_menu(items, *args, **kwargs)
+        menu_host.display_menu = hooked_display_menu
 
 
 def _safe_text(v):
@@ -303,6 +871,7 @@ def __okm_renpy_ready_info():
             "scripts.custom",
             "data.inspector",
             "locks",
+            "translation.runtime",
         ],
     }
     return _to_wire(json.dumps(payload, ensure_ascii=False))
@@ -737,6 +1306,111 @@ def __okm_renpy_dispatch(method, params_json):
             rid = params.get("id")
             _LOCKS[:] = [x for x in _LOCKS if x.get("id") != rid]
             res = {"removed": True}
+        elif method == "translation.configure":
+            prev_enabled = _TRANS["enabled"]
+            if "enabled" in params:
+                _TRANS["enabled"] = bool(params["enabled"])
+            if "captureUntranslated" in params:
+                _TRANS["capture"] = bool(params["captureUntranslated"])
+            if "maxCaptured" in params:
+                _TRANS["max_captured"] = max(100, int(params["maxCaptured"] or 2000))
+            if _TRANS["enabled"]:
+                _install_translation_hooks()
+            _sync_window_title()
+            if prev_enabled != _TRANS["enabled"]:
+                _refresh_live_renpy_texts()
+            res = {
+                "enabled": _TRANS["enabled"],
+                "captureUntranslated": _TRANS["capture"],
+                "dictSize": len(_TRANS["dict"]),
+                "hitCount": _TRANS["hits"],
+                "missCount": _TRANS["misses"],
+                "capturedCount": len(_TRANS["captured"]),
+                "hooksInstalled": _TRANS["hooked"],
+            }
+        elif method == "translation.setEntries":
+            if params.get("replace"):
+                _TRANS["dict"].clear()
+                _TRANS["num_tpl"].clear()
+                _TRANS["outputs"].clear()
+            incoming = params.get("entries") or {}
+            added = 0
+            for k, v in incoming.items():
+                tk = _safe_text(k)
+                tv = _safe_text(v)
+                if tk and tv:
+                    _TRANS["dict"][tk] = tv
+                    _register_num_template(tk, tv)
+                    _TRANS["outputs"].add(tv)
+                    added += 1
+            if added > 0 and _TRANS["enabled"]:
+                _sync_window_title()
+                _refresh_live_renpy_texts()
+            res = {"ok": True, "added": added, "dictSize": len(_TRANS["dict"])}
+        elif method == "translation.pollCaptured":
+            lim = max(1, min(500, int(params.get("limit") or 100)))
+            batch = _TRANS["captured"][:lim]
+            del _TRANS["captured"][:lim]
+            for it in batch:
+                _TRANS["captured_set"].discard(it["original"])
+            res = {
+                "items": batch,
+                "remaining": len(_TRANS["captured"]),
+                "hitCount": _TRANS["hits"],
+                "missCount": _TRANS["misses"],
+                "dictSize": len(_TRANS["dict"]),
+            }
+        elif method == "translation.extractRuntime":
+            ext_items = []
+            ext_seen = set()
+            def _add_rp(s, ctx):
+                if s is None or len(ext_items) >= 15000:
+                    return
+                txt = _safe_text(s)
+                tr = txt.strip()
+                if not tr or tr.isdigit():
+                    return
+                if txt not in ext_seen:
+                    ext_seen.add(txt)
+                    ext_items.append({"original": txt, "context": ctx})
+            r = _get_renpy()
+            if r is not None:
+                game_mod = getattr(r, "game", None)
+                script_obj = getattr(game_mod, "script", None) if game_mod is not None else None
+                stmts = getattr(script_obj, "all_stmts", None) if script_obj is not None else None
+                if stmts is not None:
+                    for node in stmts:
+                        if len(ext_items) >= 15000:
+                            break
+                        cls_name = node.__class__.__name__
+                        fname = _safe_text(getattr(node, "filename", "renpy"))
+                        if cls_name == "Say":
+                            who = getattr(node, "who", None)
+                            what = getattr(node, "what", None)
+                            if who:
+                                _add_rp(who, fname + " speaker")
+                            if what:
+                                _add_rp(what, fname)
+                        elif cls_name == "Menu":
+                            for item in (getattr(node, "items", None) or []):
+                                if isinstance(item, (list, tuple)) and len(item) >= 1 and item[0]:
+                                    _add_rp(item[0], fname + " menu")
+                store_obj = getattr(r, "store", None)
+                if store_obj is not None:
+                    for sk in dir(store_obj):
+                        if sk.startswith("_"):
+                            continue
+                        try:
+                            sv = getattr(store_obj, sk)
+                            if getattr(sv, "__class__", None).__name__ == "ADVCharacter":
+                                nm = getattr(sv, "name", None)
+                                if nm:
+                                    _add_rp(nm, "Character:" + sk)
+                        except Exception:
+                            pass
+            for cap in _TRANS["captured"]:
+                _add_rp(cap.get("original"), cap.get("context", "captured"))
+            res = {"items": ext_items}
         else:
             return _to_wire(json.dumps({"ok": False, "code": -32601, "message": "Method not found: %s" % method}))
         return _to_wire(json.dumps({"ok": True, "result": res}, ensure_ascii=False))

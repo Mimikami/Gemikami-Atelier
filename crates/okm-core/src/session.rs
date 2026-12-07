@@ -48,6 +48,7 @@ struct SessionHandle {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<JsonRpcResponse>>>>,
     ready: Arc<Mutex<Option<SessionReadyParams>>>,
+    abort_handles: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
 pub struct SessionManager {
@@ -84,7 +85,7 @@ impl SessionManager {
         let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(64);
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(64);
 
-        tokio::spawn(async move {
+        let writer_handle = tokio::spawn(async move {
             while let Some(payload) = outbound_rx.recv().await {
                 if write_frame(&mut writer, &payload).await.is_err() {
                     break;
@@ -92,7 +93,7 @@ impl SessionManager {
             }
         });
 
-        tokio::spawn(async move {
+        let reader_handle = tokio::spawn(async move {
             loop {
                 let bytes = match read_frame(&mut reader).await {
                     Ok(b) => b,
@@ -104,20 +105,38 @@ impl SessionManager {
             }
         });
 
-        self.register_channels("named-pipe", outbound_tx, inbound_rx)
-            .await
+        self.register_channels_with_handles(
+            "named-pipe",
+            outbound_tx,
+            inbound_rx,
+            vec![writer_handle.abort_handle(), reader_handle.abort_handle()],
+        )
+        .await
     }
 
     pub async fn register_channels(
         &self,
         transport: &str,
         outbound_tx: mpsc::Sender<Vec<u8>>,
+        inbound_rx: mpsc::Receiver<Vec<u8>>,
+    ) -> String {
+        self.register_channels_with_handles(transport, outbound_tx, inbound_rx, Vec::new())
+            .await
+    }
+
+    pub async fn register_channels_with_handles(
+        &self,
+        transport: &str,
+        outbound_tx: mpsc::Sender<Vec<u8>>,
         mut inbound_rx: mpsc::Receiver<Vec<u8>>,
+        extra_handles: Vec<tokio::task::AbortHandle>,
     ) -> String {
         let session_id = Uuid::new_v4().to_string();
         let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<JsonRpcResponse>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let ready: Arc<Mutex<Option<SessionReadyParams>>> = Arc::new(Mutex::new(None));
+        let abort_handles: Arc<Mutex<Vec<tokio::task::AbortHandle>>> =
+            Arc::new(Mutex::new(extra_handles));
 
         {
             let mut guard = self.sessions.lock().await;
@@ -128,6 +147,7 @@ impl SessionManager {
                     outbound_tx,
                     pending: Arc::clone(&pending),
                     ready: Arc::clone(&ready),
+                    abort_handles: Arc::clone(&abort_handles),
                 },
             );
         }
@@ -136,7 +156,7 @@ impl SessionManager {
         let events_tx = self.events_tx.clone();
         let sid = session_id.clone();
 
-        tokio::spawn(async move {
+        let dispatch_handle = tokio::spawn(async move {
             while let Some(bytes) = inbound_rx.recv().await {
                 let Ok(text) = std::str::from_utf8(&bytes) else {
                     continue;
@@ -183,6 +203,10 @@ impl SessionManager {
                 let _ = events_tx.send(SessionEvent::Closed { session_id: sid });
             }
         });
+        abort_handles
+            .lock()
+            .await
+            .push(dispatch_handle.abort_handle());
 
         session_id
     }
@@ -212,6 +236,9 @@ impl SessionManager {
         let removed = self.sessions.lock().await.remove(session_id);
         if let Some(handle) = removed {
             handle.pending.lock().await.clear();
+            for ah in handle.abort_handles.lock().await.drain(..) {
+                ah.abort();
+            }
             let _ = self.events_tx.send(SessionEvent::Closed {
                 session_id: session_id.to_string(),
             });
@@ -219,6 +246,37 @@ impl SessionManager {
         } else {
             false
         }
+    }
+
+    pub async fn disconnect_unready_sessions(&self) -> usize {
+        let ids: Vec<String> = self
+            .list_sessions()
+            .await
+            .into_iter()
+            .filter(|s| s.ready.is_none())
+            .map(|s| s.session_id)
+            .collect();
+        let mut count = 0usize;
+        for id in ids {
+            if self.disconnect_session(&id).await {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub async fn disconnect_all_sessions(&self) -> usize {
+        let ids: Vec<String> = {
+            let guard = self.sessions.lock().await;
+            guard.keys().cloned().collect()
+        };
+        let mut count = 0usize;
+        for id in ids {
+            if self.disconnect_session(&id).await {
+                count += 1;
+            }
+        }
+        count
     }
 
     pub async fn call(
@@ -913,5 +971,22 @@ mod tests {
         drop(inbound_tx);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn disconnect_stream_closes_transport_immediately() {
+        use tokio::io::AsyncReadExt;
+        let mgr = SessionManager::new();
+        let (server_side, mut peer_side) = tokio::io::duplex(1024);
+        let sid = mgr.register_stream(server_side).await;
+        assert_eq!(mgr.list_sessions().await.len(), 1);
+        assert!(mgr.disconnect_session(&sid).await);
+
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_millis(500), peer_side.read(&mut buf))
+            .await
+            .expect("peer read should observe EOF immediately")
+            .expect("read ok");
+        assert_eq!(n, 0);
     }
 }

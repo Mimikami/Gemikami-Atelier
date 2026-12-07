@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { Wifi, WifiOff, Unplug, Terminal, ChevronDown, ChevronRight, Gamepad2, FolderOpen, FileArchive } from "lucide-vue-next";
-import { exportDebugLogs, openLogsDir } from "../api/tauri";
+import { exportDebugLogs, isTranslationSupportedEngine, openLogsDir } from "../api/tauri";
 import { useAppStore } from "../stores/app";
 import OverviewBattleTab from "../components/session/OverviewBattleTab.vue";
 import ActorsTab from "../components/session/ActorsTab.vue";
@@ -17,6 +17,7 @@ import TyranoTab from "../components/session/TyranoTab.vue";
 import KrkrTab from "../components/session/KrkrTab.vue";
 import SrpgTab from "../components/session/SrpgTab.vue";
 import LocksTab from "../components/session/LocksTab.vue";
+import RealtimeTranslationBar from "../components/session/RealtimeTranslationBar.vue";
 
 const { t } = useI18n();
 const store = useAppStore();
@@ -154,9 +155,17 @@ const formatName = (raw: string) => store.formatWithGlossary(raw);
     <!-- Native Hook Connected, Waiting for JS Agent -->
     <div
       v-if="nativeHookConnected"
-      class="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
     >
-      Native Hook 已连接，正在等待游戏 JS/引擎代理就绪...
+      <span>Native Hook 已连接，正在等待游戏 JS/引擎代理就绪...</span>
+      <button
+        type="button"
+        class="flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/15"
+        @click="store.closeAllSessions()"
+      >
+        <Unplug class="h-3.5 w-3.5" />
+        {{ t("workspace.disconnect") }}
+      </button>
     </div>
 
     <!-- Active Session Workspace -->
@@ -184,6 +193,12 @@ const formatName = (raw: string) => store.formatWithGlossary(raw);
           {{ t("workspace.disconnect") }}
         </button>
       </div>
+
+      <RealtimeTranslationBar
+        v-if="capabilities.includes('translation.runtime') && isTranslationSupportedEngine(currentSession.ready?.engineId)"
+        :session-id="currentSession.sessionId"
+        :game-title="currentSession.ready?.gameTitle || 'Game'"
+      />
 
       <OverviewBattleTab v-if="activeSubTab === 'overview'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
       <InventoryTab v-else-if="activeSubTab === 'inventory'" :session-id="currentSession.sessionId" :capabilities="capabilities" :format-name="formatName" />

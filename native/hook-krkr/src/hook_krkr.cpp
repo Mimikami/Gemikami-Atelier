@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -51,6 +52,14 @@ using TVPExecuteExpression2_t = void(__stdcall*)(const ttstr_Raw*, tTJSVariant_R
 
 OkmRuntime* g_rt = nullptr;
 std::mutex g_rt_mu;
+std::mutex g_title_mu;
+std::wstring g_orig_window_title_w;
+std::wstring g_last_applied_title_w;
+std::unordered_map<std::string, std::wstring> g_last_menu_map;
+std::unordered_map<std::string, std::wstring> g_desired_menu_by_path;
+std::atomic<HHOOK> g_menu_hook{nullptr};
+std::atomic<HWND> g_main_hwnd{nullptr};
+thread_local bool t_in_def_settext = false;
 std::atomic<bool> g_running{false};
 HANDLE g_worker_thread = nullptr;
 
@@ -481,10 +490,22 @@ bool run_on_main_thread(std::function<void()> fn) {
     return true;
 }
 
+LRESULT CALLBACK call_wnd_proc_ret_hook(int nCode, WPARAM wParam, LPARAM lParam);
+
 void drain_main_tasks() {
     DWORD tid = GetCurrentThreadId();
     if (g_main_tid.load() == 0) g_main_tid.store(tid);
     if (tid != g_main_tid.load()) return;
+
+    if (g_menu_hook.load() == nullptr) {
+        HHOOK h = SetWindowsHookExW(WH_CALLWNDPROCRET, call_wnd_proc_ret_hook, nullptr, tid);
+        if (h) {
+            HHOOK expected = nullptr;
+            if (!g_menu_hook.compare_exchange_strong(expected, h)) {
+                UnhookWindowsHookEx(h);
+            }
+        }
+    }
 
     static std::atomic<bool> g_in_main_drain{false};
     if (g_in_main_drain.exchange(true)) return;
@@ -528,14 +549,185 @@ BOOL WINAPI hook_GetMessageA(LPMSG lpMsg, HWND hWnd, UINT wMsgFilterMin, UINT wM
     return g_orig_GetMessageA ? g_orig_GetMessageA(lpMsg, hWnd, wMsgFilterMin, wMsgFilterMax) : FALSE;
 }
 
+std::atomic<bool> g_trans_font_unify{false};
+
+bool find_menu_prefix(HMENU cur, HMENU target, const std::string& prefix, std::string* out) {
+    if (!cur || !target || !out) return false;
+    int cnt = GetMenuItemCount(cur);
+    for (int i = 0; i < cnt; ++i) {
+        HMENU sub = GetSubMenu(cur, i);
+        if (!sub) continue;
+        std::string next_prefix = prefix.empty() ? std::to_string(i) : (prefix + "." + std::to_string(i));
+        if (sub == target) {
+            *out = next_prefix;
+            return true;
+        }
+        if (find_menu_prefix(sub, target, next_prefix, out)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void apply_cached_popup_menu(HWND hwnd, HMENU hPopup) {
+    if (!hwnd || !hPopup) return;
+    HMENU hRoot = GetMenu(hwnd);
+    if (!hRoot) return;
+    std::string prefix;
+    if (!find_menu_prefix(hRoot, hPopup, "", &prefix)) return;
+    std::lock_guard<std::mutex> tlk(g_title_mu);
+    int cnt = GetMenuItemCount(hPopup);
+    for (int i = 0; i < cnt; ++i) {
+        std::string path = prefix + "." + std::to_string(i);
+        auto it = g_desired_menu_by_path.find(path);
+        if (it == g_desired_menu_by_path.end() || it->second.empty()) continue;
+        std::wstring txt = it->second;
+        MENUITEMINFOW mii{};
+        mii.cbSize = sizeof(mii);
+        mii.fMask = MIIM_STRING;
+        mii.dwTypeData = txt.data();
+        SetMenuItemInfoW(hPopup, static_cast<UINT>(i), TRUE, &mii);
+    }
+}
+
+LRESULT CALLBACK call_wnd_proc_ret_hook(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode >= 0 && lParam != 0) {
+        const auto* cwp = reinterpret_cast<const CWPRETSTRUCT*>(lParam);
+        if (cwp->message == WM_INITMENUPOPUP && HIWORD(cwp->lParam) == 0 && cwp->wParam != 0) {
+            apply_cached_popup_menu(cwp->hwnd, reinterpret_cast<HMENU>(cwp->wParam));
+        } else if (cwp->message == WM_SETTEXT && !t_in_def_settext && cwp->hwnd != nullptr && cwp->hwnd == g_main_hwnd.load()) {
+            std::wstring desired;
+            {
+                std::lock_guard<std::mutex> tlk(g_title_mu);
+                desired = g_last_applied_title_w;
+            }
+            if (!desired.empty()) {
+                t_in_def_settext = true;
+                DefWindowProcW(cwp->hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(desired.c_str()));
+                t_in_def_settext = false;
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+}
+
+using CreateFontIndirectW_t = HFONT(WINAPI*)(const LOGFONTW*);
+using CreateFontW_t = HFONT(WINAPI*)(int, int, int, int, int, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, LPCWSTR);
+using CreateFontA_t = HFONT(WINAPI*)(int, int, int, int, int, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, LPCSTR);
+using CreateFontIndirectA_t = HFONT(WINAPI*)(const LOGFONTA*);
+
+CreateFontIndirectW_t g_orig_CreateFontIndirectW = nullptr;
+CreateFontW_t g_orig_CreateFontW = nullptr;
+CreateFontA_t g_orig_CreateFontA = nullptr;
+CreateFontIndirectA_t g_orig_CreateFontIndirectA_fb = nullptr;
+
+bool is_symbol_or_icon_font_w(const wchar_t* face) {
+    if (!face || !*face) return false;
+    std::wstring lower;
+    for (const wchar_t* p = face; *p; ++p) {
+        wchar_t ch = *p;
+        lower.push_back((ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch + (L'a' - L'A')) : ch);
+    }
+    static constexpr const wchar_t* kSkip[] = {
+        L"symbol", L"wingding", L"webding", L"marlett",
+        L"fontawesome", L"segoe mdl2", L"segoe fluent",
+    };
+    for (const wchar_t* pat : kSkip) {
+        if (lower.find(pat) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+bool is_symbol_or_icon_font_a_kr(const char* face) {
+    if (!face || !*face) return false;
+    std::string lower;
+    for (const char* p = face; *p; ++p) {
+        char ch = *p;
+        lower.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch);
+    }
+    static constexpr const char* kSkip[] = {
+        "symbol", "wingding", "webding", "marlett",
+        "fontawesome", "segoe mdl2", "segoe fluent",
+    };
+    for (const char* pat : kSkip) {
+        if (lower.find(pat) != std::string::npos) return true;
+    }
+    return false;
+}
+
+HFONT WINAPI hook_CreateFontIndirectW(const LOGFONTW* lplf) {
+    if (!g_orig_CreateFontIndirectW) return nullptr;
+    if (g_trans_font_unify.load() && lplf && lplf->lfCharSet != SYMBOL_CHARSET && !is_symbol_or_icon_font_w(lplf->lfFaceName)) {
+        LOGFONTW copy = *lplf;
+        wcsncpy_s(copy.lfFaceName, LF_FACESIZE, L"Microsoft YaHei", _TRUNCATE);
+        copy.lfCharSet = GB2312_CHARSET;
+        return g_orig_CreateFontIndirectW(&copy);
+    }
+    return g_orig_CreateFontIndirectW(lplf);
+}
+
+HFONT WINAPI hook_CreateFontW(
+    int cHeight, int cWidth, int cEscapement, int cOrientation, int cWeight,
+    DWORD bItalic, DWORD bUnderline, DWORD bStrikeOut, DWORD iCharSet,
+    DWORD iOutPrecision, DWORD iClipPrecision, DWORD iQuality,
+    DWORD iPitchAndFamily, LPCWSTR pszFaceName) {
+    if (!g_orig_CreateFontW) return nullptr;
+    if (g_trans_font_unify.load() && iCharSet != SYMBOL_CHARSET && !is_symbol_or_icon_font_w(pszFaceName)) {
+        return g_orig_CreateFontW(
+            cHeight, cWidth, cEscapement, cOrientation, cWeight,
+            bItalic, bUnderline, bStrikeOut, GB2312_CHARSET,
+            iOutPrecision, iClipPrecision, iQuality, iPitchAndFamily,
+            L"Microsoft YaHei");
+    }
+    return g_orig_CreateFontW(
+        cHeight, cWidth, cEscapement, cOrientation, cWeight,
+        bItalic, bUnderline, bStrikeOut, iCharSet,
+        iOutPrecision, iClipPrecision, iQuality, iPitchAndFamily, pszFaceName);
+}
+
+HFONT WINAPI hook_CreateFontA(
+    int cHeight, int cWidth, int cEscapement, int cOrientation, int cWeight,
+    DWORD bItalic, DWORD bUnderline, DWORD bStrikeOut, DWORD iCharSet,
+    DWORD iOutPrecision, DWORD iClipPrecision, DWORD iQuality,
+    DWORD iPitchAndFamily, LPCSTR pszFaceName) {
+    if (!g_orig_CreateFontA) return nullptr;
+    if (g_trans_font_unify.load() && iCharSet != SYMBOL_CHARSET && !is_symbol_or_icon_font_a_kr(pszFaceName)) {
+        return g_orig_CreateFontA(
+            cHeight, cWidth, cEscapement, cOrientation, cWeight,
+            bItalic, bUnderline, bStrikeOut, GB2312_CHARSET,
+            iOutPrecision, iClipPrecision, iQuality, iPitchAndFamily,
+            "Microsoft YaHei");
+    }
+    return g_orig_CreateFontA(
+        cHeight, cWidth, cEscapement, cOrientation, cWeight,
+        bItalic, bUnderline, bStrikeOut, iCharSet,
+        iOutPrecision, iClipPrecision, iQuality, iPitchAndFamily, pszFaceName);
+}
+
+HFONT WINAPI hook_CreateFontIndirectA_fb(const LOGFONTA* lplf) {
+    if (!g_orig_CreateFontIndirectA_fb) return nullptr;
+    if (g_trans_font_unify.load() && lplf && lplf->lfCharSet != SYMBOL_CHARSET && !is_symbol_or_icon_font_a_kr(lplf->lfFaceName)) {
+        LOGFONTA copy = *lplf;
+        strncpy_s(copy.lfFaceName, LF_FACESIZE, "Microsoft YaHei", _TRUNCATE);
+        copy.lfCharSet = GB2312_CHARSET;
+        return g_orig_CreateFontIndirectA_fb(&copy);
+    }
+    return g_orig_CreateFontIndirectA_fb(lplf);
+}
+
 void install_msg_hooks() {
     MH_STATUS init = MH_Initialize();
     if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) return;
     if (!GetModuleHandleW(L"user32.dll")) LoadLibraryW(L"user32.dll");
+    if (!GetModuleHandleW(L"gdi32.dll")) LoadLibraryW(L"gdi32.dll");
     MH_CreateHookApi(L"user32", "PeekMessageW", reinterpret_cast<LPVOID>(&hook_PeekMessageW), reinterpret_cast<LPVOID*>(&g_orig_PeekMessageW));
     MH_CreateHookApi(L"user32", "PeekMessageA", reinterpret_cast<LPVOID>(&hook_PeekMessageA), reinterpret_cast<LPVOID*>(&g_orig_PeekMessageA));
     MH_CreateHookApi(L"user32", "GetMessageW", reinterpret_cast<LPVOID>(&hook_GetMessageW), reinterpret_cast<LPVOID*>(&g_orig_GetMessageW));
     MH_CreateHookApi(L"user32", "GetMessageA", reinterpret_cast<LPVOID>(&hook_GetMessageA), reinterpret_cast<LPVOID*>(&g_orig_GetMessageA));
+    MH_CreateHookApi(L"gdi32", "CreateFontIndirectW", reinterpret_cast<LPVOID>(&hook_CreateFontIndirectW), reinterpret_cast<LPVOID*>(&g_orig_CreateFontIndirectW));
+    MH_CreateHookApi(L"gdi32", "CreateFontW", reinterpret_cast<LPVOID>(&hook_CreateFontW), reinterpret_cast<LPVOID*>(&g_orig_CreateFontW));
+    MH_CreateHookApi(L"gdi32", "CreateFontA", reinterpret_cast<LPVOID>(&hook_CreateFontA), reinterpret_cast<LPVOID*>(&g_orig_CreateFontA));
+    MH_CreateHookApi(L"gdi32", "CreateFontIndirectA", reinterpret_cast<LPVOID>(&hook_CreateFontIndirectA_fb), reinterpret_cast<LPVOID*>(&g_orig_CreateFontIndirectA_fb));
     MH_EnableHook(MH_ALL_HOOKS);
 }
 
@@ -570,13 +762,133 @@ void on_rpc_request(int64_t req_id, const char* method, const char* params_json,
         g_has_locks.store(p.find("\"locks\":[]") == std::string::npos);
     } else if (m == "lock.set") {
         g_has_locks.store(true);
+    } else if (m == "translation.configure") {
+        bool en = okm::extract_json_bool(p, "enabled", g_trans_font_unify.load());
+        g_trans_font_unify.store(en);
+        okm::set_cjk_font_unify(en);
     }
 
     std::string expr = "global.__okmKrkrDispatch(" + tjs_quote_literal(m) + ", " + tjs_quote_literal(p) + ")";
     std::string raw_resp;
     bool eval_ok = false;
+    const bool is_trans_title_sync = (m == "translation.configure" || m == "translation.setEntries");
+    auto find_main_process_hwnd = []() -> HWND {
+        struct Ctx { DWORD pid; HWND hwnd; } ctx{ GetCurrentProcessId(), nullptr };
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == c->pid && IsWindowVisible(hwnd) && GetWindowTextLengthW(hwnd) > 0) {
+                c->hwnd = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ctx));
+        return ctx.hwnd;
+    };
+    auto wide_to_utf8_local = [](const std::wstring& w) -> std::string {
+        if (w.empty()) return {};
+        int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        if (len <= 0) return {};
+        std::string out(static_cast<size_t>(len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+        return out;
+    };
     bool ran = run_on_main_thread([&] {
+        if (is_trans_title_sync) {
+            std::lock_guard<std::mutex> tlk(g_title_mu);
+            if (g_orig_window_title_w.empty()) {
+                HWND hwnd = find_main_process_hwnd();
+                if (hwnd) {
+                    g_main_hwnd.store(hwnd);
+                    int len = GetWindowTextLengthW(hwnd);
+                    if (len > 0) {
+                        std::wstring buf(static_cast<size_t>(len) + 1, L'\0');
+                        int got = GetWindowTextW(hwnd, buf.data(), len + 1);
+                        if (got > 0) {
+                            buf.resize(static_cast<size_t>(got));
+                            g_orig_window_title_w = buf;
+                            tjs_exec_script("global.__okmOrigWindowTitle = " + tjs_quote_literal(wide_to_utf8_local(buf)) + ";");
+                        }
+                    }
+                }
+            }
+        }
         eval_ok = tjs_eval_string(expr, &raw_resp);
+        if (is_trans_title_sync && eval_ok) {
+            HWND hwnd = find_main_process_hwnd();
+            if (hwnd) g_main_hwnd.store(hwnd);
+            std::string desired;
+            if (hwnd && tjs_eval_string("global.__okmKrkrDesiredTitle()", &desired) && !desired.empty()) {
+                std::wstring desired_w = utf8_to_wide(desired);
+                std::lock_guard<std::mutex> tlk(g_title_mu);
+                if (!desired_w.empty() && desired_w != g_last_applied_title_w) {
+                    t_in_def_settext = true;
+                    DefWindowProcW(hwnd, WM_SETTEXT, 0, reinterpret_cast<LPARAM>(desired_w.c_str()));
+                    t_in_def_settext = false;
+                    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                    g_last_applied_title_w = desired_w;
+                }
+            }
+            std::string menu_dump;
+            if (hwnd && tjs_eval_string("global.__okmKrkrMenuDesired()", &menu_dump) && !menu_dump.empty()) {
+                HMENU root_menu = GetMenu(hwnd);
+                if (root_menu) {
+                    std::lock_guard<std::mutex> tlk(g_title_mu);
+                    bool any_menu_changed = false;
+                    size_t start = 0;
+                    while (start < menu_dump.size()) {
+                        size_t nl = menu_dump.find('\n', start);
+                        if (nl == std::string::npos) nl = menu_dump.size();
+                        std::string line = menu_dump.substr(start, nl - start);
+                        start = nl + 1;
+                        if (!line.empty() && line.back() == '\r') line.pop_back();
+                        size_t tab = line.find('\t');
+                        if (tab == std::string::npos || tab == 0 || tab + 1 >= line.size()) continue;
+                        std::string path = line.substr(0, tab);
+                        std::string text = line.substr(tab + 1);
+                        std::wstring text_w = utf8_to_wide(text);
+                        if (text_w.empty()) continue;
+                        g_desired_menu_by_path[path] = text_w;
+                        auto it = g_last_menu_map.find(path);
+                        if (it != g_last_menu_map.end() && it->second == text_w) continue;
+                        std::vector<UINT> idxs;
+                        size_t ps = 0;
+                        bool valid_path = true;
+                        while (ps <= path.size()) {
+                            size_t dot = path.find('.', ps);
+                            if (dot == std::string::npos) dot = path.size();
+                            if (dot == ps) { valid_path = false; break; }
+                            try {
+                                idxs.push_back(static_cast<UINT>(std::stoul(path.substr(ps, dot - ps))));
+                            } catch (...) {
+                                valid_path = false;
+                                break;
+                            }
+                            if (dot == path.size()) break;
+                            ps = dot + 1;
+                        }
+                        if (!valid_path || idxs.empty()) continue;
+                        HMENU cur_menu = root_menu;
+                        for (size_t k = 0; k + 1 < idxs.size() && cur_menu; ++k) {
+                            cur_menu = GetSubMenu(cur_menu, static_cast<int>(idxs[k]));
+                        }
+                        if (!cur_menu) continue;
+                        MENUITEMINFOW mii{};
+                        mii.cbSize = sizeof(mii);
+                        mii.fMask = MIIM_STRING;
+                        mii.dwTypeData = text_w.data();
+                        if (SetMenuItemInfoW(cur_menu, idxs.back(), TRUE, &mii)) {
+                            g_last_menu_map[path] = text_w;
+                            any_menu_changed = true;
+                        }
+                    }
+                    if (any_menu_changed) {
+                        DrawMenuBar(hwnd);
+                    }
+                }
+            }
+        }
     });
 
     if (!ran) {

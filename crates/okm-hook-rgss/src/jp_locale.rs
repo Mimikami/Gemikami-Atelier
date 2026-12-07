@@ -233,6 +233,49 @@ struct LogFontA {
     lf_face_name: [u8; 32],
 }
 
+pub(crate) fn is_cjk_font_face(face_name: &[u8; 32]) -> bool {
+    let end = face_name
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(face_name.len());
+    let raw = &face_name[..end];
+    if raw.is_empty() {
+        return false;
+    }
+    let lower: Vec<u8> = raw.iter().map(|b| b.to_ascii_lowercase()).collect();
+    const ASCII_CJK: &[&[u8]] = &[
+        b"microsoft yahei",
+        b"yahei",
+        b"simhei",
+        b"simsun",
+        b"nsimsun",
+        b"dengxian",
+        b"kaiti",
+        b"fangsong",
+        b"noto sans sc",
+        b"source han sans",
+    ];
+    if ASCII_CJK
+        .iter()
+        .any(|pat| lower.windows(pat.len()).any(|w| w == *pat))
+    {
+        return true;
+    }
+    const RAW_CJK: &[&[u8]] = &[
+        &[0xCE, 0xA2, 0xC8, 0xED, 0xD1, 0xC5, 0xBA, 0xDA],
+        "微软雅黑".as_bytes(),
+        &[0xBA, 0xDA, 0xCC, 0xE5],
+        "黑体".as_bytes(),
+        &[0xCB, 0xCE, 0xCC, 0xE5],
+        "宋体".as_bytes(),
+        &[0xB5, 0xC8, 0xCF, 0xDF],
+        "等线".as_bytes(),
+    ];
+    RAW_CJK
+        .iter()
+        .any(|pat| raw.windows(pat.len()).any(|w| w == *pat))
+}
+
 unsafe extern "system" fn mh_hook_create_font_indirect_a(lplf: *const LogFontA) -> *mut c_void {
     if MH_ORIG_CREATE_FONT_A.is_null() {
         return std::ptr::null_mut();
@@ -243,7 +286,11 @@ unsafe extern "system" fn mh_hook_create_font_indirect_a(lplf: *const LogFontA) 
         return f(lplf);
     }
     let mut copy = *lplf;
-    if copy.lf_char_set == 0 || copy.lf_char_set == 1 || copy.lf_char_set == 134 {
+    if is_cjk_font_face(&copy.lf_face_name) {
+        if copy.lf_char_set == 128 || copy.lf_char_set == 0 {
+            copy.lf_char_set = 134;
+        }
+    } else if copy.lf_char_set == 0 || copy.lf_char_set == 1 || copy.lf_char_set == 134 {
         copy.lf_char_set = 128;
     }
     f(&copy)

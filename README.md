@@ -22,9 +22,9 @@
 
 ---
 
-## v0.2.0 核心特性
+## v0.2.5 核心特性
 
-### 1. 已支持引擎（7 大引擎全量适配）
+### 1. 已支持引擎（7 大引擎全量适配修改）
 - **RPG Maker MV / MZ（`rm-mvmz`）**：支持 OEP 挂起文件重定向拦截 `main.js` 与 CDP 注入双通道，即开即用。
 - **RPG Maker XP / VX / VX Ace（`rm-rgss`）**：自研无依赖 Rust Hook（`okm_hook_rgss`）+ Ruby 1.8/1.9/3.x 桥接，兼容 `.vxdata` 加壳官方 `RGSS301.dll`。
 - **WOLF RPG Editor（`wolf-rpg` 2.x / 3.x）**：基于外部 JSON AOB 特征码直连原版进程识别静态数据库（SysDB / UserDB / CDataBase / CommonVars），并支持首次启动自动下载官方纯净运行时与可选存档隔离（`Save_Gemikami/`）。
@@ -33,10 +33,33 @@
 - **KiriKiri 2 / KiriKiri Z（`krkr`）**：原生 TJS2 `iTVPFunctionExporter` 桥接（`okm_krkr_hook`），支持 `f` / `sf` / `tf` / `global`（含 `kag.flags` / `sflags` / `tflags`）变量读写、锁定、`adv.control`（快进/自动/快速存档读档/剧本标签跳转）与 TJS2 求值台。
 - **SRPG Studio（`srpg-studio`）**：原生 `IActiveScript` JScript/COM 桥接（`okm_srpg_hook`），支持全局开关/变量、金钱与奖励点数、当前队伍/角色全属性与成长率编辑、安全处理标题画面空列表以及 JScript 求值台。
 
-### 2. 内置纯日区兼容层（Built-in JP Locale，28 项核心 Hook）
+### 2. AI 翻译工作台与实时 AI 翻译（v0.2.5 重点新增）
+- **支持翻译与实时 AI 的 5 大引擎**：
+  - **RPG Maker MV / MZ（`rm-mvmz`）**：离线提取对话、选项、数据库与 `Note` 文本（跳过 `GraphicalDesignMode.js` 等开发插件与技术参数键），支持游戏内实时词库替换与 AI 补翻。
+  - **RPG Maker XP / VX / VX Ace（`rm-rgss`）**：类/属性感知 Ruby Marshal 解析（跳过动画/图块等非文本数据与 Ruby 脚本注释/正则），Hook `Window_Base` / `Game_Message` / `Bitmap` 实现实时翻译与窗口标题动态翻译。
+  - **TyranoScript / Electron（`tyrano-webshell`）**：引号感知 `.ks` 剧本与 `glink` / `ptext` / `chara` / `speaker` 提取（支持 `app.asar` 解包），结合运行期字体与对话重绘实现实时翻译。
+  - **Ren'Py（`renpy` 7.x / 8.x）**：支持 `.rpy` 与 `.rpyc`（含 `PyExpr` 界面按钮、`Menu`、`Character` 与 `renpy.notify`）提取，运行期自动同步窗口标题与台词翻译。
+  - **SRPG Studio（`srpg-studio`）**：针对未加密资源与脚本提供离线扫描；若 `data.dts` 已加密，启动游戏后点击「提取游戏文本」可通过引擎运行时自动提取全库与台词，并支持游戏内实时翻译。
+- **AI 翻译工作台能力**：
+  - 支持 OpenAI 兼容、Google Gemini 原生、Anthropic Claude 原生及自定义端点（API Key 经 Windows DPAPI 本地加密存储），支持在线拉取模型列表、提示词风格预设与专有术语表。
+  - 支持批量 AI 翻译、单条重翻、锁定保护（防覆盖）、提取时自动清理历史无效条目、「清空项目文本（保留已锁定与术语表）」以及 `ManualTransFile.json` / 完整工程 JSON / CSV / TXT 多格式导入导出（默认以项目名命名）。
+- **游戏内实时 AI 翻译栏**：支持 **关闭 / 本地译文表（自动采集）/ 本地 + 实时 AI 补翻** 三种模式，游玩过程中未命中的新台词可自动送入 AI 补翻并回写词库。
+
+### 3. 外观主题与关于
+- **图标风格双主题**：参照应用图标的星夜紫蓝与暖金星光配色，提供**深色模式（星夜工坊）**、**浅色模式（星光晨雾）**与**跟随系统**切换（侧边栏左下角支持一键直达）。
+- **设置页「关于」卡片**：展示版本、GPL-3.0 协议与 GitHub 仓库地址，支持一键打开或复制。
+
+### 4. 当前不足与已知限制
+- **WOLF RPG 与 KiriKiri 2/Z 翻译功能暂已屏蔽**：因自绘/引擎内排版机制导致混杂日文、选项空白或显示异常，v0.2.5 已暂时屏蔽这两款引擎的文本提取与实时翻译入口（**内存修改器功能仍正常可用**）。
+- **加密封包需运行时提取**：例如 SRPG Studio 的加密 `data.dts` 或部分自定义封包，离线静态扫描无法直接读取，需要先点击「启动并注入」再执行「提取游戏文本」。
+- **实时 AI 翻译延迟与 API 限流**：开启「本地 + 实时 AI 补翻」时，响应速度受网络与模型提供商并发/限流影响，长篇剧情仍建议先在工作台完成批量预翻。
+- **图片文字与固定 UI 框限制**：直接绘制在 PNG/CG 图片中的美术字无法通过文本 Hook 翻译；部分游戏对文本框做了固定像素裁切，较长的中文译文可能出现换行或边缘裁切。
+- **高度魔改插件与动态拼接文本**：依赖复杂脚本动态拼接的文本可能无法被离线扫描覆盖或无法精确匹配运行时原文，需结合实时采集与工作台手动微调锁定。
+
+### 5. 内置纯日区兼容层（Built-in JP Locale，28 项核心 Hook）
 - 自动识别纯日区 Shift-JIS / CP932 游戏（支持 `Game.ini` 日文字符检测与模式覆盖），在 `DllMain` 同步打入主程序早期 IAT 补丁并挂载 28 项 MinHook 钩子（涵盖 `GetACP`/`LCID`/`MultiByteToWideChar`/`WideCharToMultiByte`、`ntdll!Rtl*`/`NtQueryDefaultLocale`/`NtQueryDefaultUILanguage`、`GetCommandLineA`/`GetModuleFileNameA`/`CreateFileA`/`FindFirstFileA` 及 `DefWindowProcA`/`SetWindowTextA`/`MessageBoxA`），采用动态 Win32 `TlsAlloc` 避免多线程空指针闪退，无需额外系统转区即可解决乱码与闪退；同时保留可选外部 `LEProc.exe` 回退。
 
-### 3. 修改工作台功能（按引擎能力动态显示）
+### 6. 修改工作台功能（按引擎能力动态显示）
 - **主页控制**：货币（所持金）修改、无敌模式（HP/MP/TP 锁上限或自定义值）、不遇敌、穿墙、移速/游戏倍速、自动保存/手动备份存档、快速跳转场景（菜单/状态/读档/标题等）、清图/清事件/恢复卡死。
 - **背包与装备**：道具 / 武器 / 防具检索、数量增减与全图鉴解锁。
 - **开关与变量**：全局开关（Switches）、全局变量（Variables）、事件独立开关（Self-Switches）批量检索与修改。
@@ -50,7 +73,7 @@
 ## 快速上手
 
 ### 方式一：直接下载便携版（推荐）
-1. 前往 [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases) 下载最新 `Gemikami-Atelier-v0.2.0-windows-x64.zip`。
+1. 前往 [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases) 下载最新 `Gemikami-Atelier-v0.2.5-windows-x64.zip`。
 2. 解压至任意目录（**请勿放在需要管理员权限的受保护系统目录**）。
 3. 运行 `gemikami-atelier.exe`，点击 **选择游戏 (.exe)** 或直接将游戏的 `Game.exe` / `GamePro.exe` 拖入窗口，点击 **启动并注入** 即可。
 

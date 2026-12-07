@@ -34,6 +34,14 @@ globalThis.TYRANO = {
         this.quickSaved += 1;
       },
     },
+    tag: {
+      text: {
+        lastVal: "",
+        start(pm) {
+          this.lastVal = pm.val;
+        },
+      },
+    },
   },
 };
 
@@ -103,5 +111,194 @@ assert.equal(snap.sf.cleared_endings, 7);
 
 handleRpc("data.applyPatch", { path: "f.affection", value: 333 });
 assert.equal(globalThis.TYRANO.kag.stat.f.affection, 333);
+
+// Runtime translation tests
+handleRpc("translation.configure", { enabled: true, captureUntranslated: true });
+handleRpc("translation.setEntries", { entries: { "こんにちは": "你好", "残り5日": "剩余5天" }, replace: true });
+globalThis.TYRANO.kag.tag.text.start({ val: "こんにちは" });
+assert.equal(globalThis.TYRANO.kag.tag.text.lastVal, "你好");
+globalThis.TYRANO.kag.tag.text.start({ val: "残り9日" });
+assert.equal(globalThis.TYRANO.kag.tag.text.lastVal, "剩余9天");
+globalThis.TYRANO.kag.cache_scenario["first.ks"] = {
+  array_s: [
+    { name: "text", pm: { val: "ティラノ台詞" } },
+    { name: "glink", pm: { text: "選択肢A" } },
+  ],
+};
+const extTyrano = handleRpc("translation.extractRuntime", {});
+assert.ok(extTyrano.items.some((it) => it.original === "ティラノ台詞"));
+assert.ok(extTyrano.items.some((it) => it.original === "選択肢A"));
+globalThis.TYRANO.kag.tag.text.start({ val: "新しい台詞" });
+const polled = handleRpc("translation.pollCaptured", { limit: 50 });
+assert.equal(polled.items.length, 1);
+assert.equal(polled.items[0].original, "新しい台詞");
+
+// Tyrano DOM instant redraw on translation.setEntries
+const mockDomEl = { textContent: "画面の台詞" };
+globalThis.document = {
+  head: null,
+  querySelectorAll: (sel) => (sel.includes(".message_inner") ? [mockDomEl] : []),
+};
+handleRpc("translation.setEntries", { entries: { "画面の台詞": "屏幕上的台词" }, replace: false });
+assert.equal(mockDomEl.textContent, "屏幕上的台词");
+
+// Style-preserving DOM replacement helper for Tyrano tests
+function makeMockNode(tagName, opts = {}) {
+  const node = {
+    nodeType: opts.nodeType ?? 1,
+    tagName: tagName ? tagName.toUpperCase() : undefined,
+    className: opts.className || "",
+    style: opts.style ? { ...opts.style } : { cssText: "" },
+    childNodes: [],
+    get children() {
+      return this.childNodes.filter((c) => c.nodeType === 1);
+    },
+    get firstChild() {
+      return this.childNodes[0] || null;
+    },
+    _text: opts.text ?? "",
+    get textContent() {
+      if (this.childNodes.length === 0) return this._text;
+      return this.childNodes.map((c) => c.textContent).join("");
+    },
+    set textContent(v) {
+      this.childNodes = [];
+      this._text = String(v);
+    },
+    appendChild(c) {
+      this.childNodes.push(c);
+      return c;
+    },
+    removeChild(c) {
+      const idx = this.childNodes.indexOf(c);
+      if (idx >= 0) this.childNodes.splice(idx, 1);
+      return c;
+    },
+    insertBefore(newNode, refNode) {
+      const idx = this.childNodes.indexOf(refNode);
+      if (idx >= 0) this.childNodes.splice(idx, 0, newNode);
+      else this.childNodes.push(newNode);
+      return newNode;
+    },
+    removeAttribute() {},
+    cloneNode(deep) {
+      const cloned = makeMockNode(this.tagName, {
+        nodeType: this.nodeType,
+        className: this.className,
+        style: { ...this.style },
+        text: deep ? this._text : "",
+      });
+      if (deep) {
+        for (const ch of this.childNodes) cloned.appendChild(ch.cloneNode(true));
+      }
+      return cloned;
+    },
+    querySelector(s) {
+      if (s === ".current_span") {
+        return this.childNodes.find((c) => String(c.className || "").includes("current_span")) || null;
+      }
+      return null;
+    },
+  };
+  return node;
+}
+
+// 1) .current_span preserves color/fontSize/textShadow/visibility and .img_next without clobbering .message_inner
+const msgInner = makeMockNode("div", { className: "message_inner" });
+const curSpan = makeMockNode("span", { className: "current_span" });
+const c1 = makeMockNode("span", {
+  className: "char",
+  text: "白",
+  style: { cssText: "color: rgb(255, 220, 120); font-size: 28px; text-shadow: 1px 1px 2px #000;", visibility: "hidden", color: "rgb(255, 220, 120)", fontSize: "28px" },
+});
+const c2 = makeMockNode("span", {
+  className: "char",
+  text: "雪",
+  style: { cssText: "color: rgb(255, 220, 120); font-size: 28px;", visibility: "visible", color: "rgb(255, 220, 120)", fontSize: "28px" },
+});
+const nextImg = makeMockNode("img", { className: "img_next" });
+curSpan.appendChild(c1);
+curSpan.appendChild(c2);
+curSpan.appendChild(nextImg);
+msgInner.appendChild(curSpan);
+
+globalThis.document = {
+  head: null,
+  createElement: (tag) => makeMockNode(tag),
+  querySelectorAll: (sel) => (sel.includes(".current_span") ? [curSpan, msgInner] : []),
+};
+handleRpc("translation.setEntries", { entries: { "白雪": "白雪译文" }, replace: false });
+assert.equal(msgInner.childNodes[0], curSpan);
+assert.equal(curSpan.childNodes.length, 2);
+assert.equal(curSpan.childNodes[0].textContent, "白雪译文");
+assert.equal(curSpan.childNodes[0].style.color, "rgb(255, 220, 120)");
+assert.equal(curSpan.childNodes[0].style.fontSize, "28px");
+assert.equal(curSpan.childNodes[0].style.visibility, "visible");
+assert.equal(curSpan.childNodes[1], nextImg);
+
+// 2) <br>-separated segments inside .current_span preserve each line's style and <br>
+const multiSpan = makeMockNode("span", { className: "current_span" });
+const line1a = makeMockNode("span", { className: "char", text: "一行", style: { cssText: "color: #fff; font-size: 24px;", color: "#fff", fontSize: "24px" } });
+const brNode = makeMockNode("br");
+const line2a = makeMockNode("span", { className: "char", text: "二行", style: { cssText: "color: #ff0; font-size: 22px;", color: "#ff0", fontSize: "22px" } });
+multiSpan.appendChild(line1a);
+multiSpan.appendChild(brNode);
+multiSpan.appendChild(line2a);
+globalThis.document = {
+  head: null,
+  createElement: (tag) => makeMockNode(tag),
+  querySelectorAll: (sel) => (sel.includes(".current_span") ? [multiSpan] : []),
+};
+handleRpc("translation.setEntries", { entries: { "一行": "第一行", "二行": "第二行" }, replace: false });
+assert.equal(multiSpan.childNodes.length, 3);
+assert.equal(multiSpan.childNodes[0].textContent, "第一行");
+assert.equal(multiSpan.childNodes[0].style.color, "#fff");
+assert.equal(multiSpan.childNodes[1], brNode);
+assert.equal(multiSpan.childNodes[2].textContent, "第二行");
+assert.equal(multiSpan.childNodes[2].style.color, "#ff0");
+delete globalThis.document;
+
+// 3) Single-kana / punctuation rejection + look-ahead pre-capture + master_tag hooking
+globalThis.TYRANO.kag.ftag.master_tag = {
+  glink: {
+    lastText: "",
+    start(pm) {
+      this.lastText = pm.text;
+    },
+  },
+};
+globalThis.TYRANO.kag.ftag.array_tag = [
+  { name: "text", pm: { val: "現在行" } },
+  { name: "text", pm: { val: "の" } },
+  { name: "text", pm: { val: "次の行１" } },
+  { name: "glink", pm: { text: "選択肢プレビュー" } },
+  { name: "jump", pm: { storage: "other.ks" } },
+  { name: "text", pm: { val: "ジャンプ後の行" } },
+];
+globalThis.TYRANO.kag.ftag.current_order_index = 0;
+handleRpc("translation.pollCaptured", { limit: 100 }); // drain prior
+globalThis.TYRANO.kag.tag.text.start({ val: "現在行" });
+const lookPolled = handleRpc("translation.pollCaptured", { limit: 100 });
+const origs = lookPolled.items.map((x) => x.original);
+assert.ok(origs.includes("現在行"));
+assert.ok(origs.includes("次の行１"));
+assert.ok(origs.includes("選択肢プレビュー"));
+assert.ok(!origs.includes("の"));
+assert.ok(!origs.includes("ジャンプ後の行"));
+
+handleRpc("translation.setEntries", { entries: { "はい": "是" }, replace: false });
+globalThis.TYRANO.kag.ftag.master_tag.glink.start({ text: "はい" });
+assert.equal(globalThis.TYRANO.kag.ftag.master_tag.glink.lastText, "是");
+
+// 4) Window title capture, translation, and restore on disable
+globalThis.document = { head: null, title: "小さな神さま", querySelectorAll: () => [] };
+handleRpc("translation.configure", { enabled: true, captureUntranslated: true });
+const titlePoll = handleRpc("translation.pollCaptured", { limit: 50 });
+assert.ok(titlePoll.items.some((x) => x.original === "小さな神さま"));
+handleRpc("translation.setEntries", { entries: { "小さな神さま": "小神明" }, replace: false });
+assert.equal(globalThis.document.title, "小神明");
+handleRpc("translation.configure", { enabled: false });
+assert.equal(globalThis.document.title, "小さな神さま");
+delete globalThis.document;
 
 console.log("tyrano-agent.test.mjs: ALL TESTS PASSED");

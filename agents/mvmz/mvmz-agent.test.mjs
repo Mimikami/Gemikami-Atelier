@@ -92,11 +92,18 @@ async function runTest() {
     $dataClasses: [null, { id: 1, name: "Warrior" }, { id: 2, name: "Mage" }],
     $dataStates: [null, { id: 1, name: "Death" }],
     $dataSkills: [null, { id: 1, name: "Slash" }],
-    $dataItems: [null, { id: 1, name: "Potion", description: "Heal", iconIndex: 176 }, { id: 2, name: "Elixir", description: "Full", iconIndex: 177 }],
+    $dataItems: [null, { id: 1, name: "Potion", description: "Heal", iconIndex: 176, note: "<Title:秘密のポーション>" }, { id: 2, name: "Elixir", description: "Full", iconIndex: 177 }],
+    $plugins: [{ name: "CustomHUD", status: true, parameters: { label: "体力ゲージ", nested: "{\"sub\":\"スタミナ\"}" } }],
     $dataWeapons: [null, { id: 1, name: "Sword" }],
     $dataArmors: [null, { id: 1, name: "Shield" }],
     $dataMapInfos: [null, { id: 1, name: "Capital" }],
-    $dataCommonEvents: [null, { id: 1, name: "Init", trigger: 0, switchId: 0, list: [{ code: 101, indent: 0, parameters: ["Actor1"] }, { code: 0, indent: 0, parameters: [] }] }],
+    $dataMap: {
+      displayName: "Capital",
+      width: 20,
+      height: 15,
+      events: [null, { pages: [{ list: [{ code: 401, parameters: ["村へようこそ"] }, { code: 102, parameters: [["はい", "いいえ"]] }, { code: 357, parameters: ["Plug", "Cmd", "", { title: "クエスト" }] }, { code: 355, parameters: ["msg(\"スクリプト文字\")"] }] }] }],
+    },
+    $dataCommonEvents: [null, { id: 1, name: "Init", trigger: 0, switchId: 0, list: [{ code: 101, indent: 0, parameters: ["Actor1", 0, 0, 2, "リード"] }, { code: 401, indent: 0, parameters: ["冒険に出よう"] }, { code: 0, indent: 0, parameters: [] }] }],
     $gameSystem: { playtime: () => 125, playtimeText: () => "2m05s", _menuEnabled: true, _saveEnabled: true, _formationEnabled: true },
     $gameTemp: { _reservedCe: 0, reserveCommonEvent: (id) => { sandbox.$gameTemp._reservedCe = id; } },
     $gameParty: {
@@ -113,10 +120,22 @@ async function runTest() {
     $gameSelfSwitches: { _data: selfSwitchStore, value: (k) => !!selfSwitchStore[k.join(",")], setValue: (k, v) => { selfSwitchStore[k.join(",")] = v; } },
     $gameMap: {
       mapId: () => 1,
-      displayName: () => "Capital",
-      width: () => 20,
-      height: () => 15,
-      events: () => [{ eventId: () => 4, x: 5, y: 6, event: () => ({ id: 4, name: "Chest", note: "", pages: [{ conditions: {}, list: [{ code: 125, indent: 0, parameters: [0, 0, 100] }] }] }) }],
+      displayName: () => {
+        if (!sandbox.$dataMap) throw new TypeError("Cannot read property 'displayName' of null");
+        return sandbox.$dataMap.displayName;
+      },
+      width: () => {
+        if (!sandbox.$dataMap) throw new TypeError("Cannot read property 'width' of null");
+        return sandbox.$dataMap.width;
+      },
+      height: () => {
+        if (!sandbox.$dataMap) throw new TypeError("Cannot read property 'height' of null");
+        return sandbox.$dataMap.height;
+      },
+      events: () => {
+        if (!sandbox.$dataMap) throw new TypeError("Cannot read property 'events' of null");
+        return [{ eventId: () => 4, x: 5, y: 6, event: () => ({ id: 4, name: "Chest", note: "", pages: [{ conditions: {}, list: [{ code: 125, indent: 0, parameters: [0, 0, 100] }] }] }) }];
+      },
       event: (id) => (id === 4 ? { eventId: () => 4, x: 5, y: 6, event: () => ({ id: 4, name: "Chest", note: "", pages: [{ conditions: {}, list: [{ code: 125, indent: 0, parameters: [0, 0, 100] }] }] }) } : null),
     },
     $gamePlayer: { x: 2, y: 3, locate: (x, y) => { sandbox.$gamePlayer.x = x; sandbox.$gamePlayer.y = y; }, canEncounter: () => true },
@@ -126,6 +145,36 @@ async function runTest() {
     Game_Player: { prototype: { canEncounter: () => true } },
     Game_Action: { prototype: { executeHpDamage: (_t, v) => v } },
     Game_Battler: { prototype: { gainHp: (v) => { mockActor._hp += v; } } },
+    Window_Base: {
+      prototype: {
+        standardFontFace: () => "GameFont",
+        actorName: (n) => (n === 34 ? "ビキニメイド" : ""),
+        partyMemberName: (n) => (n === 1 ? "リード" : ""),
+        convertEscapeCharacters: (t) => String(t).replace(/\\N\[34\]/g, "ビキニメイド").replace(/\\V\[5\]/g, "\x1bC[1]キャットメイド\x1bC[0]"),
+        drawTextEx: (t) => t,
+      },
+    },
+    Game_System: { prototype: { mainFontFace: () => "rmmz-mainfont, GameFont" } },
+    Bitmap: {
+      prototype: {
+        fontFace: "GameFont",
+        _makeFontNameText: function () { return "28px " + (this.fontFace || "GameFont"); },
+        drawText: (t) => t,
+      },
+    },
+    PIXI: (() => {
+      function MockText() {
+        this._text = "";
+        this.style = { fontFamily: "GameFont" };
+      }
+      Object.defineProperty(MockText.prototype, "text", {
+        get() { return this._text; },
+        set(v) { this._text = v; },
+        configurable: true,
+      });
+      return { Text: MockText };
+    })(),
+    Game_Message: { prototype: { clear: () => {}, add: (t) => t, setChoices: (c) => c, setSpeakerName: (s) => s } },
   };
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
@@ -247,7 +296,118 @@ async function runTest() {
       await rpc(19, "data.applyPatch", { path: "contents.party._gold", value: 54321 });
       assert.equal(sandbox.$gameParty._gold, 54321);
 
-      console.log("mvmz-agent E2E test passed (19/19 RPCs + frame lock + RM parity verified)");
+      // Runtime translation tests
+      assert.ok(ready.capabilities.includes("translation.runtime"));
+      await rpc(20, "translation.configure", { enabled: true, captureUntranslated: true });
+      await rpc(21, "translation.setEntries", { entries: { "薬草": "草药", "残り5日": "剩余5天" }, replace: true });
+      assert.equal(sandbox.Window_Base.prototype.convertEscapeCharacters("薬草"), "草药");
+      await rpc(209, "translation.setEntries", {
+        entries: {
+          "ビキニメイド": "比基尼女仆装",
+          "キャットメイド": "猫耳女仆装",
+          "リード": "里德",
+        },
+        replace: false,
+      });
+      assert.equal(sandbox.Window_Base.prototype.actorName(34), "比基尼女仆装");
+      assert.equal(sandbox.Window_Base.prototype.partyMemberName(1), "里德");
+      assert.equal(sandbox.Window_Base.prototype.convertEscapeCharacters("\\N[34]"), "比基尼女仆装");
+      assert.equal(sandbox.Window_Base.prototype.convertEscapeCharacters("\\V[5]"), "\x1bC[1]猫耳女仆装\x1bC[0]");
+      assert.equal(sandbox.Game_Message.prototype.add("  薬草  "), "  草药  ");
+      assert.equal(sandbox.Bitmap.prototype.drawText("残り12日"), "剩余12天");
+      const pixiTxt = new sandbox.PIXI.Text();
+      pixiTxt.text = "薬草";
+      assert.equal(pixiTxt.text, "草药");
+      assert.ok(pixiTxt.style.fontFamily.includes("Microsoft YaHei"));
+      // Deferred PIXI.Text + paused Window_Message + standalone Bitmap live redraw
+      const deferredPixi = new sandbox.PIXI.Text();
+      deferredPixi.text = "遅れて届く文字";
+      assert.equal(deferredPixi.text, "遅れて届く文字");
+      const drawnLog = [];
+      const standaloneBmp = Object.create(sandbox.Bitmap.prototype);
+      standaloneBmp.width = 300;
+      standaloneBmp.clearRect = () => {};
+      standaloneBmp.drawText = function (t, x, y, mw, lh, al) {
+        drawnLog.push(t);
+        return sandbox.Bitmap.prototype.drawText.call(this, t, x, y, mw, lh, al);
+      };
+      standaloneBmp.drawText("HUD未訳", 0, 0, 200, 24);
+      const msgWin = {
+        visible: true,
+        openness: 255,
+        pause: true,
+        _textState: null,
+        _showFast: false,
+        _waitCount: 0,
+        _rendered: "",
+        contents: { clear: () => { msgWin._rendered = ""; } },
+        resetFontSettings: () => {},
+        createTextState: (t) => ({ index: 0, text: t, buffer: "", x: 0, y: 0, left: 0, height: 0 }),
+        newPage: (ts) => { msgWin.contents.clear(); msgWin._textState = ts; },
+        processCharacter: (ts) => { ts.buffer += ts.text.charAt(ts.index++); },
+        flushTextState: (ts) => { msgWin._rendered += ts.buffer; ts.buffer = ""; },
+      };
+      sandbox.SceneManager._scene = { _windowLayer: { children: [msgWin] }, _messageWindow: msgWin };
+      sandbox.Game_Message.prototype.clear();
+      sandbox.Game_Message.prototype.add("ユーリは廊下で突然脱ぎだした");
+      await rpc(210, "translation.setEntries", {
+        entries: {
+          "遅れて届く文字": "延迟到达的文字",
+          "HUD未訳": "HUD已翻译",
+          "ユーリは廊下で突然脱ぎだした": "尤里在走廊突然开始脱衣服",
+        },
+        replace: false,
+      });
+      assert.equal(deferredPixi.text, "延迟到达的文字");
+      assert.ok(drawnLog.includes("HUD已翻译"));
+      assert.equal(msgWin._rendered, "尤里在走廊突然开始脱衣服");
+      assert.equal(msgWin.pause, true);
+      assert.equal(msgWin._textState, null);
+      sandbox.SceneManager._scene = null;
+      assert.equal(sandbox.Bitmap.prototype.drawText("未知のテキスト"), "未知のテキスト");
+      assert.ok(sandbox.Game_System.prototype.mainFontFace().includes("Microsoft YaHei"));
+      assert.ok(sandbox.Window_Base.prototype.standardFontFace().includes("Microsoft YaHei"));
+      const bmpInst = Object.create(sandbox.Bitmap.prototype);
+      assert.ok(bmpInst._makeFontNameText().includes("Microsoft YaHei"));
+      assert.equal(bmpInst.fontFace, "GameFont");
+      await rpc(201, "translation.configure", { enabled: false });
+      assert.equal(sandbox.Game_System.prototype.mainFontFace(), "rmmz-mainfont, GameFont");
+      assert.equal(sandbox.Window_Base.prototype.standardFontFace(), "GameFont");
+      assert.equal(bmpInst._makeFontNameText(), "28px GameFont");
+      await rpc(202, "translation.configure", { enabled: true });
+      const polled = await rpc(22, "translation.pollCaptured", { limit: 50 });
+      assert.ok(polled.result.items.some((it) => it.original === "未知のテキスト"));
+      const extracted = await rpc(23, "translation.extractRuntime");
+      assert.ok(extracted.result.items.some((it) => it.original === "Potion"));
+      assert.ok(extracted.result.items.some((it) => it.original === "冒険に出よう"));
+      assert.ok(extracted.result.items.some((it) => it.original === "村へようこそ"));
+      assert.ok(extracted.result.items.some((it) => it.original === "はい"));
+      assert.ok(extracted.result.items.some((it) => it.original === "秘密のポーション"));
+      assert.ok(extracted.result.items.some((it) => it.original === "体力ゲージ"));
+      assert.ok(extracted.result.items.some((it) => it.original === "スタミナ"));
+      assert.ok(extracted.result.items.some((it) => it.original === "クエスト"));
+      assert.ok(extracted.result.items.some((it) => it.original === "スクリプト文字"));
+
+      // Title screen regression: $dataMap is null
+      sandbox.$dataMap = null;
+      const ovTitle = await rpc(24, "state.overview");
+      assert.equal(ovTitle.result.mapName, "");
+      const mapTitle = await rpc(25, "map.info");
+      assert.equal(mapTitle.result.mapName, "");
+      const snapTitle = await rpc(26, "data.snapshot");
+      assert.equal(snapTitle.result.mapName, "");
+
+      // Window title capture, translation, and restore on disable
+      sandbox.document = { title: "DemoRPGTitle" };
+      sandbox.$dataSystem = { gameTitle: "DemoRPGTitle" };
+      await rpc(27, "translation.configure", { enabled: true, captureUntranslated: true });
+      await rpc(28, "translation.setEntries", { entries: { "DemoRPGTitle": "演示RPG标题" }, replace: false });
+      assert.equal(sandbox.document.title, "演示RPG标题");
+      await rpc(29, "translation.configure", { enabled: false });
+      assert.equal(sandbox.document.title, "DemoRPGTitle");
+      await rpc(30, "translation.configure", { enabled: true, captureUntranslated: true });
+
+      console.log("mvmz-agent E2E test passed (30/30 RPCs + frame lock + RM parity + translation + title guard verified)");
       transport.close();
       server.close();
     })().catch((err) => {

@@ -6,10 +6,13 @@ import {
   Sliders,
   Languages,
   Settings,
+  Monitor,
+  Sun,
+  Moon,
   X,
 } from "lucide-vue-next";
 import appIcon from "./assets/app-icon.png";
-import { useAppStore, type NavTab } from "./stores/app";
+import { useAppStore, type NavTab, type ThemeMode } from "./stores/app";
 import type { SupportedLocale } from "./i18n";
 import LibraryView from "./views/LibraryView.vue";
 import SessionView from "./views/SessionView.vue";
@@ -29,6 +32,7 @@ watch(
 
 onMounted(() => {
   document.title = t("app.name");
+  store.initTheme();
   void store.bootstrap();
 });
 
@@ -43,6 +47,12 @@ const locales: { code: SupportedLocale; label: string }[] = [
   { code: "zh-CN", label: "中文" },
   { code: "en", label: "EN" },
   { code: "ja", label: "日本語" },
+];
+
+const themeOptions: { id: ThemeMode; labelKey: string; icon: unknown }[] = [
+  { id: "system", labelKey: "settings.themeSystem", icon: Monitor },
+  { id: "light", labelKey: "settings.themeLight", icon: Sun },
+  { id: "dark", labelKey: "settings.themeDark", icon: Moon },
 ];
 </script>
 
@@ -61,7 +71,7 @@ const locales: { code: SupportedLocale; label: string }[] = [
             {{ t("app.name") }}
           </div>
           <div class="text-[11px] text-slate-400">
-            v{{ store.appInfo?.version ?? "0.2.0" }} · GPL-3.0
+            v{{ store.appInfo?.version ?? "0.2.5" }} · GPL-3.0
           </div>
         </div>
       </div>
@@ -84,7 +94,28 @@ const locales: { code: SupportedLocale; label: string }[] = [
         </button>
       </nav>
 
-      <div class="border-t border-slate-800/80 p-3 text-xs text-slate-400">
+      <div class="border-t border-slate-800/80 p-3 space-y-2.5 text-xs text-slate-400">
+        <div class="flex items-center justify-between gap-2">
+          <span class="truncate text-[11px] font-medium text-slate-400">{{ t("settings.themeShort") }}</span>
+          <div class="flex items-center gap-0.5 rounded-lg bg-slate-950/80 p-0.5 ring-1 ring-slate-800">
+            <button
+              v-for="opt in themeOptions"
+              :key="opt.id"
+              type="button"
+              :title="t(opt.labelKey)"
+              :aria-label="t(opt.labelKey)"
+              class="rounded-md p-1.5 transition-colors"
+              :class="
+                store.themeMode === opt.id
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'
+              "
+              @click="store.setThemeMode(opt.id)"
+            >
+              <component :is="opt.icon" class="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
         <div class="flex items-center gap-2">
           <span
             class="h-2 w-2 rounded-full"

@@ -1,1 +1,119 @@
 @import "tailwindcss";
+
+/*
+ * Palette inspired by app-icon.png:
+ * - Deep starry night indigo & midnight navy (#0B1022 / #131A33)
+ * - Periwinkle & cosmic violet (#5C52E0 / #8C84FF / #B5B2FF)
+ * - Starlight gold & amber highlights (#F5B938 / #FFD87A)
+ */
+:root,
+html.dark {
+  --color-slate-950: #0b1022;
+  --color-slate-900: #131a33;
+  --color-slate-800: #222b4d;
+  --color-slate-700: #333e68;
+  --color-slate-600: #4c5887;
+  --color-slate-500: #7784b0;
+  --color-slate-400: #9faad1;
+  --color-slate-300: #c8d1ee;
+  --color-slate-200: #e3e9fa;
+  --color-slate-100: #f4f6ff;
+
+  --color-indigo-300: #b5b2ff;
+  --color-indigo-400: #8c84ff;
+  --color-indigo-500: #6f62f2;
+  --color-indigo-600: #5c52e0;
+
+  --color-amber-300: #ffd87a;
+  --color-amber-400: #f5b938;
+}
+
+html.light {
+  --color-slate-950: #f5f3fc;
+  --color-slate-900: #ffffff;
+  --color-slate-800: #e4dff4;
+  --color-slate-700: #cfc6ea;
+  --color-slate-600: #aea2d4;
+  --color-slate-500: #756b96;
+  --color-slate-400: #594f7a;
+  --color-slate-300: #3c335c;
+  --color-slate-200: #261f42;
+  --color-slate-100: #17122e;
+
+  --color-indigo-300: #5144c9;
+  --color-indigo-400: #5f52db;
+  --color-indigo-500: #695ae5;
+  --color-indigo-600: #5b4dd6;
+
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-rose-200: #9f1239;
+  --color-rose-300: #be123c;
+  --color-rose-400: #e11d48;
+  --color-cyan-300: #0e7490;
+  --color-cyan-400: #0891b2;
+  --color-sky-300: #0369a1;
+  --color-sky-400: #0284c7;
+  --color-violet-300: #6d28d9;
+  --color-violet-400: #7c3aed;
+}
+
+html.light .text-white {
+  color: #17122e;
+}
+
+html.light .hover\:text-white:hover {
+  color: #17122e;
+}
+
+html.light .text-white[class*="bg-indigo-600"]:not([class*="bg-indigo-600/2"]):not([class*="bg-indigo-600/1"]),
+html.light .text-white[class*="bg-indigo-500"]:not([class*="bg-indigo-500/1"]):not([class*="bg-indigo-500/2"]),
+html.light .text-white[class*="bg-emerald-600"],
+html.light .text-white[class*="bg-emerald-700"],
+html.light .text-white[class*="bg-amber-600"],
+html.light .text-white[class*="bg-amber-700"],
+html.light .text-white[class*="bg-rose-600"],
+html.light .text-white[class*="bg-rose-700"],
+html.light .text-white[class*="bg-rose-800"],
+html.light .text-white[class*="bg-violet-600"],
+html.light .text-white[class*="bg-sky-600"],
+html.light .text-white[class*="bg-cyan-600"],
+html.light .text-white[class*="bg-purple-600"],
+html.light .hover\:text-white[class*="bg-indigo-600"]:hover,
+html.light .hover\:text-white[class*="bg-rose-600"]:hover,
+html.light .hover\:text-white[class*="bg-emerald-600"]:hover {
+  color: #ffffff;
+}
+
+html.light .rounded-xl.border {
+  box-shadow: 0 1px 3px rgba(34, 24, 72, 0.06), 0 1px 2px rgba(34, 24, 72, 0.03);
+}
+
+.atelier-about-banner {
+  background: linear-gradient(135deg, rgba(92, 82, 224, 0.16) 0%, rgba(138, 86, 226, 0.1) 55%, rgba(245, 185, 56, 0.12) 100%);
+}
+
+html.light .atelier-about-banner {
+  background: linear-gradient(135deg, rgba(91, 77, 214, 0.1) 0%, rgba(138, 86, 226, 0.07) 55%, rgba(245, 185, 56, 0.12) 100%);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(119, 132, 176, 0.35);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(119, 132, 176, 0.55);
+}

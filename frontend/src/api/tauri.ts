@@ -34,6 +34,8 @@ export interface DetectionWarning {
   message: string;
 }
 
+export type TranslationLaunchMode = "original" | "local" | "local-plus-ai";
+
 export interface GameConfig {
   launchMode: LaunchMode;
   engineOverride: string | null;
@@ -43,6 +45,7 @@ export interface GameConfig {
   wolfRuntimeVersion: string | null;
   localeMode?: LocaleMode;
   localeEmulatorPath?: string | null;
+  translationLaunchMode?: TranslationLaunchMode;
 }
 
 export interface GameEntry {
@@ -258,13 +261,20 @@ export interface WolfSignatureFile {
   peTimestamp?: string;
 }
 
+export const TRANSLATION_DISABLED_ENGINES = new Set<string>(["wolf-rpg", "krkr"]);
+
+export function isTranslationSupportedEngine(engineId?: string | null): boolean {
+  if (!engineId) return true;
+  return !TRANSLATION_DISABLED_ENGINES.has(engineId);
+}
+
 function isTauriEnv(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriEnv()) {
-    return { name: "Gemikami Atelier", version: "0.2.0-preview", license: "GPL-3.0-only", arch: "browser" };
+    return { name: "Gemikami Atelier", version: "0.2.5-preview", license: "GPL-3.0-only", arch: "browser" };
   }
   return invoke<AppInfo>("get_app_info");
 }
@@ -355,6 +365,11 @@ export async function disconnectSession(sessionId: string): Promise<boolean> {
   return invoke<boolean>("disconnect_session", { sessionId });
 }
 
+export async function disconnectAllSessions(): Promise<number> {
+  if (!isTauriEnv()) return 0;
+  return invoke<number>("disconnect_all_sessions");
+}
+
 export async function rpcCall<T = unknown>(sessionId: string, method: string, params: Record<string, unknown>): Promise<T> {
   if (!isTauriEnv()) throw new Error("RPC calls require Tauri desktop host.");
   try {
@@ -383,6 +398,14 @@ export async function getLogsDir(): Promise<string> {
 export async function openLogsDir(): Promise<void> {
   if (!isTauriEnv()) return;
   return invoke<void>("open_logs_dir");
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauriEnv()) {
+    window.open(url, "_blank", "noopener,noreferrer");
+    return;
+  }
+  await invoke<void>("open_external_url", { url });
 }
 
 export async function exportDebugLogs(): Promise<string> {
@@ -516,4 +539,489 @@ export async function saveLockPreset(gameId: string, rules: LockRule[]): Promise
 export async function loadLockPreset(gameId: string): Promise<LockRule[]> {
   if (!isTauriEnv()) return [];
   return invoke<LockRule[]>("load_lock_preset", { gameId });
+}
+
+// ---------- AI Translation & Providers ----------
+
+export type AiProtocol = "openai-compatible" | "gemini-native" | "anthropic-native";
+
+export interface AiProviderPreset {
+  presetId: string;
+  name: string;
+  protocol: AiProtocol;
+  defaultBaseUrl: string;
+  defaultModel: string;
+  requiresApiKey: boolean;
+  isLocal: boolean;
+  docHint: string;
+}
+
+export interface PromptPreset {
+  id: string;
+  name: string;
+  description: string;
+  systemPrompt: string;
+}
+
+export interface AiProviderPublic {
+  id: string;
+  name: string;
+  presetId: string | null;
+  protocol: AiProtocol;
+  baseUrl: string;
+  hasApiKey: boolean;
+  apiKeyMasked: string;
+  model: string;
+  customHeaders: Record<string, string>;
+  proxyUrl: string | null;
+  temperature: number;
+  maxTokens: number | null;
+  timeoutSecs: number;
+  batchSize: number;
+  concurrency: number;
+  isCustom: boolean;
+}
+
+export interface SaveAiProviderInput {
+  id?: string | null;
+  name: string;
+  presetId?: string | null;
+  protocol: AiProtocol;
+  baseUrl: string;
+  apiKey?: string | null;
+  model: string;
+  customHeaders: Record<string, string>;
+  proxyUrl?: string | null;
+  temperature: number;
+  maxTokens?: number | null;
+  timeoutSecs: number;
+  batchSize: number;
+  concurrency: number;
+  isCustom: boolean;
+}
+
+export interface AiProviderSettingsPublic {
+  activeProviderId: string | null;
+  providers: AiProviderPublic[];
+  defaultSourceLang: string;
+  defaultTargetLang: string;
+  promptPreset: string;
+  customSystemPrompt: string;
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  latencyMs: number;
+  sampleOutput: string | null;
+  error: string | null;
+}
+
+export type TranslationStatus = "untranslated" | "machine" | "reviewed";
+
+export interface TranslationEntry {
+  original: string;
+  translated: string;
+  context: string;
+  status: TranslationStatus;
+  locked: boolean;
+  warning: string | null;
+  updatedAt: number;
+}
+
+export interface TranslationProjectSummary {
+  projectId: string;
+  title: string;
+  total: number;
+  translated: number;
+  untranslated: number;
+  reviewed: number;
+  warnings: number;
+  termCount: number;
+  updatedAt: number;
+}
+
+export interface TranslationEntriesPage {
+  summary: TranslationProjectSummary;
+  sourceLang: string;
+  targetLang: string;
+  termGlossary: Record<string, string>;
+  totalMatched: number;
+  entries: TranslationEntry[];
+}
+
+export type ExportFormat = "manual-trans-json" | "project-json" | "csv" | "txt-lines" | "txt-bilingual";
+export type ImportFormat = "auto" | ExportFormat;
+export type ImportMergeMode = "fill-untranslated" | "overwrite-unlocked" | "overwrite-all";
+
+export interface ImportReport {
+  detectedFormat: string;
+  totalInFile: number;
+  updated: number;
+  added: number;
+  skippedLocked: number;
+  skippedExisting: number;
+}
+
+export interface ExtractReport {
+  staticFound: number;
+  runtimeFound: number;
+  added: number;
+  totalEntries: number;
+  note: string | null;
+}
+
+export type BatchScope = "untranslated-only" | "all-unlocked" | "selected";
+
+export interface BatchJobStatus {
+  projectId: string;
+  running: boolean;
+  total: number;
+  completed: number;
+  failed: number;
+  lastError: string | null;
+}
+
+export type RealtimeMode = "off" | "local-only" | "local-plus-ai";
+
+export interface RealtimeTranslationStatus {
+  sessionId: string;
+  projectId: string;
+  mode: RealtimeMode;
+  providerId: string | null;
+  dictSize: number;
+  hitCount: number;
+  missCount: number;
+  capturedCount: number;
+  aiTranslatedCount: number;
+  lastError: string | null;
+}
+
+export async function listAiProviderPresets(): Promise<AiProviderPreset[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<AiProviderPreset[]>("list_ai_provider_presets");
+}
+
+export async function listPromptPresets(): Promise<PromptPreset[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<PromptPreset[]>("list_prompt_presets");
+}
+
+export async function getAiProviderSettings(): Promise<AiProviderSettingsPublic> {
+  if (!isTauriEnv()) {
+    return {
+      activeProviderId: null,
+      providers: [],
+      defaultSourceLang: "ja",
+      defaultTargetLang: "zh-CN",
+      promptPreset: "rpg",
+      customSystemPrompt: "",
+    };
+  }
+  return invoke<AiProviderSettingsPublic>("get_ai_provider_settings");
+}
+
+export async function saveAiProvider(input: SaveAiProviderInput): Promise<AiProviderSettingsPublic> {
+  return invoke<AiProviderSettingsPublic>("save_ai_provider", { input });
+}
+
+export async function deleteAiProvider(id: string): Promise<AiProviderSettingsPublic> {
+  return invoke<AiProviderSettingsPublic>("delete_ai_provider", { id });
+}
+
+export async function setActiveAiProvider(id: string | null): Promise<AiProviderSettingsPublic> {
+  return invoke<AiProviderSettingsPublic>("set_active_ai_provider", { id });
+}
+
+export async function saveAiGlobalPrefs(
+  defaultSourceLang: string,
+  defaultTargetLang: string,
+  promptPreset: string,
+  customSystemPrompt: string
+): Promise<AiProviderSettingsPublic> {
+  return invoke<AiProviderSettingsPublic>("save_ai_global_prefs", {
+    defaultSourceLang,
+    defaultTargetLang,
+    promptPreset,
+    customSystemPrompt,
+  });
+}
+
+export async function testAiProvider(providerId: string): Promise<ProviderTestResult> {
+  return invoke<ProviderTestResult>("test_ai_provider", { providerId });
+}
+
+export async function fetchAiProviderModels(providerId: string): Promise<string[]> {
+  return invoke<string[]>("fetch_ai_provider_models", { providerId });
+}
+
+export async function listTranslationProjects(): Promise<TranslationProjectSummary[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<TranslationProjectSummary[]>("list_translation_projects");
+}
+
+export async function deleteTranslationProject(projectId: string): Promise<boolean> {
+  return invoke<boolean>("delete_translation_project", { projectId });
+}
+
+export interface TranslationProjectUpdatedPayload {
+  projectId: string;
+  added: number;
+  updated: number;
+  totalEntries: number;
+}
+
+export async function queryTranslationEntries(
+  projectId: string,
+  title: string,
+  query: string,
+  statusFilter: string,
+  offset: number,
+  limit: number,
+  sortBy: "default" | "recent" = "default"
+): Promise<TranslationEntriesPage> {
+  return invoke<TranslationEntriesPage>("query_translation_entries", {
+    projectId,
+    title,
+    query,
+    statusFilter,
+    offset,
+    limit,
+    sortBy,
+  });
+}
+
+export async function extractGameText(
+  projectId: string,
+  title: string,
+  gameDir: string | null,
+  engineId: string | null,
+  sessionId: string | null
+): Promise<ExtractReport> {
+  return invoke<ExtractReport>("extract_game_text", {
+    projectId,
+    title,
+    gameDir,
+    engineId,
+    sessionId,
+  });
+}
+
+export interface ClearProjectEntriesReport {
+  cleared: number;
+  keptLocked: number;
+  totalEntries: number;
+}
+
+export async function clearTranslationProjectEntries(
+  projectId: string,
+  title: string
+): Promise<ClearProjectEntriesReport> {
+  return invoke<ClearProjectEntriesReport>("clear_translation_project_entries", {
+    projectId,
+    title,
+  });
+}
+
+export async function upsertTranslationEntry(
+  projectId: string,
+  title: string,
+  original: string,
+  translated: string,
+  context: string | null = null,
+  locked: boolean | null = null,
+  status: TranslationStatus | null = null
+): Promise<TranslationEntry> {
+  return invoke<TranslationEntry>("upsert_translation_entry", {
+    projectId,
+    title,
+    original,
+    translated,
+    context,
+    locked,
+    status,
+  });
+}
+
+export async function deleteTranslationEntries(
+  projectId: string,
+  title: string,
+  originals: string[]
+): Promise<number> {
+  return invoke<number>("delete_translation_entries", { projectId, title, originals });
+}
+
+export async function saveTermGlossary(
+  projectId: string,
+  title: string,
+  termGlossary: Record<string, string>
+): Promise<TranslationProjectSummary> {
+  return invoke<TranslationProjectSummary>("save_term_glossary", {
+    projectId,
+    title,
+    termGlossary,
+  });
+}
+
+export async function translateSingleEntry(
+  projectId: string,
+  title: string,
+  original: string,
+  providerId: string | null = null
+): Promise<TranslationEntry> {
+  return invoke<TranslationEntry>("translate_single_entry", {
+    projectId,
+    title,
+    original,
+    providerId,
+  });
+}
+
+export async function getProjectDictionary(
+  projectId: string,
+  title: string
+): Promise<Record<string, string>> {
+  return invoke<Record<string, string>>("get_project_dictionary", { projectId, title });
+}
+
+export async function exportTranslationFile(
+  projectId: string,
+  title: string,
+  filePath: string,
+  format: ExportFormat,
+  onlyTranslated: boolean
+): Promise<string> {
+  return invoke<string>("export_translation_file", {
+    projectId,
+    title,
+    filePath,
+    format,
+    onlyTranslated,
+  });
+}
+
+export async function exportTranslationRaw(
+  projectId: string,
+  title: string,
+  format: ExportFormat,
+  onlyTranslated: boolean
+): Promise<string> {
+  return invoke<string>("export_translation_raw", {
+    projectId,
+    title,
+    format,
+    onlyTranslated,
+  });
+}
+
+export async function importTranslationFile(
+  projectId: string,
+  title: string,
+  filePath: string,
+  format: ImportFormat,
+  mergeMode: ImportMergeMode,
+  addMissing: boolean
+): Promise<ImportReport> {
+  return invoke<ImportReport>("import_translation_file", {
+    projectId,
+    title,
+    filePath,
+    format,
+    mergeMode,
+    addMissing,
+  });
+}
+
+export async function importTranslationRaw(
+  projectId: string,
+  title: string,
+  rawText: string,
+  format: ImportFormat,
+  mergeMode: ImportMergeMode,
+  addMissing: boolean
+): Promise<ImportReport> {
+  return invoke<ImportReport>("import_translation_raw", {
+    projectId,
+    title,
+    rawText,
+    format,
+    mergeMode,
+    addMissing,
+  });
+}
+
+export async function pickOpenTranslationFile(): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<string | null>("pick_open_translation_file");
+}
+
+export async function pickSaveTranslationFile(
+  defaultName: string,
+  defaultExt: string
+): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<string | null>("pick_save_translation_file", { defaultName, defaultExt });
+}
+
+export async function startBatchTranslation(
+  projectId: string,
+  title: string,
+  providerId: string | null,
+  scope: BatchScope,
+  selectedOriginals: string[] = []
+): Promise<BatchJobStatus> {
+  return invoke<BatchJobStatus>("start_batch_translation", {
+    projectId,
+    title,
+    providerId,
+    scope,
+    selectedOriginals,
+  });
+}
+
+export async function cancelBatchTranslation(projectId: string): Promise<boolean> {
+  return invoke<boolean>("cancel_batch_translation", { projectId });
+}
+
+export async function getBatchTranslationStatus(projectId: string): Promise<BatchJobStatus | null> {
+  return invoke<BatchJobStatus | null>("get_batch_translation_status", { projectId });
+}
+
+export async function setSessionTranslation(
+  sessionId: string,
+  projectId: string,
+  title: string,
+  mode: RealtimeMode,
+  providerId: string | null
+): Promise<RealtimeTranslationStatus> {
+  return invoke<RealtimeTranslationStatus>("set_session_translation", {
+    sessionId,
+    projectId,
+    title,
+    mode,
+    providerId,
+  });
+}
+
+export async function getSessionTranslationStatus(
+  sessionId: string
+): Promise<RealtimeTranslationStatus | null> {
+  return invoke<RealtimeTranslationStatus | null>("get_session_translation_status", { sessionId });
+}
+
+export async function syncSessionTranslationDict(
+  sessionId: string,
+  projectId: string,
+  title: string
+): Promise<number> {
+  return invoke<number>("sync_session_translation_dict", { sessionId, projectId, title });
+}
+
+export async function getFullExternalGlossary(): Promise<Record<string, string>> {
+  if (!isTauriEnv()) return {};
+  return invoke<Record<string, string>>("get_full_external_glossary");
+}
+
+export async function applyGlossaryToRunningGames(): Promise<number> {
+  if (!isTauriEnv()) return 0;
+  return invoke<number>("apply_glossary_to_running_games");
 }

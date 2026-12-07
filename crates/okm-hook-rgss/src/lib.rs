@@ -46,6 +46,61 @@ extern "system" {
 extern "system" {
     fn FindWindowW(class_name: *const u16, window_name: *const u16) -> *mut c_void;
     fn GetWindowThreadProcessId(hwnd: *mut c_void, process_id: *mut u32) -> u32;
+    fn EnumWindows(lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32, lparam: isize) -> i32;
+    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    fn SetWindowTextW(hwnd: *mut c_void, lp_string: *const u16) -> i32;
+}
+
+extern "system" {
+    fn GetCurrentProcessId() -> u32;
+}
+
+unsafe extern "system" fn enum_rgss_hwnd_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+    if IsWindowVisible(hwnd) == 0 {
+        return 1;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    let out_ptr = lparam as *mut (u32, *mut c_void);
+    if !out_ptr.is_null() && pid == (*out_ptr).0 {
+        (*out_ptr).1 = hwnd;
+        return 0;
+    }
+    1
+}
+
+/// Win32API-callable window title setter for RGSS1/2/3.
+#[no_mangle]
+pub unsafe extern "system" fn okm_rgss_set_title_win32(title_ptr: *const u8, title_len: u32) -> i32 {
+    if title_ptr.is_null() || title_len == 0 || title_len > 4096 {
+        return 0;
+    }
+    let slice = std::slice::from_raw_parts(title_ptr, title_len as usize);
+    let title = String::from_utf8_lossy(slice);
+    let wide = to_wide_null(&title);
+    let cur_pid = GetCurrentProcessId();
+    let cls = to_wide_null("RGSS Player");
+    let mut hwnd = FindWindowW(cls.as_ptr(), std::ptr::null());
+    if !hwnd.is_null() {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != cur_pid {
+            hwnd = std::ptr::null_mut();
+        }
+    }
+    if hwnd.is_null() {
+        let mut ctx: (u32, *mut c_void) = (cur_pid, std::ptr::null_mut());
+        EnumWindows(enum_rgss_hwnd_cb, &mut ctx as *mut _ as isize);
+        hwnd = ctx.1;
+    }
+    if hwnd.is_null() {
+        return 0;
+    }
+    if SetWindowTextW(hwnd, wide.as_ptr()) != 0 {
+        1
+    } else {
+        0
+    }
 }
 
 fn shared_queue() -> &'static Arc<MainThreadQueue> {
@@ -221,6 +276,7 @@ unsafe fn tick_main_thread() {
                 task.task_id, esc_m, hex_p
             );
             if let Err(e) = binding.eval_on_main_thread(&code) {
+                append_early_hook_log(&format!("eval_on_main_thread failed for {}: {e}", task.method));
                 shared_queue().complete_task(task.task_id, Err((ERR_ENGINE_NOT_READY, e)));
             }
         }
@@ -408,7 +464,8 @@ fn bootstrap_worker() {
                 capability::SAVE_BACKUP,
                 capability::DEBUG_EVENTS,
                 capability::DATA_INSPECTOR,
-                capability::COMMON_EVENTS
+                capability::COMMON_EVENTS,
+                capability::TRANSLATION
             ]
         }),
     );
@@ -486,5 +543,36 @@ mod tests {
         assert!(vxace.contains("BattleManager.battle_end"));
         assert!(vxace.contains("parse_json"));
         assert!(vxace.contains("dispatch_hex"));
+        assert!(vxace.contains("force_encoding('UTF-8')"));
+        assert!(vxace.contains("rescue Exception => err"));
+        assert!(vxace.contains("Window_Base"));
+        assert!(vxace.contains("okm_orig_draw_text_ex"));
+        assert!(vxace.contains("pack('U')"));
+        assert!(vxace.contains("resolve_cjk_font"));
+        assert!(vxace.contains("0x5FAE"));
+        assert!(vxace.contains("ensure_bitmap_cjk_font"));
+        assert!(vxace.contains("okm_orig_text_size"));
+        assert!(vxace.contains("single_junk_char?"));
+        assert!(vxace.contains("@in_draw_text_ex).to_i <= 0"));
+        assert!(vxace.contains("okm_rgss_set_title_win32"));
+        assert!(vxace.contains("sync_window_title"));
+    }
+
+    #[test]
+    fn jp_locale_preserves_cjk_font_faces() {
+        let to_face = |bytes: &[u8]| -> [u8; 32] {
+            let mut arr = [0u8; 32];
+            let n = bytes.len().min(31);
+            arr[..n].copy_from_slice(&bytes[..n]);
+            arr
+        };
+        assert!(jp_locale::is_cjk_font_face(&to_face(b"Microsoft YaHei")));
+        assert!(jp_locale::is_cjk_font_face(&to_face(b"SimHei")));
+        assert!(jp_locale::is_cjk_font_face(&to_face("微软雅黑".as_bytes())));
+        assert!(jp_locale::is_cjk_font_face(&to_face(&[
+            0xCE, 0xA2, 0xC8, 0xED, 0xD1, 0xC5, 0xBA, 0xDA
+        ])));
+        assert!(!jp_locale::is_cjk_font_face(&to_face(b"VL Gothic")));
+        assert!(!jp_locale::is_cjk_font_face(&to_face(b"MS PGothic")));
     }
 }

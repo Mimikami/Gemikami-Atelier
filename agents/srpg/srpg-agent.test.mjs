@@ -195,4 +195,76 @@ const vmStatus = JSON.parse(vm.runInContext('__okmSrpgDispatch("srpg.status", "{
 assert.equal(vmStatus.ok, true);
 assert.equal(vmStatus.result.gold, 9999);
 
+// Runtime translation tests
+assert.ok(ready.capabilities.includes("translation.runtime"));
+callRpc("translation.configure", { enabled: true, captureUntranslated: true });
+callRpc("translation.setEntries", { entries: { "Iron Sword": "铁剑", "スタート": "开始", "タイトル": "标题" }, replace: true });
+const ext = callRpc("translation.extractRuntime");
+assert.ok(ext.items.some((it) => it.original === "Iron Sword"));
+
+// 1) All TextRenderer methods + lazy hook retry + getTextWidth no-capture + single-kana skip
+const drawn = [];
+globalThis.TextRenderer = {
+  drawRangeText(x, y, text) { drawn.push(["range", text]); },
+  drawTitleText(x, y, text) { drawn.push(["title", text]); },
+  drawScreenTopText(text) { drawn.push(["top", text]); },
+  getTextWidth(text) { drawn.push(["width", text]); return text.length * 10; },
+};
+const cfg2 = callRpc("translation.configure", { enabled: true, captureUntranslated: true });
+assert.ok(cfg2.hookedTargets.includes("TextRenderer.drawRangeText"));
+assert.ok(cfg2.hookedTargets.includes("TextRenderer.getTextWidth"));
+
+globalThis.TextRenderer.drawRangeText(0, 0, "スタート");
+globalThis.TextRenderer.drawTitleText(0, 0, "タイトル");
+globalThis.TextRenderer.drawScreenTopText("未知トップ");
+globalThis.TextRenderer.drawRangeText(0, 0, "の");
+globalThis.TextRenderer.drawRangeText(0, 0, "。");
+assert.equal(globalThis.TextRenderer.getTextWidth("スタート"), 20);
+assert.equal(globalThis.TextRenderer.getTextWidth("未収録幅"), 40);
+assert.deepEqual(drawn, [
+  ["range", "开始"],
+  ["title", "标题"],
+  ["top", "未知トップ"],
+  ["range", "の"],
+  ["range", "。"],
+  ["width", "开始"],
+  ["width", "未収録幅"],
+]);
+const polled1 = callRpc("translation.pollCaptured", { limit: 50 });
+const origs1 = polled1.items.map((x) => x.original);
+assert.ok(origs1.includes("未知トップ"));
+assert.ok(!origs1.includes("の"));
+assert.ok(!origs1.includes("。"));
+assert.ok(!origs1.includes("未収録幅"));
+
+// 2) Late MessageAnalyzer hook translates cleanly without double-replay
+const msgCalls = [];
+globalThis.MessageAnalyzer = {
+  setMessageAnalyzerText(text) { msgCalls.push(text); },
+};
+callRpc("translation.pollCaptured", { limit: 50 }); // triggers lazy hook installation
+globalThis.MessageAnalyzer.setMessageAnalyzerText("こんにちは、世界！");
+assert.deepEqual(msgCalls, ["こんにちは、世界！"]);
+callRpc("translation.setEntries", { entries: { "こんにちは、世界！": "你好，世界！" }, replace: false });
+assert.deepEqual(msgCalls, ["こんにちは、世界！"]);
+globalThis.MessageAnalyzer.setMessageAnalyzerText("こんにちは、世界！");
+assert.deepEqual(msgCalls, ["こんにちは、世界！", "你好，世界！"]);
+
+// 3) Window title capture, translation, and restore on disable
+globalThis.__okmOrigWindowTitle = "竜と獣が沈む水槽";
+callRpc("translation.configure", { enabled: true, captureUntranslated: true });
+assert.equal(globalThis.__okmSrpgDesiredTitle(), "竜と獣が沈む水槽");
+const titlePolled = callRpc("translation.pollCaptured", { limit: 50 });
+assert.ok(titlePolled.items.some((x) => x.original === "竜と獣が沈む水槽"));
+callRpc("translation.setEntries", { entries: { "竜と獣が沈む水槽": "龙与兽沉没的水槽" }, replace: false });
+assert.equal(globalThis.__okmSrpgDesiredTitle(), "龙与兽沉没的水槽");
+callRpc("translation.configure", { enabled: false });
+assert.equal(globalThis.__okmSrpgDesiredTitle(), "竜と獣が沈む水槽");
+callRpc("translation.configure", { enabled: true, captureUntranslated: true });
+
+// 4) Title screen (active === false) still extracts getBaseData()
+globalThis.root.getBaseScene = () => 0; // SceneType.TITLE
+const extTitle = callRpc("translation.extractRuntime");
+assert.ok(extTitle.items.some((it) => it.original === "Iron Sword"));
+
 console.log("srpg-agent.test.mjs: ALL TESTS PASSED");

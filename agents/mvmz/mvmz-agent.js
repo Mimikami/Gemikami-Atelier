@@ -40,6 +40,30 @@
   var expRate = 1;
   var fontSizeOffset = 0;
   var lastInBattle = false;
+  var UNIFIED_CJK_FONT = '"Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "SimHei", sans-serif';
+  var transState = {
+    enabled: false,
+    captureUntranslated: false,
+    maxCaptured: 2000,
+    unifyFont: true,
+    fontFace: UNIFIED_CJK_FONT,
+    dict: Object.create(null),
+    numTemplates: Object.create(null),
+    outputs: Object.create(null),
+    captured: [],
+    capturedSet: Object.create(null),
+    lastMessageRaw: "",
+    lastMessageAllRaw: "",
+    lastMessageLines: [],
+    lastSpeakerRaw: "",
+    pixiNodes: [],
+    pendingBitmaps: [],
+    origWindowTitle: "",
+    hitCount: 0,
+    missCount: 0,
+    hooksInstalled: false,
+    inHook: false,
+  };
   var hooksInstalled = {
     updateMain: false,
     canEncounter: false,
@@ -98,10 +122,16 @@
     } catch (_) {}
   }
 
-  function createWebSocketTransport(cfg, onMessage, onOpen) {
+  function createWebSocketTransport(cfg, onMessage, onOpen, onClose) {
     if (!cfg.wsUrl || typeof WebSocket === "undefined") return null;
     var ws = new WebSocket(cfg.wsUrl);
     var authed = false;
+    var closedNotified = false;
+    function fireClose() {
+      if (closedNotified) return;
+      closedNotified = true;
+      if (typeof onClose === "function") onClose();
+    }
     ws.addEventListener("open", function () {
       ws.send(
         JSON.stringify({
@@ -123,17 +153,19 @@
         onMessage(msg);
       } catch (_) {}
     });
+    ws.addEventListener("close", fireClose);
     return {
       send: function (obj) {
         if (ws.readyState === 1) ws.send(JSON.stringify(obj));
       },
       close: function () {
         ws.close();
+        fireClose();
       },
     };
   }
 
-  function createTransport(cfg, onMessage, onOpen) {
+  function createTransport(cfg, onMessage, onOpen, onClose) {
     var nodeRequire =
       typeof require === "function"
         ? require
@@ -148,6 +180,12 @@
         var pipeOpened = false;
         var fellBack = false;
         var fallbackTimer = null;
+        var pipeClosed = false;
+        function firePipeClose() {
+          if (pipeClosed || fellBack) return;
+          pipeClosed = true;
+          if (typeof onClose === "function") onClose();
+        }
         var sock = net.connect(cfg.pipeName, function () {
           pipeOpened = true;
           if (fallbackTimer && typeof clearTimeout === "function") {
@@ -163,7 +201,7 @@
               try {
                 sock.destroy();
               } catch (_) {}
-              wsFallback = createWebSocketTransport(cfg, onMessage, onOpen);
+              wsFallback = createWebSocketTransport(cfg, onMessage, onOpen, onClose);
             }
           }, 2000);
         }
@@ -183,8 +221,14 @@
         sock.on("error", function () {
           if (!pipeOpened && !fellBack && cfg.wsUrl) {
             fellBack = true;
-            wsFallback = createWebSocketTransport(cfg, onMessage, onOpen);
+            wsFallback = createWebSocketTransport(cfg, onMessage, onOpen, onClose);
           }
+        });
+        sock.on("end", function () {
+          if (pipeOpened) firePipeClose();
+        });
+        sock.on("close", function () {
+          if (pipeOpened) firePipeClose();
         });
         return {
           send: function (obj) {
@@ -200,7 +244,7 @@
             } catch (_) {
               if (!pipeOpened && !fellBack && cfg.wsUrl) {
                 fellBack = true;
-                wsFallback = createWebSocketTransport(cfg, onMessage, onOpen);
+                wsFallback = createWebSocketTransport(cfg, onMessage, onOpen, onClose);
                 if (wsFallback) wsFallback.send(obj);
               }
             }
@@ -211,12 +255,13 @@
               return;
             }
             sock.end();
+            firePipeClose();
           },
         };
       } catch (_) {}
     }
 
-    return createWebSocketTransport(cfg, onMessage, onOpen);
+    return createWebSocketTransport(cfg, onMessage, onOpen, onClose);
   }
 
   function clampValue(current, rule) {
@@ -488,6 +533,813 @@
     }
   }
 
+  function hasCjkOrKana(s) {
+    return /[\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/.test(s);
+  }
+
+  function isSafeCodeString(raw) {
+    if (typeof raw !== "string") return false;
+    var t = raw.replace(/^\s+|\s+$/g, "");
+    if (!t || /^\d+$/.test(t) || t.length > 2000 || !hasCjkOrKana(t)) return false;
+    var low = t.toLowerCase();
+    if (
+      /^(https?:\/\/|file:\/\/|data:|chrome-extension:\/\/|@(param|desc|text|default|type|command|arg|plugindesc|help))/.test(low) ||
+      /\.(png|jpg|jpeg|webp|gif|bmp|ogg|m4a|wav|mp3|mp4|webm|json|js|css|html|ttf|otf|woff2?|svg|rpgmvp|rpgmvo)$/i.test(low) ||
+      low.indexOf("/*") !== -1 ||
+      low.indexOf("*/") !== -1 ||
+      low.indexOf("function(") !== -1 ||
+      low.indexOf("function (") !== -1 ||
+      low.indexOf("=>") !== -1 ||
+      low.indexOf("===") !== -1 ||
+      low.indexOf("!==") !== -1 ||
+      low.indexOf("console.") !== -1 ||
+      low.indexOf("return ") !== -1 ||
+      low.indexOf("module.exports") !== -1
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  var TECH_JSON_KEYS = {
+    file: 1, filename: 1, image: 1, img: 1, picture: 1, pic: 1, icon: 1, se: 1, bgm: 1, bgs: 1, me: 1,
+    audio: 1, sound: 1, voice: 1, font: 1, color: 1, rgba: 1, script: 1, eval: 1, code: 1, formula: 1,
+    regex: 1, pattern: 1, "switch": 1, variable: 1, key: 1, id: 1, tag: 1, path: 1, url: 1, dir: 1,
+    folder: 1, plugin: 1, command: 1, symbol: 1, align: 1, blend: 1, opacity: 1, x: 1, y: 1,
+    width: 1, height: 1, tone: 1, shader: 1,
+  };
+
+  function isTechJsonKey(k) {
+    return typeof k === "string" && Boolean(TECH_JSON_KEYS[k.replace(/^\s+|\s+$/g, "").toLowerCase()]);
+  }
+
+  function stripJsComments(src) {
+    var out = "";
+    var i = 0;
+    var quote = null;
+    while (i < src.length) {
+      var ch = src.charAt(i);
+      if (quote) {
+        out += ch;
+        if (ch === "\\" && i + 1 < src.length) {
+          out += src.charAt(i + 1);
+          i += 2;
+          continue;
+        }
+        if (ch === quote) quote = null;
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        quote = ch;
+        out += ch;
+        i++;
+        continue;
+      }
+      if (ch === "/" && i + 1 < src.length) {
+        var nx = src.charAt(i + 1);
+        if (nx === "/") {
+          i += 2;
+          while (i < src.length && src.charAt(i) !== "\n") i++;
+          continue;
+        }
+        if (nx === "*") {
+          i += 2;
+          while (i + 1 < src.length && !(src.charAt(i) === "*" && src.charAt(i + 1) === "/")) i++;
+          i = Math.min(src.length, i + 2);
+          out += " ";
+          continue;
+        }
+      }
+      out += ch;
+      i++;
+    }
+    return out;
+  }
+
+  function extractJsLiterals(src, ctx, pushExt) {
+    if (typeof src !== "string" || !src) return;
+    var clean = stripJsComments(src);
+    var i = 0;
+    while (i < clean.length) {
+      var q = clean.charAt(i);
+      if (q === '"' || q === "'" || q === "`") {
+        i++;
+        var s = "";
+        var hasTpl = false;
+        var closed = false;
+        while (i < clean.length) {
+          var c = clean.charAt(i);
+          if (c === "\\" && i + 1 < clean.length) {
+            var esc = clean.charAt(i + 1);
+            if (esc === "n") s += "\n";
+            else if (esc === "r") s += "\r";
+            else if (esc === "t") s += "\t";
+            else s += esc;
+            i += 2;
+            continue;
+          }
+          if (q === "`" && c === "$" && i + 1 < clean.length && clean.charAt(i + 1) === "{") {
+            hasTpl = true;
+          }
+          if (c === q) {
+            closed = true;
+            i++;
+            break;
+          }
+          if ((q === '"' || q === "'") && (c === "\n" || c === "\r")) break;
+          s += c;
+          i++;
+        }
+        if (closed && !hasTpl && isSafeCodeString(s)) pushExt(s, ctx);
+      } else {
+        i++;
+      }
+    }
+  }
+
+  function extractNoteValues(note, ctx, pushExt) {
+    if (typeof note !== "string" || !note) return;
+    var re = /<[^:<>]+:([^<>]+)>/g;
+    var m;
+    while ((m = re.exec(note)) !== null) {
+      var v = String(m[1] || "").replace(/^\s+|\s+$/g, "");
+      if (isSafeCodeString(v)) pushExt(v, ctx);
+    }
+  }
+
+  function extractJsonRecursive(val, keyHint, ctx, depth, pushExt) {
+    if (depth > 8 || val === null || val === undefined) return;
+    if (typeof val === "string") {
+      var t = val.replace(/^\s+|\s+$/g, "");
+      if ((t.charAt(0) === "{" && t.charAt(t.length - 1) === "}") || (t.charAt(0) === "[" && t.charAt(t.length - 1) === "]")) {
+        try {
+          var parsed = JSON.parse(t);
+          extractJsonRecursive(parsed, keyHint, ctx, depth + 1, pushExt);
+          return;
+        } catch (_) {}
+      }
+      if (!isTechJsonKey(keyHint) && isSafeCodeString(val)) pushExt(val, ctx);
+      return;
+    }
+    if (Array.isArray(val)) {
+      for (var ai = 0; ai < val.length; ai++) {
+        extractJsonRecursive(val[ai], keyHint, ctx, depth + 1, pushExt);
+      }
+      return;
+    }
+    if (typeof val === "object") {
+      var keys = Object.keys(val);
+      for (var ki = 0; ki < keys.length; ki++) {
+        var k = keys[ki];
+        if (isTechJsonKey(k)) continue;
+        extractJsonRecursive(val[k], k, ctx, depth + 1, pushExt);
+      }
+    }
+  }
+
+  function registerNumTemplate(orig, tr) {
+    if (!/\d/.test(orig) || /^\s*\d+\s*$/.test(orig)) return;
+    var oNums = orig.match(/\d+/g);
+    var tNums = tr.match(/\d+/g);
+    if (!oNums || !tNums || oNums.length !== tNums.length) return;
+    var oKey = orig.replace(/\d+/g, "\u0000N\u0000");
+    var tVal = tr.replace(/\d+/g, "\u0000N\u0000");
+    transState.numTemplates[oKey] = tVal;
+  }
+
+  function tryNumTemplate(raw) {
+    if (!/\d/.test(raw)) return null;
+    var oKey = raw.replace(/\d+/g, "\u0000N\u0000");
+    var tpl = transState.numTemplates[oKey];
+    if (typeof tpl !== "string" || !tpl) return null;
+    var nums = raw.match(/\d+/g) || [];
+    var idx = 0;
+    var out = tpl.replace(/\u0000N\u0000/g, function () {
+      return idx < nums.length ? nums[idx++] : "";
+    });
+    transState.outputs[out] = true;
+    return out;
+  }
+
+  function translateStr(raw, ctx, isDialogue) {
+    if (!transState.enabled || typeof raw !== "string") return raw;
+    var trimmed = raw.replace(/^\s+|\s+$/g, "");
+    if (!trimmed || /^\d+$/.test(trimmed) || transState.outputs[raw]) return raw;
+    if (trimmed.length === 1 && /^[\x21-\x7e]$/.test(trimmed)) return raw;
+    if (ctx === "drawText" && trimmed.length === 1) return raw;
+
+    var resolved = null;
+    var norm = raw.indexOf("\r") !== -1 ? raw.replace(/\r\n/g, "\n") : raw;
+    if (typeof transState.dict[raw] === "string" && transState.dict[raw] !== "") {
+      resolved = transState.dict[raw];
+    } else if (norm !== raw && typeof transState.dict[norm] === "string" && transState.dict[norm] !== "") {
+      resolved = transState.dict[norm];
+    } else if (trimmed !== raw && typeof transState.dict[trimmed] === "string" && transState.dict[trimmed] !== "") {
+      var leadMatch = raw.match(/^\s*/);
+      var trailMatch = raw.match(/\s*$/);
+      resolved = (leadMatch ? leadMatch[0] : "") + transState.dict[trimmed] + (trailMatch ? trailMatch[0] : "");
+      transState.outputs[resolved] = true;
+    } else if (norm.indexOf("\n") !== -1) {
+      var parts = norm.split("\n");
+      var anyHit = false;
+      var mapped = [];
+      for (var pi = 0; pi < parts.length; pi++) {
+        var lp = transState.dict[parts[pi]];
+        if (typeof lp === "string" && lp !== "") {
+          mapped.push(lp);
+          anyHit = true;
+        } else {
+          mapped.push(parts[pi]);
+        }
+      }
+      if (anyHit) {
+        resolved = mapped.join("\n");
+        transState.outputs[resolved] = true;
+      }
+    } else {
+      resolved = tryNumTemplate(raw);
+    }
+
+    if (resolved !== null) {
+      transState.hitCount++;
+      if (isDialogue) {
+        transState.lastMessageRaw = raw;
+      }
+      return resolved;
+    }
+
+    transState.missCount++;
+    if (isDialogue) {
+      transState.lastMessageRaw = raw;
+    }
+    if (transState.captureUntranslated && transState.captured.length < transState.maxCaptured && !transState.capturedSet[raw]) {
+      transState.capturedSet[raw] = true;
+      transState.captured.push({ original: raw, context: ctx || "runtime" });
+    }
+    return raw;
+  }
+
+  function resolveMessageText() {
+    var candidates = [];
+    if (transState.lastMessageAllRaw) candidates.push(transState.lastMessageAllRaw);
+    if (transState.lastMessageLines.length > 0) candidates.push(transState.lastMessageLines.join("\n"));
+    if (transState.lastMessageRaw) candidates.push(transState.lastMessageRaw);
+
+    for (var ci = 0; ci < candidates.length; ci++) {
+      var cand = candidates[ci];
+      var fullTr = transState.dict[cand];
+      if (typeof fullTr === "string" && fullTr !== "") {
+        return { text: fullTr, joined: cand };
+      }
+      var tplTr = tryNumTemplate(cand);
+      if (tplTr !== null) {
+        return { text: tplTr, joined: cand };
+      }
+    }
+
+    if (transState.lastMessageLines.length > 0) {
+      var joined = transState.lastMessageLines.join("\n");
+      var mapped = [];
+      var anyTr = false;
+      for (var li = 0; li < transState.lastMessageLines.length; li++) {
+        var line = transState.lastMessageLines[li];
+        var lt = transState.dict[line] || tryNumTemplate(line);
+        if (typeof lt === "string" && lt !== "") {
+          mapped.push(lt);
+          anyTr = true;
+        } else {
+          mapped.push(line);
+        }
+      }
+      if (anyTr) {
+        return { text: mapped.join("\n"), joined: joined };
+      }
+    }
+    return null;
+  }
+
+  function redrawMessageWindow(win, translatedText) {
+    if (!win || win.visible === false) return;
+    if (typeof win.openness === "number" && win.openness <= 0) return;
+    if (typeof win.isOpen === "function" && !win.isOpen() && !win.pause && !win._textState) return;
+    var wasPaused = Boolean(win.pause);
+    var prevShowFast = Boolean(win._showFast);
+    var prevInHook = transState.inHook;
+    transState.inHook = true;
+    try {
+      win.pause = false;
+      win._waitCount = 0;
+      win._showFast = true;
+      if (typeof win.resetFontSettings === "function") win.resetFontSettings();
+
+      var ts = null;
+      if (typeof win.createTextState === "function") {
+        ts = win.createTextState(translatedText, 0, 0, 0);
+        if (typeof win.newLineX === "function") {
+          ts.x = win.newLineX(ts);
+          ts.startX = ts.x;
+        }
+      } else {
+        var conv = typeof win.convertEscapeCharacters === "function" ? win.convertEscapeCharacters(translatedText) : translatedText;
+        ts = { index: 0, text: conv, x: 0, y: 0, left: 0, height: 0 };
+      }
+      win._textState = ts;
+      if (typeof win.newPage === "function") {
+        win.newPage(ts);
+      } else if (win.contents && typeof win.contents.clear === "function") {
+        win.contents.clear();
+      }
+
+      if (typeof win.processCharacter === "function") {
+        var guard = 0;
+        while (ts.index < ts.text.length && guard++ < 4000) {
+          win._waitCount = 0;
+          win.processCharacter(ts);
+          if (wasPaused && win.pause) win.pause = false;
+        }
+        if (typeof win.flushTextState === "function") {
+          win.flushTextState(ts);
+        }
+      } else if (typeof win.drawTextEx === "function") {
+        win.drawTextEx(translatedText, ts.left || 0, 0);
+      }
+
+      if (wasPaused) {
+        win._textState = null;
+        win.pause = true;
+      }
+    } catch (_) {
+    } finally {
+      transState.inHook = prevInHook;
+      win._showFast = prevShowFast;
+      if (wasPaused) win.pause = true;
+    }
+  }
+
+  function collectSceneWindows(root, depth, out, seen) {
+    if (!root || depth > 6 || seen.indexOf(root) !== -1) return;
+    seen.push(root);
+    if (typeof root.refresh === "function") {
+      out.push(root);
+    }
+    if (root._windowLayer && Array.isArray(root._windowLayer.children)) {
+      for (var wi = 0; wi < root._windowLayer.children.length; wi++) {
+        collectSceneWindows(root._windowLayer.children[wi], depth + 1, out, seen);
+      }
+    }
+    if (Array.isArray(root.children)) {
+      for (var ci = 0; ci < root.children.length; ci++) {
+        collectSceneWindows(root.children[ci], depth + 1, out, seen);
+      }
+    }
+  }
+
+  function syncWindowTitle() {
+    try {
+      if (typeof document === "undefined") return;
+      if (!transState.origWindowTitle) {
+        var rawTitle = (globalScope.$dataSystem && globalScope.$dataSystem.gameTitle)
+          ? String(globalScope.$dataSystem.gameTitle)
+          : String(document.title || "");
+        rawTitle = rawTitle.replace(/^\s+|\s+$/g, "");
+        if (rawTitle && !transState.outputs[rawTitle]) {
+          transState.origWindowTitle = rawTitle;
+        }
+      }
+      if (!transState.origWindowTitle) return;
+      if (transState.enabled) {
+        var trTitle = translateStr(transState.origWindowTitle, "system.gameTitle", false);
+        if (typeof trTitle === "string" && trTitle !== "" && document.title !== trTitle) {
+          document.title = trTitle;
+        }
+      } else if (document.title !== transState.origWindowTitle) {
+        document.title = transState.origWindowTitle;
+      }
+    } catch (_) {}
+  }
+
+  function refreshOpenWindows(newlyAddedMap) {
+    try {
+      syncWindowTitle();
+
+      var scene = globalScope.SceneManager && globalScope.SceneManager._scene;
+      if (scene) {
+        var windows = [];
+        collectSceneWindows(scene, 0, windows, []);
+        if (scene._messageWindow && windows.indexOf(scene._messageWindow) === -1) {
+          windows.push(scene._messageWindow);
+        }
+        if (scene._nameBoxWindow && windows.indexOf(scene._nameBoxWindow) === -1) {
+          windows.push(scene._nameBoxWindow);
+        }
+        for (var wi = 0; wi < windows.length; wi++) {
+          var child = windows[wi];
+          if (!child || child.visible === false) continue;
+          if (typeof child.resetFontSettings === "function") {
+            try { child.resetFontSettings(); } catch (_) {}
+          }
+          if (child === scene._messageWindow) {
+            var resolvedMsg = resolveMessageText();
+            var shouldRedrawMsg = false;
+            if (newlyAddedMap === null) {
+              shouldRedrawMsg = true;
+            } else if (newlyAddedMap && resolvedMsg) {
+              if (
+                (transState.lastMessageAllRaw && typeof newlyAddedMap[transState.lastMessageAllRaw] === "string") ||
+                (transState.lastMessageRaw && typeof newlyAddedMap[transState.lastMessageRaw] === "string") ||
+                typeof newlyAddedMap[resolvedMsg.joined] === "string"
+              ) {
+                shouldRedrawMsg = true;
+              } else {
+                for (var ml = 0; ml < transState.lastMessageLines.length; ml++) {
+                  if (typeof newlyAddedMap[transState.lastMessageLines[ml]] === "string") {
+                    shouldRedrawMsg = true;
+                    break;
+                  }
+                }
+              }
+            }
+            if (shouldRedrawMsg && resolvedMsg && transState.enabled) {
+              redrawMessageWindow(child, resolvedMsg.text);
+            } else if (shouldRedrawMsg && newlyAddedMap === null && child._textState) {
+              redrawMessageWindow(child, transState.lastMessageAllRaw || child._textState.text || "");
+            }
+            continue;
+          }
+          if (child === scene._nameBoxWindow && transState.lastSpeakerRaw && transState.enabled) {
+            var spTr = transState.dict[transState.lastSpeakerRaw] || tryNumTemplate(transState.lastSpeakerRaw);
+            if (spTr && typeof child.setName === "function" && child._name !== spTr) {
+              try { child.setName(spTr); } catch (_) {}
+            }
+          }
+          if (typeof child.refresh === "function") {
+            try { child.refresh(); } catch (_) {}
+          }
+        }
+      }
+
+      // Live redraw for tracked PIXI.Text nodes
+      var nextPixi = [];
+      for (var pi = 0; pi < transState.pixiNodes.length; pi++) {
+        var entry = transState.pixiNodes[pi];
+        if (!entry || !entry.node || entry.node._destroyed) continue;
+        var pTr = transState.dict[entry.orig] || tryNumTemplate(entry.orig);
+        if (typeof pTr === "string" && pTr !== "" && transState.enabled) {
+          transState.inHook = true;
+          try {
+            if (transState.unifyFont && transState.fontFace && entry.node.style) {
+              entry.node.style.fontFamily = transState.fontFace;
+            }
+            entry.node.text = pTr;
+          } catch (_) {
+          } finally {
+            transState.inHook = false;
+          }
+        } else {
+          nextPixi.push(entry);
+        }
+      }
+      transState.pixiNodes = nextPixi;
+
+      // Live redraw for standalone HUD/plugin Bitmaps
+      var nextBmps = [];
+      for (var bi = 0; bi < transState.pendingBitmaps.length; bi++) {
+        var bmp = transState.pendingBitmaps[bi];
+        if (!bmp || bmp._destroyed || !Array.isArray(bmp._okmDraws) || bmp._okmDraws.length === 0) continue;
+        var remainingDraws = [];
+        for (var di = 0; di < bmp._okmDraws.length; di++) {
+          var d = bmp._okmDraws[di];
+          var bTr = transState.dict[d.raw] || tryNumTemplate(d.raw);
+          if (typeof bTr === "string" && bTr !== "" && transState.enabled) {
+            transState.inHook = true;
+            try {
+              var prevF = bmp.fontFace;
+              var prevSz = bmp.fontSize;
+              var prevB = bmp.fontBold;
+              var prevI = bmp.fontItalic;
+              var prevC = bmp.textColor;
+              var prevOC = bmp.outlineColor;
+              var prevOW = bmp.outlineWidth;
+              if (transState.unifyFont && transState.fontFace) bmp.fontFace = transState.fontFace;
+              if (d.fontSize !== undefined) bmp.fontSize = d.fontSize;
+              if (d.fontBold !== undefined) bmp.fontBold = d.fontBold;
+              if (d.fontItalic !== undefined) bmp.fontItalic = d.fontItalic;
+              if (d.textColor !== undefined) bmp.textColor = d.textColor;
+              if (d.outlineColor !== undefined) bmp.outlineColor = d.outlineColor;
+              if (d.outlineWidth !== undefined) bmp.outlineWidth = d.outlineWidth;
+              if (typeof bmp.clearRect === "function") {
+                bmp.clearRect(d.x || 0, d.y || 0, d.maxWidth || bmp.width || 400, d.lineHeight || (bmp.fontSize ? bmp.fontSize + 8 : 36));
+              }
+              if (typeof bmp.drawText === "function") {
+                bmp.drawText(bTr, d.x, d.y, d.maxWidth, d.lineHeight, d.align);
+              }
+              bmp.fontFace = prevF;
+              bmp.fontSize = prevSz;
+              bmp.fontBold = prevB;
+              bmp.fontItalic = prevI;
+              bmp.textColor = prevC;
+              bmp.outlineColor = prevOC;
+              bmp.outlineWidth = prevOW;
+            } catch (_) {
+            } finally {
+              transState.inHook = false;
+            }
+          } else {
+            remainingDraws.push(d);
+          }
+        }
+        bmp._okmDraws = remainingDraws;
+        if (remainingDraws.length > 0) nextBmps.push(bmp);
+      }
+      transState.pendingBitmaps = nextBmps;
+    } catch (_) {}
+  }
+
+  function installTranslationHooks() {
+    if (transState.hooksInstalled) return;
+    transState.hooksInstalled = true;
+    if (globalScope.Game_System && globalScope.Game_System.prototype && typeof globalScope.Game_System.prototype.mainFontFace === "function") {
+      var origMainFontFace = globalScope.Game_System.prototype.mainFontFace;
+      globalScope.Game_System.prototype.mainFontFace = function () {
+        if (transState.enabled && transState.unifyFont && transState.fontFace) {
+          return transState.fontFace;
+        }
+        return origMainFontFace.apply(this, arguments);
+      };
+    }
+    function translateExpandedEscapeText(out) {
+      if (typeof out !== "string" || out === "" || transState.outputs[out]) {
+        return out;
+      }
+      var whole = translateStr(out, "window.expanded", false);
+      if (whole !== out) {
+        return whole;
+      }
+      if (out.indexOf("\x1b") !== -1) {
+        var parts = out.split(/(\x1b[A-Za-z]+(?:\[[^\]]*\])?)/g);
+        var changed = false;
+        for (var pi = 0; pi < parts.length; pi++) {
+          var part = parts[pi];
+          if (!part || part.charAt(0) === "\x1b") continue;
+          var trPart = translateStr(part, "window.expanded", false);
+          if (trPart !== part) {
+            parts[pi] = trPart;
+            changed = true;
+          }
+        }
+        if (changed) {
+          var joined = parts.join("");
+          transState.outputs[joined] = true;
+          return joined;
+        }
+      }
+      return out;
+    }
+
+    if (globalScope.Window_Base && globalScope.Window_Base.prototype) {
+      if (typeof globalScope.Window_Base.prototype.standardFontFace === "function") {
+        var origStdFontFace = globalScope.Window_Base.prototype.standardFontFace;
+        globalScope.Window_Base.prototype.standardFontFace = function () {
+          if (transState.enabled && transState.unifyFont && transState.fontFace) {
+            return transState.fontFace;
+          }
+          return origStdFontFace.apply(this, arguments);
+        };
+      }
+      if (typeof globalScope.Window_Base.prototype.actorName === "function") {
+        var origActorName = globalScope.Window_Base.prototype.actorName;
+        globalScope.Window_Base.prototype.actorName = function () {
+          var res = origActorName.apply(this, arguments);
+          if (transState.enabled && !transState.inHook && typeof res === "string" && res !== "") {
+            transState.inHook = true;
+            try { res = translateStr(res, "window.actorName", false); } finally { transState.inHook = false; }
+          }
+          return res;
+        };
+      }
+      if (typeof globalScope.Window_Base.prototype.partyMemberName === "function") {
+        var origPartyName = globalScope.Window_Base.prototype.partyMemberName;
+        globalScope.Window_Base.prototype.partyMemberName = function () {
+          var res = origPartyName.apply(this, arguments);
+          if (transState.enabled && !transState.inHook && typeof res === "string" && res !== "") {
+            transState.inHook = true;
+            try { res = translateStr(res, "window.partyName", false); } finally { transState.inHook = false; }
+          }
+          return res;
+        };
+      }
+      if (typeof globalScope.Window_Base.prototype.drawTextEx === "function") {
+        var origDrawEx = globalScope.Window_Base.prototype.drawTextEx;
+        globalScope.Window_Base.prototype.drawTextEx = function (text, x, y, width) {
+          if (transState.enabled && !transState.inHook && typeof text === "string") {
+            transState.inHook = true;
+            try { text = translateStr(text, "drawTextEx", false); } finally { transState.inHook = false; }
+          }
+          return origDrawEx.call(this, text, x, y, width);
+        };
+      }
+      if (typeof globalScope.Window_Base.prototype.convertEscapeCharacters === "function") {
+        var origConv = globalScope.Window_Base.prototype.convertEscapeCharacters;
+        globalScope.Window_Base.prototype.convertEscapeCharacters = function (text) {
+          var rawIn = text;
+          if (transState.enabled && !transState.inHook && typeof text === "string") {
+            if (text.indexOf("\n") !== -1 && transState.captured.length > 0) {
+              var subLines = text.split(/\r?\n/);
+              if (subLines.length > 1) {
+                var subSet = Object.create(null);
+                for (var si = 0; si < subLines.length; si++) subSet[subLines[si]] = true;
+                transState.captured = transState.captured.filter(function (c) {
+                  if (c && subSet[c.original]) {
+                    delete transState.capturedSet[c.original];
+                    return false;
+                  }
+                  return true;
+                });
+              }
+            }
+            transState.inHook = true;
+            try { text = translateStr(text, "window", false); } finally { transState.inHook = false; }
+          }
+          var out = origConv.call(this, text);
+          if (transState.enabled && !transState.inHook && typeof out === "string" && out !== rawIn && !transState.outputs[out]) {
+            transState.inHook = true;
+            try { out = translateExpandedEscapeText(out); } finally { transState.inHook = false; }
+          }
+          return out;
+        };
+      }
+    }
+    if (globalScope.Window_Message && globalScope.Window_Message.prototype && typeof globalScope.Window_Message.prototype.startMessage === "function") {
+      var origStartMsg = globalScope.Window_Message.prototype.startMessage;
+      globalScope.Window_Message.prototype.startMessage = function () {
+        if (globalScope.$gameMessage && typeof globalScope.$gameMessage.allText === "function") {
+          try { transState.lastMessageAllRaw = globalScope.$gameMessage.allText() || ""; } catch (_) {}
+        }
+        return origStartMsg.apply(this, arguments);
+      };
+    }
+    if (globalScope.Bitmap && globalScope.Bitmap.prototype) {
+      if (typeof globalScope.Bitmap.prototype.clear === "function") {
+        var origBmpClear = globalScope.Bitmap.prototype.clear;
+        globalScope.Bitmap.prototype.clear = function () {
+          if (!transState.inHook) this._okmDraws = [];
+          return origBmpClear.apply(this, arguments);
+        };
+      }
+      if (typeof globalScope.Bitmap.prototype.clearRect === "function") {
+        var origBmpClearRect = globalScope.Bitmap.prototype.clearRect;
+        globalScope.Bitmap.prototype.clearRect = function () {
+          if (!transState.inHook && Array.isArray(this._okmDraws) && this._okmDraws.length > 0) {
+            this._okmDraws = [];
+          }
+          return origBmpClearRect.apply(this, arguments);
+        };
+      }
+      if (typeof globalScope.Bitmap.prototype._makeFontNameText === "function") {
+        var origMakeFont = globalScope.Bitmap.prototype._makeFontNameText;
+        globalScope.Bitmap.prototype._makeFontNameText = function () {
+          if (transState.enabled && transState.unifyFont && transState.fontFace && this.fontFace !== transState.fontFace) {
+            var prevFace = this.fontFace;
+            this.fontFace = transState.fontFace;
+            try {
+              return origMakeFont.apply(this, arguments);
+            } finally {
+              this.fontFace = prevFace;
+            }
+          }
+          return origMakeFont.apply(this, arguments);
+        };
+      }
+      if (typeof globalScope.Bitmap.prototype.drawText === "function") {
+        var origDraw = globalScope.Bitmap.prototype.drawText;
+        globalScope.Bitmap.prototype.drawText = function (text, x, y, maxWidth, lineHeight, align) {
+          if (transState.enabled && !transState.inHook && typeof text === "string") {
+            var origBmpText = text;
+            transState.inHook = true;
+            try { text = translateStr(text, "drawText", false); } finally { transState.inHook = false; }
+            if (text === origBmpText && origBmpText.replace(/^\s+|\s+$/g, "").length > 1 && !/^\d+$/.test(origBmpText.replace(/^\s+|\s+$/g, ""))) {
+              if (!Array.isArray(this._okmDraws)) this._okmDraws = [];
+              if (this._okmDraws.length < 16) {
+                this._okmDraws.push({
+                  raw: origBmpText,
+                  x: x,
+                  y: y,
+                  maxWidth: maxWidth,
+                  lineHeight: lineHeight,
+                  align: align,
+                  fontSize: this.fontSize,
+                  fontBold: this.fontBold,
+                  fontItalic: this.fontItalic,
+                  textColor: this.textColor,
+                  outlineColor: this.outlineColor,
+                  outlineWidth: this.outlineWidth,
+                });
+              }
+              if (transState.pendingBitmaps.indexOf(this) === -1) {
+                if (transState.pendingBitmaps.length >= 40) transState.pendingBitmaps.shift();
+                transState.pendingBitmaps.push(this);
+              }
+            }
+          }
+          return origDraw.call(this, text, x, y, maxWidth, lineHeight, align);
+        };
+      }
+    }
+    if (globalScope.Game_Message && globalScope.Game_Message.prototype) {
+      if (typeof globalScope.Game_Message.prototype.clear === "function") {
+        var origClearMsg = globalScope.Game_Message.prototype.clear;
+        globalScope.Game_Message.prototype.clear = function () {
+          transState.lastMessageLines = [];
+          transState.lastMessageRaw = "";
+          transState.lastMessageAllRaw = "";
+          transState.lastSpeakerRaw = "";
+          return origClearMsg.apply(this, arguments);
+        };
+      }
+      if (typeof globalScope.Game_Message.prototype.add === "function") {
+        var origAddMsg = globalScope.Game_Message.prototype.add;
+        globalScope.Game_Message.prototype.add = function (text) {
+          if (transState.enabled && !transState.inHook && typeof text === "string") {
+            if (!transState.outputs[text]) {
+              transState.lastMessageLines.push(text);
+            }
+            transState.inHook = true;
+            try { text = translateStr(text, "message", true); } finally { transState.inHook = false; }
+          }
+          return origAddMsg.call(this, text);
+        };
+      }
+      if (typeof globalScope.Game_Message.prototype.setChoices === "function") {
+        var origChoices = globalScope.Game_Message.prototype.setChoices;
+        globalScope.Game_Message.prototype.setChoices = function (choices, defaultType, cancelType) {
+          if (transState.enabled && !transState.inHook && Array.isArray(choices)) {
+            transState.inHook = true;
+            try {
+              var next = [];
+              for (var ci = 0; ci < choices.length; ci++) next.push(translateStr(choices[ci], "choice", true));
+              choices = next;
+            } finally { transState.inHook = false; }
+          }
+          return origChoices.call(this, choices, defaultType, cancelType);
+        };
+      }
+      if (typeof globalScope.Game_Message.prototype.setSpeakerName === "function") {
+        var origSpeaker = globalScope.Game_Message.prototype.setSpeakerName;
+        globalScope.Game_Message.prototype.setSpeakerName = function (speakerName) {
+          if (transState.enabled && !transState.inHook && typeof speakerName === "string") {
+            if (!transState.outputs[speakerName]) transState.lastSpeakerRaw = speakerName;
+            transState.inHook = true;
+            try { speakerName = translateStr(speakerName, "speaker", true); } finally { transState.inHook = false; }
+          }
+          return origSpeaker.call(this, speakerName);
+        };
+      }
+    }
+    if (globalScope.PIXI && globalScope.PIXI.Text && globalScope.PIXI.Text.prototype && typeof Object.getOwnPropertyDescriptor === "function") {
+      try {
+        var pixiDesc = Object.getOwnPropertyDescriptor(globalScope.PIXI.Text.prototype, "text");
+        if (pixiDesc && typeof pixiDesc.set === "function") {
+          var origPixiSet = pixiDesc.set;
+          Object.defineProperty(globalScope.PIXI.Text.prototype, "text", {
+            get: pixiDesc.get,
+            set: function (value) {
+              if (transState.enabled && !transState.inHook && typeof value === "string") {
+                var origPixiVal = value;
+                transState.inHook = true;
+                try {
+                  value = translateStr(value, "pixi.text", false);
+                  if (transState.unifyFont && transState.fontFace && this.style) {
+                    this.style.fontFamily = transState.fontFace;
+                  }
+                } finally {
+                  transState.inHook = false;
+                }
+                if (value === origPixiVal && origPixiVal.replace(/^\s+|\s+$/g, "").length > 1) {
+                  var foundPixi = false;
+                  for (var pni = 0; pni < transState.pixiNodes.length; pni++) {
+                    if (transState.pixiNodes[pni].node === this) {
+                      transState.pixiNodes[pni].orig = origPixiVal;
+                      foundPixi = true;
+                      break;
+                    }
+                  }
+                  if (!foundPixi) {
+                    if (transState.pixiNodes.length >= 80) transState.pixiNodes.shift();
+                    transState.pixiNodes.push({ node: this, orig: origPixiVal });
+                  }
+                }
+              }
+              return origPixiSet.call(this, value);
+            },
+            configurable: true,
+            enumerable: pixiDesc.enumerable,
+          });
+        }
+      } catch (_) {}
+    }
+  }
+
   function decodeEventCommand(cmd) {
     if (!cmd) return "";
     var c = cmd.code;
@@ -615,6 +1467,60 @@
     };
   }
 
+  function safeMapId() {
+    try {
+      return globalScope.$gameMap && typeof globalScope.$gameMap.mapId === "function"
+        ? Number(globalScope.$gameMap.mapId() || 0)
+        : 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function safeMapName() {
+    try {
+      if (!globalScope.$dataMap || !globalScope.$gameMap || typeof globalScope.$gameMap.displayName !== "function") {
+        return "";
+      }
+      return String(globalScope.$gameMap.displayName() || "");
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function safeMapWidth() {
+    try {
+      if (!globalScope.$dataMap || !globalScope.$gameMap || typeof globalScope.$gameMap.width !== "function") {
+        return 0;
+      }
+      return Number(globalScope.$gameMap.width() || 0);
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function safeMapHeight() {
+    try {
+      if (!globalScope.$dataMap || !globalScope.$gameMap || typeof globalScope.$gameMap.height !== "function") {
+        return 0;
+      }
+      return Number(globalScope.$gameMap.height() || 0);
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  function safeMapEvents() {
+    try {
+      if (!globalScope.$dataMap || !globalScope.$gameMap || typeof globalScope.$gameMap.events !== "function") {
+        return [];
+      }
+      return globalScope.$gameMap.events() || [];
+    } catch (_) {
+      return [];
+    }
+  }
+
   function handleRpc(method, params, notifyFn) {
     params = params || {};
     if (method === "session.ping") {
@@ -630,8 +1536,8 @@
       var playTimeStr = globalScope.$gameSystem && globalScope.$gameSystem.playtimeText ? globalScope.$gameSystem.playtimeText() : "";
       return {
         currency: globalScope.$gameParty ? globalScope.$gameParty.gold() : 0,
-        mapId: globalScope.$gameMap ? globalScope.$gameMap.mapId() : 0,
-        mapName: globalScope.$gameMap && globalScope.$gameMap.displayName ? globalScope.$gameMap.displayName() : "",
+        mapId: safeMapId(),
+        mapName: safeMapName(),
         playerX: globalScope.$gamePlayer ? globalScope.$gamePlayer.x : 0,
         playerY: globalScope.$gamePlayer ? globalScope.$gamePlayer.y : 0,
         sceneName: sceneName,
@@ -1015,34 +1921,32 @@
       return { ok: true };
     }
     if (method === "map.info") {
-      var curMapId = globalScope.$gameMap ? globalScope.$gameMap.mapId() : 0;
+      var curMapId = safeMapId();
       var maps = [];
       var mapInfos = globalScope.$dataMapInfos || [];
       for (var mi = 1; mi < mapInfos.length; mi++) {
         if (mapInfos[mi]) maps.push({ id: mi, name: mapInfos[mi].name || ("Map " + mi) });
       }
       var evs = [];
-      if (globalScope.$gameMap && globalScope.$gameMap.events) {
-        var gameEvs = globalScope.$gameMap.events();
-        for (var ge = 0; ge < gameEvs.length; ge++) {
-          var ev = gameEvs[ge];
-          if (!ev) continue;
-          var dEv = ev.event ? ev.event() : null;
-          evs.push({
-            id: ev.eventId ? ev.eventId() : (dEv ? dEv.id : ge),
-            name: dEv ? (dEv.name || "") : "",
-            note: dEv ? (dEv.note || "") : "",
-            x: ev.x,
-            y: ev.y,
-            pageCount: dEv && dEv.pages ? dEv.pages.length : 0,
-          });
-        }
+      var gameEvs = safeMapEvents();
+      for (var ge = 0; ge < gameEvs.length; ge++) {
+        var ev = gameEvs[ge];
+        if (!ev) continue;
+        var dEv = ev.event ? ev.event() : null;
+        evs.push({
+          id: ev.eventId ? ev.eventId() : (dEv ? dEv.id : ge),
+          name: dEv ? (dEv.name || "") : "",
+          note: dEv ? (dEv.note || "") : "",
+          x: ev.x,
+          y: ev.y,
+          pageCount: dEv && dEv.pages ? dEv.pages.length : 0,
+        });
       }
       return {
         mapId: curMapId,
-        mapName: globalScope.$gameMap && globalScope.$gameMap.displayName ? globalScope.$gameMap.displayName() : "",
-        width: globalScope.$gameMap && globalScope.$gameMap.width ? globalScope.$gameMap.width() : 0,
-        height: globalScope.$gameMap && globalScope.$gameMap.height ? globalScope.$gameMap.height() : 0,
+        mapName: safeMapName(),
+        width: safeMapWidth(),
+        height: safeMapHeight(),
         playerX: globalScope.$gamePlayer ? globalScope.$gamePlayer.x : 0,
         playerY: globalScope.$gamePlayer ? globalScope.$gamePlayer.y : 0,
         through: flags.through,
@@ -1178,7 +2082,7 @@
       }
       return {
         sceneName: scName,
-        mapName: globalScope.$gameMap && globalScope.$gameMap.displayName ? globalScope.$gameMap.displayName() : "",
+        mapName: safeMapName(),
         playTime: globalScope.$gameSystem && globalScope.$gameSystem.playtime ? globalScope.$gameSystem.playtime() : 0,
         playTimeStr: globalScope.$gameSystem && globalScope.$gameSystem.playtimeText ? globalScope.$gameSystem.playtimeText() : "",
         contents: contents,
@@ -1286,6 +2190,316 @@
       if (params.mp !== undefined) enemy.setMp(Number(params.mp));
       return { ok: true };
     }
+    if (method === "translation.configure") {
+      if (params.enabled !== undefined) transState.enabled = Boolean(params.enabled);
+      if (params.captureUntranslated !== undefined) transState.captureUntranslated = Boolean(params.captureUntranslated);
+      if (params.maxCaptured !== undefined) transState.maxCaptured = Math.max(100, Number(params.maxCaptured) || 2000);
+      if (params.unifyFont !== undefined) transState.unifyFont = Boolean(params.unifyFont);
+      if (typeof params.fontFace === "string" && params.fontFace.trim()) transState.fontFace = params.fontFace.trim();
+      if (transState.enabled) {
+        installTranslationHooks();
+        refreshOpenWindows(null);
+      } else if (transState.hooksInstalled) {
+        refreshOpenWindows(null);
+      }
+      syncWindowTitle();
+      return {
+        enabled: transState.enabled,
+        captureUntranslated: transState.captureUntranslated,
+        unifyFont: transState.unifyFont,
+        fontFace: transState.fontFace,
+        dictSize: Object.keys(transState.dict).length,
+        hitCount: transState.hitCount,
+        missCount: transState.missCount,
+        capturedCount: transState.captured.length,
+        hooksInstalled: transState.hooksInstalled,
+      };
+    }
+    if (method === "translation.setEntries") {
+      if (params.replace) {
+        transState.dict = Object.create(null);
+        transState.numTemplates = Object.create(null);
+        transState.outputs = Object.create(null);
+      }
+      var incoming = params.entries || {};
+      var keys = Object.keys(incoming);
+      var count = 0;
+      for (var ti = 0; ti < keys.length; ti++) {
+        var tk = keys[ti];
+        var tv = incoming[tk];
+        if (typeof tk === "string" && typeof tv === "string" && tv !== "") {
+          transState.dict[tk] = tv;
+          registerNumTemplate(tk, tv);
+          transState.outputs[tv] = true;
+          count++;
+        }
+      }
+      if (count > 0 && transState.enabled) {
+        refreshOpenWindows(incoming);
+      }
+      return { ok: true, added: count, dictSize: Object.keys(transState.dict).length };
+    }
+    if (method === "translation.pollCaptured") {
+      var lim = Math.max(1, Math.min(500, Number(params.limit || 100)));
+      var batch = transState.captured.splice(0, lim);
+      for (var ci = 0; ci < batch.length; ci++) {
+        delete transState.capturedSet[batch[ci].original];
+      }
+      return {
+        items: batch,
+        remaining: transState.captured.length,
+        hitCount: transState.hitCount,
+        missCount: transState.missCount,
+        dictSize: Object.keys(transState.dict).length,
+      };
+    }
+    if (method === "translation.extractRuntime") {
+      var extItems = [];
+      var extSeen = Object.create(null);
+      function pushExt(s, ctx) {
+        if (typeof s !== "string") return;
+        var tr = s.replace(/^\s+|\s+$/g, "");
+        if (!tr || /^\d+$/.test(tr)) return;
+        if (!extSeen[s]) {
+          extSeen[s] = true;
+          extItems.push({ original: s, context: ctx });
+        }
+      }
+      function extractEventCommands(cmds, ctx) {
+        if (!Array.isArray(cmds)) return;
+        for (var ci = 0; ci < cmds.length; ci++) {
+          var cmd = cmds[ci];
+          if (!cmd) continue;
+          var code = cmd.code;
+          var p = Array.isArray(cmd.parameters) ? cmd.parameters : [];
+          if (code === 101) {
+            if (typeof p[4] === "string") pushExt(p[4], ctx + " speaker");
+          } else if (code === 401) {
+            var lines = [];
+            while (ci < cmds.length && cmds[ci] && cmds[ci].code === 401) {
+              var lp = Array.isArray(cmds[ci].parameters) ? cmds[ci].parameters : [];
+              if (typeof lp[0] === "string") lines.push(lp[0]);
+              ci++;
+            }
+            if (lines.length > 1) pushExt(lines.join("\n"), ctx);
+            for (var li = 0; li < lines.length; li++) pushExt(lines[li], ctx);
+            ci--;
+          } else if (code === 102) {
+            var choices = Array.isArray(p[0]) ? p[0] : [];
+            for (var chi = 0; chi < choices.length; chi++) {
+              if (typeof choices[chi] === "string") pushExt(choices[chi], ctx + " choice");
+            }
+          } else if (code === 405) {
+            if (typeof p[0] === "string") pushExt(p[0], ctx);
+          } else if (code === 320 || code === 324 || code === 325) {
+            if (typeof p[1] === "string") pushExt(p[1], ctx);
+          } else if (code === 356 && typeof p[0] === "string") {
+            var mvCmd = p[0].replace(/^\s+|\s+$/g, "");
+            var spIdx = mvCmd.search(/\s/);
+            if (spIdx > 0) {
+              var mvRest = mvCmd.slice(spIdx + 1).replace(/^\s+|\s+$/g, "");
+              if (isSafeCodeString(mvRest)) pushExt(mvRest, ctx + " pluginCmd");
+            }
+            extractJsLiterals(mvCmd, ctx + " pluginCmd", pushExt);
+          } else if (code === 357 && p[3] && typeof p[3] === "object") {
+            extractJsonRecursive(p[3], "", ctx + " pluginCmdMZ", 0, pushExt);
+          } else if ((code === 355 || code === 655) && typeof p[0] === "string") {
+            extractJsLiterals(p[0], ctx + " script", pushExt);
+          }
+        }
+      }
+      var sys = globalScope.$dataSystem;
+      if (sys) {
+        pushExt(sys.gameTitle, "System.gameTitle");
+        pushExt(sys.currencyUnit, "System.currencyUnit");
+        var arrFields = ["elements", "skillTypes", "weaponTypes", "armorTypes", "equipTypes"];
+        for (var af = 0; af < arrFields.length; af++) {
+          var aList = sys[arrFields[af]] || [];
+          for (var ai = 0; ai < aList.length; ai++) pushExt(aList[ai], "System." + arrFields[af]);
+        }
+        if (sys.terms) {
+          var tSub = ["basic", "commands", "params"];
+          for (var ts = 0; ts < tSub.length; ts++) {
+            var tl = sys.terms[tSub[ts]] || [];
+            for (var tli = 0; tli < tl.length; tli++) pushExt(tl[tli], "System.terms." + tSub[ts]);
+          }
+          if (sys.terms.messages) {
+            var mKeys = Object.keys(sys.terms.messages);
+            for (var mki = 0; mki < mKeys.length; mki++) pushExt(sys.terms.messages[mKeys[mki]], "System.messages." + mKeys[mki]);
+          }
+        }
+      }
+      var dbTables = [
+        ["Actors", globalScope.$dataActors],
+        ["Classes", globalScope.$dataClasses],
+        ["Skills", globalScope.$dataSkills],
+        ["Items", globalScope.$dataItems],
+        ["Weapons", globalScope.$dataWeapons],
+        ["Armors", globalScope.$dataArmors],
+        ["Enemies", globalScope.$dataEnemies],
+        ["States", globalScope.$dataStates],
+      ];
+      for (var dt = 0; dt < dbTables.length; dt++) {
+        var tName = dbTables[dt][0];
+        var tArr = dbTables[dt][1];
+        if (!Array.isArray(tArr)) continue;
+        for (var di = 1; di < tArr.length; di++) {
+          var row = tArr[di];
+          if (!row) continue;
+          var rFields = ["name", "description", "nickname", "profile", "message1", "message2", "message3", "message4"];
+          for (var rf = 0; rf < rFields.length; rf++) {
+            if (row[rFields[rf]]) pushExt(row[rFields[rf]], tName + "#" + di + "." + rFields[rf]);
+          }
+          if (row.note) extractNoteValues(row.note, tName + "#" + di + ".note", pushExt);
+        }
+      }
+      var pluginsArr = globalScope.$plugins;
+      var enabledPlugins = Object.create(null);
+      var hasPluginList = false;
+      if (Array.isArray(pluginsArr)) {
+        hasPluginList = true;
+        for (var pgi = 0; pgi < pluginsArr.length; pgi++) {
+          var pg = pluginsArr[pgi];
+          if (!pg || pg.status === false) continue;
+          if (pg.name) enabledPlugins[pg.name + ".js"] = true;
+          if (pg.parameters) extractJsonRecursive(pg.parameters, "", "PluginParam:" + (pg.name || pgi), 0, pushExt);
+        }
+      }
+      var cesExt = globalScope.$dataCommonEvents;
+      if (Array.isArray(cesExt)) {
+        for (var cei = 1; cei < cesExt.length; cei++) {
+          if (cesExt[cei] && Array.isArray(cesExt[cei].list)) {
+            extractEventCommands(cesExt[cei].list, "CommonEvent#" + cei);
+          }
+        }
+      }
+      var trpExt = globalScope.$dataTroops;
+      if (Array.isArray(trpExt)) {
+        for (var tri = 1; tri < trpExt.length; tri++) {
+          var trp = trpExt[tri];
+          if (trp && Array.isArray(trp.pages)) {
+            for (var tpi = 0; tpi < trp.pages.length; tpi++) {
+              if (trp.pages[tpi] && Array.isArray(trp.pages[tpi].list)) {
+                extractEventCommands(trp.pages[tpi].list, "Troop#" + tri);
+              }
+            }
+          }
+        }
+      }
+      var miExt = globalScope.$dataMapInfos;
+      if (Array.isArray(miExt)) {
+        for (var mii = 1; mii < miExt.length; mii++) {
+          if (miExt[mii] && miExt[mii].name) pushExt(miExt[mii].name, "MapInfo#" + mii);
+        }
+      }
+      var curMap = globalScope.$dataMap;
+      if (curMap) {
+        if (curMap.displayName) pushExt(curMap.displayName, "MapCurrent.displayName");
+        if (curMap.note) extractNoteValues(curMap.note, "MapCurrent.note", pushExt);
+        if (Array.isArray(curMap.events)) {
+          for (var evi = 1; evi < curMap.events.length; evi++) {
+            var evObj = curMap.events[evi];
+            if (evObj && Array.isArray(evObj.pages)) {
+              for (var epi = 0; epi < evObj.pages.length; epi++) {
+                if (evObj.pages[epi] && Array.isArray(evObj.pages[epi].list)) {
+                  extractEventCommands(evObj.pages[epi].list, "MapCurrent.E" + evi);
+                }
+              }
+            }
+          }
+        }
+      }
+      for (var capi = 0; capi < transState.captured.length; capi++) {
+        var cap = transState.captured[capi];
+        if (cap && cap.original) pushExt(cap.original, cap.context || "captured");
+      }
+      // Fallback: read virtualized/packed Map*.json in-process via Node fs when available
+      try {
+        var extReq =
+          typeof require === "function"
+            ? require
+            : typeof globalScope.nw !== "undefined" && typeof globalScope.require === "function"
+              ? globalScope.require
+              : null;
+        if (extReq && typeof process !== "undefined") {
+          var fsMod = extReq("fs");
+          var pathMod = extReq("path");
+          var baseCwd = typeof process.cwd === "function" ? process.cwd() : "";
+          var baseExe = process.execPath ? pathMod.dirname(process.execPath) : "";
+          var candDirs = [];
+          if (baseCwd) {
+            candDirs.push(pathMod.join(baseCwd, "data"), pathMod.join(baseCwd, "www", "data"));
+          }
+          if (baseExe && baseExe !== baseCwd) {
+            candDirs.push(pathMod.join(baseExe, "data"), pathMod.join(baseExe, "www", "data"));
+          }
+          for (var cdi = 0; cdi < candDirs.length; cdi++) {
+            var dPath = candDirs[cdi];
+            if (!fsMod.existsSync(dPath)) continue;
+            var entries = fsMod.readdirSync(dPath).sort();
+            var mapScanned = 0;
+            for (var fi = 0; fi < entries.length && mapScanned < 250; fi++) {
+              var fn = entries[fi];
+              if (fn === "MapInfos.json") {
+                try {
+                  var miJson = JSON.parse(fsMod.readFileSync(pathMod.join(dPath, fn), "utf8"));
+                  if (Array.isArray(miJson)) {
+                    for (var mii2 = 1; mii2 < miJson.length; mii2++) {
+                      if (miJson[mii2] && miJson[mii2].name) pushExt(miJson[mii2].name, "MapInfo#" + mii2);
+                    }
+                  }
+                } catch (_) {}
+                continue;
+              }
+              if (!/^Map\d+\.json$/i.test(fn)) continue;
+              mapScanned++;
+              try {
+                var mJson = JSON.parse(fsMod.readFileSync(pathMod.join(dPath, fn), "utf8"));
+                var mStem = fn.replace(/\.json$/i, "");
+                if (mJson && mJson.displayName) pushExt(mJson.displayName, mStem + ".displayName");
+                if (mJson && mJson.note) extractNoteValues(mJson.note, mStem + ".note", pushExt);
+                if (mJson && Array.isArray(mJson.events)) {
+                  for (var me = 1; me < mJson.events.length; me++) {
+                    var mEv = mJson.events[me];
+                    if (mEv && Array.isArray(mEv.pages)) {
+                      for (var mp = 0; mp < mEv.pages.length; mp++) {
+                        if (mEv.pages[mp] && Array.isArray(mEv.pages[mp].list)) {
+                          extractEventCommands(mEv.pages[mp].list, mStem + ".E" + me);
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch (_) {}
+            }
+            if (mapScanned > 0) break;
+          }
+          var pluginDirs = [];
+          if (baseCwd) pluginDirs.push(pathMod.join(baseCwd, "js", "plugins"), pathMod.join(baseCwd, "www", "js", "plugins"));
+          if (baseExe && baseExe !== baseCwd) pluginDirs.push(pathMod.join(baseExe, "js", "plugins"), pathMod.join(baseExe, "www", "js", "plugins"));
+          for (var pdi = 0; pdi < pluginDirs.length; pdi++) {
+            var pdPath = pluginDirs[pdi];
+            if (!fsMod.existsSync(pdPath)) continue;
+            var pFiles = fsMod.readdirSync(pdPath).sort();
+            var pScanned = 0;
+            for (var pfi = 0; pfi < pFiles.length && pScanned < 250; pfi++) {
+              var pfn = pFiles[pfi];
+              if (!/\.js$/i.test(pfn)) continue;
+              if (hasPluginList && !enabledPlugins[pfn]) continue;
+              try {
+                var fullP = pathMod.join(pdPath, pfn);
+                if (fsMod.statSync(fullP).size > 2 * 1024 * 1024) continue;
+                var pSrc = fsMod.readFileSync(fullP, "utf8");
+                extractJsLiterals(pSrc, "PluginJS:" + pfn, pushExt);
+                pScanned++;
+              } catch (_) {}
+            }
+            break;
+          }
+        }
+      } catch (_) {}
+      return { items: extItems };
+    }
     if (method === "__tick_test__") {
       applyFrameLocks();
       return { ok: true };
@@ -1308,6 +2522,20 @@
     }
 
     var transport = null;
+    var lockTimer = null;
+    function cleanupAgent() {
+      if (lockTimer) {
+        clearInterval(lockTimer);
+        lockTimer = null;
+      }
+      if (transState.enabled || transState.captureUntranslated) {
+        transState.enabled = false;
+        transState.captureUntranslated = false;
+        refreshOpenWindows(null);
+      }
+      globalScope.__OKM_MVMZ_STARTED__ = false;
+      globalScope.__OKM_MVMZ_TRANSPORT__ = null;
+    }
     function notify(method, params) {
       if (transport) {
         transport.send({ jsonrpc: "2.0", method: method, params: params || {} });
@@ -1366,13 +2594,15 @@
                 "debug.devtools",
                 "data.inspector",
                 "commonEvents",
+                "translation.runtime",
               ],
             });
           }
         }, 100);
-      }
+      },
+      cleanupAgent
     );
-    var lockTimer = setInterval(function () {
+    lockTimer = setInterval(function () {
       var anyLock = godSettings.hpLock || godSettings.mpLock || godSettings.tpLock;
       if (!anyLock) {
         for (var li = 0; li < locks.length; li++) {

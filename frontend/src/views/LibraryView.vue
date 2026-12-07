@@ -2,9 +2,9 @@
 import { onMounted, onUnmounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Upload, FolderOpen, SlidersHorizontal, Trash2, AlertTriangle, Play } from "lucide-vue-next";
+import { Upload, FolderOpen, SlidersHorizontal, Trash2, AlertTriangle, Play, Languages } from "lucide-vue-next";
 import { useAppStore } from "../stores/app";
-import { pickGameExe, type GameEntry } from "../api/tauri";
+import { isTranslationSupportedEngine, pickGameExe, type GameEntry, type TranslationLaunchMode } from "../api/tauri";
 import GameConfigDrawer from "../components/GameConfigDrawer.vue";
 
 const { t } = useI18n();
@@ -44,6 +44,24 @@ async function handlePickAndAdd() {
   } finally {
     picking.value = false;
   }
+}
+
+const translationLaunchOptions: TranslationLaunchMode[] = ["original", "local", "local-plus-ai"];
+
+function effectiveTranslationMode(game: GameEntry): TranslationLaunchMode {
+  return game.config.translationLaunchMode ?? "original";
+}
+
+function isRuntimeTransSupported(game: GameEntry): boolean {
+  const eng = game.config.engineOverride || game.detectedEngine;
+  return isTranslationSupportedEngine(eng);
+}
+
+async function setGameTranslationMode(game: GameEntry, mode: TranslationLaunchMode) {
+  await store.saveGameConfig(game.id, {
+    ...game.config,
+    translationLaunchMode: mode,
+  });
 }
 </script>
 
@@ -116,6 +134,36 @@ async function handlePickAndAdd() {
               <AlertTriangle class="h-3 w-3" />
               {{ game.packer }}
             </span>
+          </div>
+
+          <div
+            v-if="isRuntimeTransSupported(game)"
+            class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/90 bg-slate-950/60 px-2.5 py-1.5"
+          >
+            <span class="flex items-center gap-1 text-[11px] text-slate-400">
+              <Languages class="h-3.5 w-3.5 text-indigo-400" />
+              {{ t("library.translationLaunchLabel") }}
+            </span>
+            <div class="flex items-center gap-1">
+              <button
+                v-for="tmode in translationLaunchOptions"
+                :key="tmode"
+                type="button"
+                class="rounded px-2 py-0.5 text-[11px] font-medium transition-colors"
+                :class="
+                  effectiveTranslationMode(game) === tmode
+                    ? tmode === 'original'
+                      ? 'bg-slate-700 text-white'
+                      : tmode === 'local'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-indigo-600 text-white'
+                    : 'text-slate-400 hover:bg-slate-800 hover:text-slate-200'
+                "
+                @click="setGameTranslationMode(game, tmode)"
+              >
+                {{ t(`library.translationModes.${tmode}`) }}
+              </button>
+            </div>
           </div>
         </div>
 

@@ -1,0 +1,1308 @@
+use okm_core::ai_client::{
+    check_control_token_mismatch, fetch_provider_models, test_provider_connection, translate_batch,
+    BatchTranslateItem, ProviderTestResult,
+};
+use okm_core::ai_providers::{
+    default_ai_providers_path, AiProviderConfig, AiProviderSettingsPublic, AiProviderStore,
+    SaveAiProviderInput,
+};
+use okm_core::glossary::GlossaryStore;
+use okm_core::session::SessionManager;
+use okm_core::translation::{
+    is_translatable_text, load_or_create_project, merge_extracted_items, now_unix_secs,
+    prune_polluted_single_char_entries, save_project_atomic, to_dictionary_map, TranslationEntry,
+    TranslationStatus,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::Mutex as AsyncMutex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BatchScope {
+    UntranslatedOnly,
+    AllUnlocked,
+    Selected,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchJobStatus {
+    pub project_id: String,
+    pub running: bool,
+    pub total: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RealtimeMode {
+    Off,
+    LocalOnly,
+    LocalPlusAi,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimeTranslationStatus {
+    pub session_id: String,
+    pub project_id: String,
+    pub mode: RealtimeMode,
+    pub provider_id: Option<String>,
+    pub dict_size: usize,
+    pub hit_count: u64,
+    pub miss_count: u64,
+    pub captured_count: usize,
+    pub ai_translated_count: usize,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslationProjectUpdatedPayload {
+    pub project_id: String,
+    pub added: usize,
+    pub updated: usize,
+    pub total_entries: usize,
+}
+
+struct BatchJobHandle {
+    cancel: Arc<AtomicBool>,
+    status: BatchJobStatus,
+}
+
+struct RealtimeSessionHandle {
+    cancel: Arc<AtomicBool>,
+    status: RealtimeTranslationStatus,
+}
+
+pub struct TranslationRuntime {
+    ai_path: PathBuf,
+    ai_store: Arc<Mutex<AiProviderStore>>,
+    pub project_io_lock: Arc<AsyncMutex<()>>,
+    batch_jobs: Arc<AsyncMutex<HashMap<String, BatchJobHandle>>>,
+    realtime_sessions: Arc<AsyncMutex<HashMap<String, RealtimeSessionHandle>>>,
+    external_glossary: Arc<Mutex<HashMap<String, String>>>,
+}
+
+impl TranslationRuntime {
+    pub fn new() -> Self {
+        let ai_path = default_ai_providers_path();
+        let ai_store = AiProviderStore::load_or_default(&ai_path).unwrap_or_default();
+        Self {
+            ai_path,
+            ai_store: Arc::new(Mutex::new(ai_store)),
+            project_io_lock: Arc::new(AsyncMutex::new(())),
+            batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
+            realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            external_glossary: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn set_external_glossary(&self, map: HashMap<String, String>) {
+        if let Ok(mut guard) = self.external_glossary.lock() {
+            *guard = map;
+        }
+    }
+
+    pub fn get_external_glossary(&self) -> HashMap<String, String> {
+        self.external_glossary
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn emit_project_updated(
+        &self,
+        app_handle: &AppHandle,
+        project_id: &str,
+        added: usize,
+        updated: usize,
+        total_entries: usize,
+    ) {
+        let _ = app_handle.emit(
+            "okm:translation-project-updated",
+            TranslationProjectUpdatedPayload {
+                project_id: project_id.to_string(),
+                added,
+                updated,
+                total_entries,
+            },
+        );
+    }
+
+    pub async fn build_merged_dictionary(
+        &self,
+        project_id: &str,
+        title: &str,
+        extra_glossary_path: Option<&str>,
+    ) -> Result<HashMap<String, String>, String> {
+        let mut merged = HashMap::new();
+        if let Some(p) = extra_glossary_path.filter(|s| !s.trim().is_empty()) {
+            let path = std::path::Path::new(p.trim());
+            if path.is_file() {
+                if let Ok(gs) = GlossaryStore::load_file(path) {
+                    merged.extend(gs.into_map());
+                }
+            }
+        }
+        merged.extend(self.get_external_glossary());
+        {
+            let _io = self.project_io_lock.lock().await;
+            let mut proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
+            let pruned = prune_polluted_single_char_entries(&mut proj);
+            if pruned > 0 {
+                let _ = save_project_atomic(&proj);
+                okm_core::logging::append_default_log(
+                    "info",
+                    "ai-trans",
+                    &format!("Pruned {pruned} polluted single-char entries from project={project_id}"),
+                );
+            }
+            merged.extend(to_dictionary_map(&proj));
+        }
+        Ok(merged)
+    }
+
+    pub async fn push_external_glossary_to_active_sessions(
+        self: &Arc<Self>,
+        app_handle: &AppHandle,
+        sessions: &Arc<SessionManager>,
+    ) -> Result<usize, String> {
+        let ext = self.get_external_glossary();
+        let list = sessions.list_sessions().await;
+        let mut pushed = 0usize;
+        for s in list {
+            let Some(ref ready) = s.ready else { continue };
+            if !ready.capabilities.iter().any(|c| c == okm_protocol::capability::TRANSLATION) {
+                continue;
+            }
+            let existing = self.get_realtime_status(&s.session_id).await;
+            if let Some(st) = existing.filter(|x| x.mode != RealtimeMode::Off) {
+                let n = self
+                    .sync_session_dict(sessions, &s.session_id, &st.project_id, &ready.game_title, None)
+                    .await?;
+                pushed = pushed.max(n);
+            } else if !ext.is_empty() {
+                let st = self
+                    .set_session_translation(
+                        app_handle.clone(),
+                        Arc::clone(sessions),
+                        s.session_id.clone(),
+                        ready.game_title.clone(),
+                        ready.game_title.clone(),
+                        RealtimeMode::LocalOnly,
+                        None,
+                        None,
+                    )
+                    .await?;
+                pushed = pushed.max(st.dict_size);
+            }
+        }
+        Ok(pushed)
+    }
+
+    pub fn get_ai_settings_public(&self) -> Result<AiProviderSettingsPublic, String> {
+        let guard = self.ai_store.lock().map_err(|e| e.to_string())?;
+        Ok(guard.to_public())
+    }
+
+    pub fn save_ai_provider(
+        &self,
+        input: SaveAiProviderInput,
+    ) -> Result<AiProviderSettingsPublic, String> {
+        let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
+        guard.upsert_provider(input).map_err(|e| e.to_string())?;
+        guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        Ok(guard.to_public())
+    }
+
+    pub fn delete_ai_provider(&self, id: &str) -> Result<AiProviderSettingsPublic, String> {
+        let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
+        guard.delete_provider(id);
+        guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        Ok(guard.to_public())
+    }
+
+    pub fn set_active_ai_provider(
+        &self,
+        id: Option<String>,
+    ) -> Result<AiProviderSettingsPublic, String> {
+        let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
+        guard.active_provider_id = id.filter(|s| !s.trim().is_empty());
+        guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        Ok(guard.to_public())
+    }
+
+    pub fn save_ai_global_prefs(
+        &self,
+        default_source_lang: String,
+        default_target_lang: String,
+        prompt_preset: String,
+        custom_system_prompt: String,
+    ) -> Result<AiProviderSettingsPublic, String> {
+        let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
+        if !default_source_lang.trim().is_empty() {
+            guard.default_source_lang = default_source_lang.trim().to_string();
+        }
+        if !default_target_lang.trim().is_empty() {
+            guard.default_target_lang = default_target_lang.trim().to_string();
+        }
+        if !prompt_preset.trim().is_empty() {
+            guard.prompt_preset = prompt_preset.trim().to_string();
+        }
+        guard.custom_system_prompt = custom_system_prompt;
+        guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        Ok(guard.to_public())
+    }
+
+    pub fn resolve_provider_and_key(
+        &self,
+        provider_id: Option<&str>,
+    ) -> Result<(AiProviderConfig, String, String, String, String), String> {
+        let guard = self.ai_store.lock().map_err(|e| e.to_string())?;
+        let provider = guard
+            .resolve_provider(provider_id)
+            .cloned()
+            .ok_or_else(|| "请先在「AI 提供商」页面添加并启用至少一个 AI 提供商".to_string())?;
+        let key = AiProviderStore::decrypt_api_key(&provider).map_err(|e| e.to_string())?;
+        let sys_prompt = guard.resolved_system_prompt();
+        let src_lang = guard.default_source_lang.clone();
+        let tgt_lang = guard.default_target_lang.clone();
+        Ok((provider, key, sys_prompt, src_lang, tgt_lang))
+    }
+
+    pub async fn test_provider(&self, provider_id: &str) -> Result<ProviderTestResult, String> {
+        let (provider, key, _sys, src_lang, tgt_lang) =
+            self.resolve_provider_and_key(Some(provider_id))?;
+        Ok(test_provider_connection(&provider, &key, &src_lang, &tgt_lang).await)
+    }
+
+    pub async fn fetch_models(&self, provider_id: &str) -> Result<Vec<String>, String> {
+        let (provider, key, _sys, _src, _tgt) =
+            self.resolve_provider_and_key(Some(provider_id))?;
+        fetch_provider_models(&provider, &key)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn translate_single_entry(
+        &self,
+        app_handle: &AppHandle,
+        project_id: &str,
+        title: &str,
+        original: &str,
+        provider_id: Option<&str>,
+    ) -> Result<TranslationEntry, String> {
+        let (provider, key, sys_prompt, src_lang, tgt_lang) =
+            self.resolve_provider_and_key(provider_id)?;
+
+        let (ctx, terms, proj_src, proj_tgt) = {
+            let _io = self.project_io_lock.lock().await;
+            let proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
+            let ctx = proj
+                .entries
+                .iter()
+                .find(|e| e.original == original)
+                .map(|e| e.context.clone())
+                .unwrap_or_default();
+            (
+                ctx,
+                proj.term_glossary.clone(),
+                if proj.source_lang.is_empty() {
+                    src_lang
+                } else {
+                    proj.source_lang
+                },
+                if proj.target_lang.is_empty() {
+                    tgt_lang
+                } else {
+                    proj.target_lang
+                },
+            )
+        };
+
+        let items = vec![BatchTranslateItem {
+            index: 0,
+            original: original.to_string(),
+            context: ctx,
+        }];
+        let res = translate_batch(
+            &provider,
+            &key,
+            &sys_prompt,
+            &proj_src,
+            &proj_tgt,
+            &items,
+            &terms,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let translated = res
+            .translations
+            .get(&0)
+            .cloned()
+            .ok_or_else(|| "AI 未返回该条目译文".to_string())?;
+        let warning = check_control_token_mismatch(original, &translated);
+        let now = now_unix_secs();
+
+        let _io = self.project_io_lock.lock().await;
+        let mut proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
+        let updated_entry = if let Some(entry) = proj.entries.iter_mut().find(|e| e.original == original) {
+            entry.translated = translated;
+            entry.status = TranslationStatus::Machine;
+            entry.warning = warning;
+            entry.updated_at = now;
+            entry.clone()
+        } else {
+            let entry = TranslationEntry {
+                original: original.to_string(),
+                translated,
+                context: String::new(),
+                status: TranslationStatus::Machine,
+                locked: false,
+                warning,
+                updated_at: now,
+            };
+            proj.entries.push(entry.clone());
+            entry
+        };
+        proj.updated_at = now;
+        save_project_atomic(&proj).map_err(|e| e.to_string())?;
+        self.emit_project_updated(app_handle, &proj.project_id, 0, 1, proj.entries.len());
+        Ok(updated_entry)
+    }
+
+    pub async fn get_batch_status(&self, project_id: &str) -> Option<BatchJobStatus> {
+        let guard = self.batch_jobs.lock().await;
+        guard.get(project_id).map(|h| h.status.clone())
+    }
+
+    pub async fn cancel_batch(&self, project_id: &str) -> bool {
+        let guard = self.batch_jobs.lock().await;
+        if let Some(h) = guard.get(project_id) {
+            h.cancel.store(true, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn start_batch_translation(
+        self: &Arc<Self>,
+        app_handle: AppHandle,
+        sessions: Arc<SessionManager>,
+        project_id: String,
+        title: String,
+        provider_id: Option<String>,
+        scope: BatchScope,
+        selected_originals: Vec<String>,
+    ) -> Result<BatchJobStatus, String> {
+        {
+            let guard = self.batch_jobs.lock().await;
+            if let Some(existing) = guard.get(&project_id) {
+                if existing.status.running {
+                    return Err("该项目已有批量翻译任务正在运行中".into());
+                }
+            }
+        }
+
+        let (provider, key, sys_prompt, default_src, default_tgt) =
+            self.resolve_provider_and_key(provider_id.as_deref())?;
+
+        let (items_to_translate, terms, src_lang, tgt_lang) = {
+            let _io = self.project_io_lock.lock().await;
+            let proj = load_or_create_project(&project_id, &title).map_err(|e| e.to_string())?;
+            let selected_set: HashSet<String> = selected_originals.into_iter().collect();
+            let mut items = Vec::new();
+            for (idx, entry) in proj.entries.iter().enumerate() {
+                let take = match scope {
+                    BatchScope::UntranslatedOnly => {
+                        !entry.locked && entry.translated.trim().is_empty()
+                    }
+                    BatchScope::AllUnlocked => !entry.locked,
+                    BatchScope::Selected => !entry.locked && selected_set.contains(&entry.original),
+                };
+                if take {
+                    items.push(BatchTranslateItem {
+                        index: idx,
+                        original: entry.original.clone(),
+                        context: entry.context.clone(),
+                    });
+                }
+            }
+            (
+                items,
+                proj.term_glossary.clone(),
+                if proj.source_lang.is_empty() {
+                    default_src
+                } else {
+                    proj.source_lang
+                },
+                if proj.target_lang.is_empty() {
+                    default_tgt
+                } else {
+                    proj.target_lang
+                },
+            )
+        };
+
+        let total = items_to_translate.len();
+        let initial_status = BatchJobStatus {
+            project_id: project_id.clone(),
+            running: total > 0,
+            total,
+            completed: 0,
+            failed: 0,
+            last_error: None,
+        };
+
+        if total == 0 {
+            let _ = app_handle.emit("okm:translation-progress", initial_status.clone());
+            return Ok(initial_status);
+        }
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut guard = self.batch_jobs.lock().await;
+            guard.insert(
+                project_id.clone(),
+                BatchJobHandle {
+                    cancel: Arc::clone(&cancel_flag),
+                    status: initial_status.clone(),
+                },
+            );
+        }
+        let _ = app_handle.emit("okm:translation-progress", initial_status.clone());
+
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            let batch_size = provider.batch_size.clamp(1, 50);
+            let concurrency = provider.concurrency.clamp(1, 8);
+            okm_core::logging::append_default_log(
+                "info",
+                "ai-batch",
+                &format!(
+                    "Started batch translation for project={} total={} batch_size={} concurrency={} model={}",
+                    project_id, total, batch_size, concurrency, provider.model
+                ),
+            );
+
+            let chunks: Vec<Vec<BatchTranslateItem>> = items_to_translate
+                .chunks(batch_size)
+                .map(|c| c.to_vec())
+                .collect();
+            let mut chunk_iter = chunks.into_iter();
+            let mut join_set = tokio::task::JoinSet::new();
+
+            loop {
+                while !cancel_flag.load(Ordering::Relaxed) && join_set.len() < concurrency {
+                    let Some(chunk_vec) = chunk_iter.next() else {
+                        break;
+                    };
+                    let p_cfg = provider.clone();
+                    let p_key = key.clone();
+                    let s_prompt = sys_prompt.clone();
+                    let s_lang = src_lang.clone();
+                    let t_lang = tgt_lang.clone();
+                    let terms_cl = terms.clone();
+
+                    join_set.spawn(async move {
+                        let chunk_len = chunk_vec.len();
+                        let res = translate_batch(
+                            &p_cfg,
+                            &p_key,
+                            &s_prompt,
+                            &s_lang,
+                            &t_lang,
+                            &chunk_vec,
+                            &terms_cl,
+                        )
+                        .await;
+                        (chunk_vec, chunk_len, res)
+                    });
+                }
+
+                if join_set.is_empty() {
+                    break;
+                }
+
+                let joined = tokio::select! {
+                    res = join_set.join_next() => res,
+                    _ = async {
+                        while !cancel_flag.load(Ordering::Relaxed) {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        }
+                    } => {
+                        join_set.abort_all();
+                        while join_set.join_next().await.is_some() {}
+                        break;
+                    }
+                };
+
+                let Some(Ok((chunk_vec, chunk_len, res))) = joined else {
+                    continue;
+                };
+                let mut delta_entries = Map::new();
+                let mut err_msg: Option<String> = None;
+                let mut ok_count = 0usize;
+                let mut fail_count = 0usize;
+
+                match res {
+                    Ok(out) => {
+                        let _io = runtime.project_io_lock.lock().await;
+                        if let Ok(mut proj) = load_or_create_project(&project_id, &title) {
+                            let now = now_unix_secs();
+                            for item in &chunk_vec {
+                                if let Some(tr) = out.translations.get(&item.index) {
+                                    if let Some(entry) = proj.entries.get_mut(item.index) {
+                                        if entry.original == item.original && !entry.locked {
+                                            entry.translated = tr.clone();
+                                            entry.status = TranslationStatus::Machine;
+                                            entry.warning = out.warnings.get(&item.index).cloned();
+                                            entry.updated_at = now;
+                                            delta_entries.insert(
+                                                entry.original.clone(),
+                                                Value::String(tr.clone()),
+                                            );
+                                            ok_count += 1;
+                                        }
+                                    }
+                                } else {
+                                    fail_count += 1;
+                                }
+                            }
+                            proj.updated_at = now;
+                            let _ = save_project_atomic(&proj);
+                            runtime.emit_project_updated(
+                                &app_handle,
+                                &proj.project_id,
+                                0,
+                                ok_count,
+                                proj.entries.len(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        fail_count = chunk_len;
+                        let msg = e.to_string();
+                        okm_core::logging::append_default_log(
+                            "warn",
+                            "ai-batch",
+                            &format!("Batch chunk failed for project={project_id}: {msg}"),
+                        );
+                        err_msg = Some(msg);
+                    }
+                }
+
+                // Push delta to any active realtime session bound to this project
+                if !delta_entries.is_empty() {
+                    let bound_sids: Vec<String> = {
+                        let rs = runtime.realtime_sessions.lock().await;
+                        rs.iter()
+                            .filter(|(_, h)| {
+                                h.status.project_id == project_id
+                                    && h.status.mode != RealtimeMode::Off
+                            })
+                            .map(|(sid, _)| sid.clone())
+                            .collect()
+                    };
+                    for sid in bound_sids {
+                        let _ = sessions
+                            .call(
+                                &sid,
+                                "translation.setEntries",
+                                json!({ "entries": Value::Object(delta_entries.clone()), "replace": false }),
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    }
+                }
+
+                let updated_status = {
+                    let mut guard = runtime.batch_jobs.lock().await;
+                    if let Some(h) = guard.get_mut(&project_id) {
+                        h.status.completed += ok_count;
+                        h.status.failed += fail_count;
+                        if err_msg.is_some() {
+                            h.status.last_error = err_msg;
+                        }
+                        h.status.clone()
+                    } else {
+                        BatchJobStatus {
+                            project_id: project_id.clone(),
+                            running: false,
+                            total,
+                            completed: ok_count,
+                            failed: fail_count,
+                            last_error: err_msg,
+                        }
+                    }
+                };
+                let _ = app_handle.emit("okm:translation-progress", updated_status);
+            }
+
+            let final_status = {
+                let mut guard = runtime.batch_jobs.lock().await;
+                if let Some(h) = guard.get_mut(&project_id) {
+                    h.status.running = false;
+                    h.status.clone()
+                } else {
+                    BatchJobStatus {
+                        project_id: project_id.clone(),
+                        running: false,
+                        total,
+                        completed: 0,
+                        failed: 0,
+                        last_error: None,
+                    }
+                }
+            };
+            okm_core::logging::append_default_log(
+                "info",
+                "ai-batch",
+                &format!(
+                    "Finished batch translation for project={} completed={} failed={}",
+                    project_id, final_status.completed, final_status.failed
+                ),
+            );
+            let _ = app_handle.emit("okm:translation-progress", final_status);
+        });
+
+        Ok(initial_status)
+    }
+
+    async fn push_dictionary_to_session(
+        sessions: &SessionManager,
+        session_id: &str,
+        dict: &HashMap<String, String>,
+    ) -> Result<usize, String> {
+        let total = dict.len();
+        if total == 0 {
+            sessions
+                .call(
+                    session_id,
+                    "translation.setEntries",
+                    json!({ "entries": {}, "replace": true }),
+                    Duration::from_secs(8),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(0);
+        }
+
+        let pairs: Vec<(&String, &String)> = dict.iter().collect();
+        for (chunk_idx, chunk) in pairs.chunks(500).enumerate() {
+            let mut map = Map::new();
+            for (k, v) in chunk {
+                map.insert((*k).clone(), Value::String((*v).clone()));
+            }
+            sessions
+                .call(
+                    session_id,
+                    "translation.setEntries",
+                    json!({
+                        "entries": Value::Object(map),
+                        "replace": chunk_idx == 0
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(total)
+    }
+
+    pub async fn sync_session_dict(
+        &self,
+        sessions: &SessionManager,
+        session_id: &str,
+        project_id: &str,
+        title: &str,
+        extra_glossary_path: Option<&str>,
+    ) -> Result<usize, String> {
+        let dict = self
+            .build_merged_dictionary(project_id, title, extra_glossary_path)
+            .await?;
+        Self::push_dictionary_to_session(sessions, session_id, &dict).await
+    }
+
+    pub async fn get_realtime_status(&self, session_id: &str) -> Option<RealtimeTranslationStatus> {
+        let guard = self.realtime_sessions.lock().await;
+        guard.get(session_id).map(|h| h.status.clone())
+    }
+
+    pub async fn stop_session(&self, session_id: &str) {
+        let removed = self.realtime_sessions.lock().await.remove(session_id);
+        if let Some(h) = removed {
+            h.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub async fn set_session_translation(
+        self: &Arc<Self>,
+        app_handle: AppHandle,
+        sessions: Arc<SessionManager>,
+        session_id: String,
+        project_id: String,
+        title: String,
+        mode: RealtimeMode,
+        provider_id: Option<String>,
+        extra_glossary_path: Option<String>,
+    ) -> Result<RealtimeTranslationStatus, String> {
+        // Cancel previous poller for this session if any
+        if let Some(prev) = self.realtime_sessions.lock().await.remove(&session_id) {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+
+        if mode == RealtimeMode::Off {
+            let _ = sessions
+                .call(
+                    &session_id,
+                    "translation.configure",
+                    json!({ "enabled": false, "captureUntranslated": false }),
+                    Duration::from_secs(5),
+                )
+                .await;
+            let st = RealtimeTranslationStatus {
+                session_id: session_id.clone(),
+                project_id,
+                mode: RealtimeMode::Off,
+                provider_id,
+                dict_size: 0,
+                hit_count: 0,
+                miss_count: 0,
+                captured_count: 0,
+                ai_translated_count: 0,
+                last_error: None,
+            };
+            let _ = app_handle.emit("okm:realtime-translation", st.clone());
+            return Ok(st);
+        }
+
+        // Validate AI provider upfront if LocalPlusAi
+        if mode == RealtimeMode::LocalPlusAi {
+            let _ = self.resolve_provider_and_key(provider_id.as_deref())?;
+        }
+
+        let dict_size = self
+            .sync_session_dict(
+                &sessions,
+                &session_id,
+                &project_id,
+                &title,
+                extra_glossary_path.as_deref(),
+            )
+            .await?;
+
+        sessions
+            .call(
+                &session_id,
+                "translation.configure",
+                json!({ "enabled": true, "captureUntranslated": true, "maxCaptured": 2000 }),
+                Duration::from_secs(5),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let initial_status = RealtimeTranslationStatus {
+            session_id: session_id.clone(),
+            project_id: project_id.clone(),
+            mode,
+            provider_id: provider_id.clone(),
+            dict_size,
+            hit_count: 0,
+            miss_count: 0,
+            captured_count: 0,
+            ai_translated_count: 0,
+            last_error: None,
+        };
+        {
+            let mut guard = self.realtime_sessions.lock().await;
+            guard.insert(
+                session_id.clone(),
+                RealtimeSessionHandle {
+                    cancel: Arc::clone(&cancel_flag),
+                    status: initial_status.clone(),
+                },
+            );
+        }
+        let _ = app_handle.emit("okm:realtime-translation", initial_status.clone());
+
+        let runtime = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut in_flight: HashSet<String> = HashSet::new();
+            let mut pending_ai: Vec<(String, String)> = Vec::new();
+            let mut last_flush = tokio::time::Instant::now();
+            let mut consecutive_poll_errors = 0u32;
+
+            while !cancel_flag.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if cancel_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let poll_res = sessions
+                    .call(
+                        &session_id,
+                        "translation.pollCaptured",
+                        json!({ "limit": 100 }),
+                        Duration::from_secs(6),
+                    )
+                    .await;
+
+                let val = match poll_res {
+                    Ok(v) => {
+                        consecutive_poll_errors = 0;
+                        v
+                    }
+                    Err(e) => {
+                        let still_alive = sessions
+                            .list_sessions()
+                            .await
+                            .iter()
+                            .any(|s| s.session_id == session_id);
+                        if !still_alive {
+                            okm_core::logging::append_default_log(
+                                "info",
+                                "ai-trans",
+                                &format!("Realtime poller stopped: session {session_id} disconnected"),
+                            );
+                            break;
+                        }
+                        consecutive_poll_errors += 1;
+                        if consecutive_poll_errors == 1 || consecutive_poll_errors % 5 == 0 {
+                            okm_core::logging::append_default_log(
+                                "warn",
+                                "ai-trans",
+                                &format!(
+                                    "Realtime pollCaptured transient error #{consecutive_poll_errors} for {session_id}: {e}"
+                                ),
+                            );
+                        }
+                        if consecutive_poll_errors >= 20 {
+                            okm_core::logging::append_default_log(
+                                "warn",
+                                "ai-trans",
+                                &format!("Realtime poller aborted after 20 consecutive errors for {session_id}"),
+                            );
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        continue;
+                    }
+                };
+
+                let hit_count = val["hitCount"].as_u64().unwrap_or(0);
+                let miss_count = val["missCount"].as_u64().unwrap_or(0);
+                let dict_size_live = val["dictSize"].as_u64().unwrap_or(dict_size as u64) as usize;
+
+                let mut newly_captured = Vec::new();
+                if let Some(arr) = val["items"].as_array() {
+                    for it in arr {
+                        if let Some(orig) = it["original"].as_str() {
+                            let ctx = it["context"].as_str().unwrap_or("runtime").to_string();
+                            newly_captured.push((orig.to_string(), ctx));
+                        }
+                    }
+                }
+
+                if !newly_captured.is_empty() {
+                    let mut instant_hits = Map::new();
+                    {
+                        let _io = runtime.project_io_lock.lock().await;
+                        if let Ok(mut proj) = load_or_create_project(&project_id, &title) {
+                            let added = merge_extracted_items(&mut proj, &newly_captured);
+                            if added > 0 {
+                                let _ = save_project_atomic(&proj);
+                                runtime.emit_project_updated(
+                                    &app_handle,
+                                    &proj.project_id,
+                                    added,
+                                    0,
+                                    proj.entries.len(),
+                                );
+                            }
+                            let translated_map: HashMap<String, String> = proj
+                                .entries
+                                .iter()
+                                .filter(|e| !e.translated.trim().is_empty())
+                                .map(|e| (e.original.clone(), e.translated.clone()))
+                                .collect();
+                            let multiline_sublines: HashSet<String> = newly_captured
+                                .iter()
+                                .filter(|(orig, _)| orig.contains('\n'))
+                                .flat_map(|(orig, _)| orig.lines().map(|l| l.to_string()))
+                                .collect();
+                            for (orig, ctx) in &newly_captured {
+                                if !is_translatable_text(orig) {
+                                    continue;
+                                }
+                                if let Some(existing_tr) = translated_map.get(orig) {
+                                    instant_hits.insert(orig.clone(), Value::String(existing_tr.clone()));
+                                } else if mode == RealtimeMode::LocalPlusAi {
+                                    if !orig.contains('\n') && multiline_sublines.contains(orig) {
+                                        continue;
+                                    }
+                                    if in_flight.insert(orig.clone()) {
+                                        pending_ai.push((orig.clone(), ctx.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !instant_hits.is_empty() {
+                        let _ = sessions
+                            .call(
+                                &session_id,
+                                "translation.setEntries",
+                                json!({
+                                    "entries": Value::Object(instant_hits),
+                                    "replace": false
+                                }),
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    }
+                }
+
+                let has_dialogue = pending_ai.iter().any(|(_, c)| {
+                    matches!(
+                        c.as_str(),
+                        "message"
+                            | "window"
+                            | "choice"
+                            | "speaker"
+                            | "tyrano.text"
+                            | "tyrano.glink"
+                            | "tyrano.speaker"
+                            | "tyrano.ptext"
+                            | "Game_Message"
+                            | "Window_Base.draw_text"
+                            | "Window_Base.draw_text_ex"
+                            | "Bitmap.draw_text"
+                            | "renpy.say"
+                            | "kag.ch"
+                            | "srpg.message"
+                            | "srpg.drawText"
+                            | "srpg.keyword"
+                            | "srpg.rangeText"
+                            | "srpg.title"
+                            | "srpg.screenTop"
+                            | "srpg.screenBottom"
+                            | "srpg.sign"
+                            | "wolf.message"
+                            | "wolf.choice"
+                            | "wolf.parse"
+                            | "wolf.draw"
+                            | "wolf.title"
+                    )
+                });
+                let should_flush_ai = mode == RealtimeMode::LocalPlusAi
+                    && !pending_ai.is_empty()
+                    && (has_dialogue
+                        || pending_ai.len() >= 10
+                        || last_flush.elapsed() >= Duration::from_millis(150));
+
+                let mut ai_done_now = 0usize;
+                let mut ai_err_now: Option<String> = None;
+
+                if should_flush_ai {
+                    last_flush = tokio::time::Instant::now();
+                    let batch_pairs: Vec<(String, String)> =
+                        pending_ai.drain(..pending_ai.len().min(15)).collect();
+                    if let Ok((p_cfg, p_key, sys_prompt, def_src, def_tgt)) =
+                        runtime.resolve_provider_and_key(provider_id.as_deref())
+                    {
+                        let (terms, src_l, tgt_l) = {
+                            let _io = runtime.project_io_lock.lock().await;
+                            if let Ok(proj) = load_or_create_project(&project_id, &title) {
+                                (
+                                    proj.term_glossary,
+                                    if proj.source_lang.is_empty() {
+                                        def_src
+                                    } else {
+                                        proj.source_lang
+                                    },
+                                    if proj.target_lang.is_empty() {
+                                        def_tgt
+                                    } else {
+                                        proj.target_lang
+                                    },
+                                )
+                            } else {
+                                (HashMap::new(), def_src, def_tgt)
+                            }
+                        };
+
+                        let batch_items: Vec<BatchTranslateItem> = batch_pairs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (o, c))| BatchTranslateItem {
+                                index: i,
+                                original: o.clone(),
+                                context: c.clone(),
+                            })
+                            .collect();
+
+                        match translate_batch(
+                            &p_cfg,
+                            &p_key,
+                            &sys_prompt,
+                            &src_l,
+                            &tgt_l,
+                            &batch_items,
+                            &terms,
+                        )
+                        .await
+                        {
+                            Ok(out) => {
+                                let mut delta = Map::new();
+                                {
+                                    let _io = runtime.project_io_lock.lock().await;
+                                    if let Ok(mut proj) = load_or_create_project(&project_id, &title)
+                                    {
+                                        let now = now_unix_secs();
+                                        let mut index_map: HashMap<String, usize> = proj
+                                            .entries
+                                            .iter()
+                                            .enumerate()
+                                            .map(|(i, e)| (e.original.clone(), i))
+                                            .collect();
+                                        for (idx, (orig, _ctx)) in batch_pairs.iter().enumerate() {
+                                            in_flight.remove(orig);
+                                            if let Some(tr) = out.translations.get(&idx) {
+                                                if let Some(&ei) = index_map.get(orig) {
+                                                    if !proj.entries[ei].locked {
+                                                        proj.entries[ei].translated = tr.clone();
+                                                        proj.entries[ei].status =
+                                                            TranslationStatus::Machine;
+                                                        proj.entries[ei].warning =
+                                                            out.warnings.get(&idx).cloned();
+                                                        proj.entries[ei].updated_at = now;
+                                                    }
+                                                } else {
+                                                    let ei = proj.entries.len();
+                                                    index_map.insert(orig.clone(), ei);
+                                                    proj.entries.push(TranslationEntry {
+                                                        original: orig.clone(),
+                                                        translated: tr.clone(),
+                                                        context: "realtime".into(),
+                                                        status: TranslationStatus::Machine,
+                                                        locked: false,
+                                                        warning: out.warnings.get(&idx).cloned(),
+                                                        updated_at: now,
+                                                    });
+                                                }
+                                                delta.insert(orig.clone(), Value::String(tr.clone()));
+                                                if orig.contains('\n') {
+                                                    let o_lines: Vec<&str> = orig.lines().collect();
+                                                    let t_lines: Vec<&str> = tr.lines().collect();
+                                                    if o_lines.len() == t_lines.len() {
+                                                        for (ol, tl) in o_lines.into_iter().zip(t_lines.into_iter()) {
+                                                            if !ol.trim().is_empty() && !tl.trim().is_empty() {
+                                                                delta.insert(ol.to_string(), Value::String(tl.to_string()));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                ai_done_now += 1;
+                                            }
+                                        }
+                                        proj.updated_at = now;
+                                        let _ = save_project_atomic(&proj);
+                                        if ai_done_now > 0 {
+                                            runtime.emit_project_updated(
+                                                &app_handle,
+                                                &proj.project_id,
+                                                0,
+                                                ai_done_now,
+                                                proj.entries.len(),
+                                            );
+                                        }
+                                    }
+                                }
+                                if !delta.is_empty() {
+                                    let _ = sessions
+                                        .call(
+                                            &session_id,
+                                            "translation.setEntries",
+                                            json!({
+                                                "entries": Value::Object(delta),
+                                                "replace": false
+                                            }),
+                                            Duration::from_secs(5),
+                                        )
+                                        .await;
+                                }
+                            }
+                            Err(e) => {
+                                for (orig, _) in &batch_pairs {
+                                    in_flight.remove(orig);
+                                }
+                                let err_str = e.to_string();
+                                ai_err_now = Some(err_str);
+                            }
+                        }
+                    }
+                }
+
+                let updated = {
+                    let mut guard = runtime.realtime_sessions.lock().await;
+                    let Some(handle) = guard.get_mut(&session_id) else {
+                        break;
+                    };
+                    handle.status.dict_size = dict_size_live;
+                    handle.status.hit_count = hit_count;
+                    handle.status.miss_count = miss_count;
+                    handle.status.captured_count += newly_captured.len();
+                    handle.status.ai_translated_count += ai_done_now;
+                    if ai_err_now.is_some() {
+                        handle.status.last_error = ai_err_now;
+                    } else if ai_done_now > 0 {
+                        handle.status.last_error = None;
+                    }
+                    handle.status.clone()
+                };
+                let _ = app_handle.emit("okm:realtime-translation", updated);
+            }
+        });
+
+        Ok(initial_status)
+    }
+}
+
+#[cfg(windows)]
+pub async fn pick_open_translation_file_dialog() -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(|| win_file_dialog(false, "选择要导入的翻译文本文件", "", ""))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+pub async fn pick_save_translation_file_dialog(
+    default_name: String,
+    default_ext: String,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        win_file_dialog(true, "导出翻译文本文件", &default_name, &default_ext)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(not(windows))]
+pub async fn pick_open_translation_file_dialog() -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[cfg(not(windows))]
+pub async fn pick_save_translation_file_dialog(
+    _default_name: String,
+    _default_ext: String,
+) -> Result<Option<String>, String> {
+    Ok(None)
+}
+
+#[cfg(windows)]
+fn win_file_dialog(
+    save: bool,
+    title_str: &str,
+    default_name: &str,
+    default_ext: &str,
+) -> Result<Option<String>, String> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: usize,
+        lpfn_hook: *mut c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+    let filter: Vec<u16> = "Translation Files (*.json;*.csv;*.txt)\0*.json;*.csv;*.txt\0JSON (*.json)\0*.json\0CSV (*.csv)\0*.csv\0Text (*.txt)\0*.txt\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = format!("{title_str}\0").encode_utf16().collect();
+    let def_ext: Vec<u16> = format!("{default_ext}\0").encode_utf16().collect();
+    let mut buf = vec![0u16; 4096];
+    if !default_name.is_empty() {
+        let name_u16: Vec<u16> = default_name.encode_utf16().collect();
+        let copy_len = name_u16.len().min(buf.len() - 1);
+        buf[..copy_len].copy_from_slice(&name_u16[..copy_len]);
+    }
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: std::ptr::null_mut(),
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: if save { 0x0000_0002 | 0x0000_0800 } else { 0x0000_1808 },
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: if default_ext.is_empty() {
+            std::ptr::null()
+        } else {
+            def_ext.as_ptr()
+        },
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null_mut(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if ok == 0 {
+        return Ok(None);
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Ok(Some(String::from_utf16_lossy(&buf[..end])))
+}
