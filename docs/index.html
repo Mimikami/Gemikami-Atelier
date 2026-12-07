@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Gemikami Atelier（基米神工坊）— 多引擎游戏修改与实时 AI 翻译框架</title>
+  <title>Gemikami Atelier（基米神工坊）— 多引擎游戏修改与实时 AI 翻译</title>
   <meta
     name="description"
-    content="开源净室多引擎同人游戏运行期修改器与实时 AI 翻译工作台，支持 RPG Maker、WOLF RPG、TyranoScript、Ren'Py、KiriKiri、SRPG Studio，Windows x86/x64 原生免装便携版。"
+    content="开源免费的多引擎同人游戏修改器与实时 AI 翻译工具，支持 RPG Maker、WOLF RPG、TyranoScript、Ren'Py、KiriKiri、SRPG Studio，Windows 解压即用。"
   />
   <meta
     name="keywords"
@@ -17,10 +17,10 @@
   <!-- Open Graph / Twitter Card -->
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="Gemikami Atelier" />
-  <meta property="og:title" content="Gemikami Atelier（基米神工坊）— 多引擎游戏修改与实时 AI 翻译框架" />
+  <meta property="og:title" content="Gemikami Atelier（基米神工坊）— 多引擎游戏修改与实时 AI 翻译" />
   <meta
     property="og:description"
-    content="开源净室多引擎同人游戏运行期修改器与实时 AI 翻译工作台，支持 7 大主流引擎修改与 5 大引擎实时 AI 翻译。"
+    content="开源免费的多引擎同人游戏修改器与实时 AI 翻译工具，支持 7 款主流引擎修改与 5 款引擎实时 AI 翻译。"
   />
   <meta property="og:url" content="https://mimikami.github.io/Gemikami-Atelier/" />
   <meta property="og:image" content="https://mimikami.github.io/Gemikami-Atelier/assets/app-icon-512.png" />
@@ -28,7 +28,7 @@
   <meta name="twitter:title" content="Gemikami Atelier（基米神工坊）" />
   <meta
     name="twitter:description"
-    content="Clean-room open-source multi-engine runtime game modifier & realtime AI translation studio."
+    content="Free open-source multi-engine game modifier and live AI translation tool."
   />
   <meta name="twitter:image" content="https://mimikami.github.io/Gemikami-Atelier/assets/app-icon-512.png" />
 
@@ -73,7 +73,7 @@
           "url": "https://mimikami.github.io/Gemikami-Atelier/",
           "downloadUrl": "https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.2.5/Gemikami-Atelier-v0.2.5-windows-x64.zip",
           "image": "https://mimikami.github.io/Gemikami-Atelier/assets/app-icon-512.png",
-          "description": "Clean-room open-source multi-engine runtime game modification framework and realtime AI translation workbench."
+          "description": "Free open-source multi-engine game modifier and live AI translation tool."
         }
       ]
     }
@@ -99,8 +99,8 @@
 
       <nav class="nav-links" aria-label="Primary">
         <a href="#overview" data-i18n="nav.overview">概览</a>
-        <a href="#modding" data-i18n="nav.modding">运行期修改</a>
-        <a href="#translation" data-i18n="nav.translation">实时 AI 翻译</a>
+        <a href="#modding" data-i18n="nav.modding">游戏修改</a>
+        <a href="#translation" data-i18n="nav.translation">AI 翻译</a>
         <a href="#engines" data-i18n="nav.engines">支持引擎</a>
         <a href="#download" data-i18n="nav.download">下载</a>
       </nav>
@@ -116,10 +116,10 @@
           <button type="button" data-theme-btn="system" data-i18n-title="theme.system" title="跟随系统" aria-pressed="false">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
           </button>
-          <button type="button" data-theme-btn="light" data-i18n-title="theme.light" title="星光晨雾（浅色）" aria-pressed="false">
+          <button type="button" data-theme-btn="light" data-i18n-title="theme.light" title="浅色模式" aria-pressed="false">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
           </button>
-          <button type="button" data-theme-btn="dark" class="is-active" data-i18n-title="theme.dark" title="星夜工坊（深色）" aria-pressed="true">
+          <button type="button" data-theme-btn="dark" class="is-active" data-i18n-title="theme.dark" title="深色模式" aria-pressed="true">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
           </button>
         </div>
@@ -144,8 +144,8 @@
 
     <div id="mobile-drawer" class="mobile-drawer">
       <a href="#overview" data-i18n="nav.overview">概览</a>
-      <a href="#modding" data-i18n="nav.modding">运行期修改</a>
-      <a href="#translation" data-i18n="nav.translation">实时 AI 翻译</a>
+      <a href="#modding" data-i18n="nav.modding">游戏修改</a>
+      <a href="#translation" data-i18n="nav.translation">AI 翻译</a>
       <a href="#engines" data-i18n="nav.engines">支持引擎</a>
       <a href="#download" data-i18n="nav.download">下载</a>
       <div class="mobile-drawer-controls">
@@ -158,10 +158,10 @@
           <button type="button" data-theme-btn="system" data-i18n-title="theme.system" title="跟随系统" aria-pressed="false">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
           </button>
-          <button type="button" data-theme-btn="light" data-i18n-title="theme.light" title="星光晨雾（浅色）" aria-pressed="false">
+          <button type="button" data-theme-btn="light" data-i18n-title="theme.light" title="浅色模式" aria-pressed="false">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
           </button>
-          <button type="button" data-theme-btn="dark" class="is-active" data-i18n-title="theme.dark" title="星夜工坊（深色）" aria-pressed="true">
+          <button type="button" data-theme-btn="dark" class="is-active" data-i18n-title="theme.dark" title="深色模式" aria-pressed="true">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
           </button>
         </div>
@@ -179,16 +179,16 @@
               <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1l2.7 7.8L22.5 11.5l-7.8 2.7L12 22l-2.7-7.8L1.5 11.5l7.8-2.7z"/></svg>
               <span id="hero-version-badge" data-i18n="hero.badgeVersion">最新版本 v0.2.5</span>
             </span>
-            <span class="pill-badge" data-i18n="hero.badgeClean">净室开源 GPL-3.0</span>
+            <span class="pill-badge" data-i18n="hero.badgeClean">免费开源 · GPL-3.0</span>
           </div>
 
           <h1 class="hero-title">
-            <span data-i18n="hero.titleLine1">多引擎游戏</span><br />
-            <span class="hero-title-accent" data-i18n="hero.titleAccent">运行期修改与实时 AI 翻译</span>
+            <span data-i18n="hero.titleLine1">基米神工坊</span><br />
+            <span class="hero-title-accent" data-i18n="hero.titleAccent">多引擎游戏修改 × 实时 AI 翻译</span>
           </h1>
 
           <p class="hero-subtitle" data-i18n="hero.subtitle">
-            基于 Tauri v2（Rust + Vue 3）构建的净室开源桌面工坊。无需解包源码即可注入 Windows x86 / x64 同人游戏，一站完成数值修改、内置日区转区兼容与游戏内实时 AI 翻译。
+            一款免费开源的 Windows 便携工具。无需修改游戏原文件，即可在游玩时随时调整角色属性、道具与剧情开关，并自带日区防乱码与游戏内实时 AI 翻译。
           </p>
 
           <div class="hero-actions">
@@ -215,11 +215,11 @@
           <div class="hero-meta-strip">
             <span class="hero-meta-item">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-              <span data-i18n="hero.metaOs">Windows 10 / 11 (x64 &amp; x86)</span>
+              <span data-i18n="hero.metaOs">Windows 10 / 11（支持 32/64 位游戏）</span>
             </span>
             <span class="hero-meta-item">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-              <span data-i18n="hero.metaIpc">Named Pipe JSON-RPC 2.0</span>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              <span data-i18n="hero.metaSafe">不改动游戏原文件</span>
             </span>
             <span class="hero-meta-item">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/></svg>
@@ -228,7 +228,7 @@
           </div>
         </div>
 
-        <!-- Celestial Emblem Showcase -->
+        <!-- Emblem Showcase -->
         <aside class="hero-showcase" aria-label="Gemikami Atelier Emblem">
           <div class="astral-stage">
             <svg class="astral-ring-svg" viewBox="0 0 240 240" fill="none" aria-hidden="true">
@@ -257,19 +257,19 @@
           <div class="showcase-pills">
             <div class="showcase-pill violet">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
-              <span data-i18n="showcase.pill1">7 大引擎修改支持</span>
+              <span data-i18n="showcase.pill1">7 款主流引擎修改</span>
             </div>
             <div class="showcase-pill gold">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>
-              <span data-i18n="showcase.pill2">5 大引擎实时 AI 翻译</span>
+              <span data-i18n="showcase.pill2">5 款引擎实时 AI 翻译</span>
             </div>
             <div class="showcase-pill amethyst">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-              <span data-i18n="showcase.pill3">28 项内置日区兼容 Hook</span>
+              <span data-i18n="showcase.pill3">内置日区防乱码</span>
             </div>
             <div class="showcase-pill cyan">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
-              <span data-i18n="showcase.pill4">x86 / x64 双架构注入</span>
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/></svg>
+              <span data-i18n="showcase.pill4">开源免费 · 解压即用</span>
             </div>
           </div>
         </aside>
@@ -280,17 +280,17 @@
       <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 1l2.7 7.8L22.5 11.5l-7.8 2.7L12 22l-2.7-7.8L1.5 11.5l7.8-2.7z"/></svg>
     </div>
 
-    <!-- Runtime Modification Section -->
+    <!-- Game Modification Section -->
     <section id="modding" class="section reveal">
       <div class="container">
         <div class="section-header">
           <div class="section-eyebrow">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1l2.7 7.8L22.5 11.5l-7.8 2.7L12 22l-2.7-7.8L1.5 11.5l7.8-2.7z"/></svg>
-            <span data-i18n="mod.eyebrow">Runtime Modification</span>
+            <span data-i18n="mod.eyebrow">游戏修改</span>
           </div>
-          <h2 class="section-title" data-i18n="mod.title">按引擎能力自适应的运行期修改工作台</h2>
+          <h2 class="section-title" data-i18n="mod.title">边玩边改，轻松掌控游戏进度</h2>
           <p class="section-desc" data-i18n="mod.desc">
-            通过外部特征码、原生 C API / Ruby / TJS2 / JScript 桥接与 CDP 调试通道直接读写游戏运行态内存，并借助 Named Pipe 绕过本地代理与端口拦截。
+            自动识别已支持的同人游戏，只展示当前游戏可用的功能，界面直观，修改即时生效。
           </p>
         </div>
 
@@ -299,9 +299,9 @@
             <div class="card-icon">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
             </div>
-            <h3 class="card-title" data-i18n="mod.card1Title">主页与战斗控制</h3>
+            <h3 class="card-title" data-i18n="mod.card1Title">金钱、无敌与倍速</h3>
             <p class="card-text" data-i18n="mod.card1Text">
-              所持金编辑、无敌模式（HP/MP/TP 锁上限或自定义）、不遇敌、穿墙、移速与游戏倍速调节、快速跳转场景及一键战斗胜负控制。
+              随时修改所持金，开启无敌模式、不遇敌、穿墙、移动与游戏倍速，还支持一键战斗胜利或撤退。
             </p>
           </article>
 
@@ -309,29 +309,39 @@
             <div class="card-icon amethyst">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
             </div>
-            <h3 class="card-title" data-i18n="mod.card2Title">角色、队伍与背包</h3>
+            <h3 class="card-title" data-i18n="mod.card2Title">角色属性与队伍编辑</h3>
             <p class="card-text" data-i18n="mod.card2Text">
-              实时修改角色 HP/MP/TP、等级、经验、8 维基础属性与成长加值（paramPlus）、技能、装备槽，以及道具/武器/防具检索与全图鉴解锁。
+              自由调整等级、经验、HP/MP、各项基础属性、已学技能、装备栏位以及当前队伍成员。
             </p>
           </article>
 
           <article class="card">
             <div class="card-icon cyan">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/></svg>
             </div>
-            <h3 class="card-title" data-i18n="mod.card3Title">开关、变量与地图事件</h3>
+            <h3 class="card-title" data-i18n="mod.card3Title">道具与装备全图鉴</h3>
             <p class="card-text" data-i18n="mod.card3Text">
-              批量检索并修改全局开关（Switches）、全局变量（Variables）、事件独立开关（Self-Switches），支持坐标瞬移、事件流查看与触发公共事件。
+              快速搜索并增减道具、武器和防具数量，支持一键解锁全图鉴，轻松收集全物品。
             </p>
           </article>
 
           <article class="card">
             <div class="card-icon">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/></svg>
+            </div>
+            <h3 class="card-title" data-i18n="mod.card4Title">开关、变量与地图瞬移</h3>
+            <p class="card-text" data-i18n="mod.card4Text">
+              搜索并修改剧情开关与数值变量，查看当前地图事件列表、点击坐标瞬移或直接触发事件。
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon amethyst">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
             </div>
-            <h3 class="card-title" data-i18n="mod.card4Title">数据浏览器与多模式锁定</h3>
-            <p class="card-text" data-i18n="mod.card4Text">
-              树状 JSON 数据下钻浏览与脚本求值台（Python / TJS2 / JScript），支持精确值（exact）、下限（min）、上限（max）锁定与本地预设保存。
+            <h3 class="card-title" data-i18n="mod.card5Title">数值锁定与快捷预设</h3>
+            <p class="card-text" data-i18n="mod.card5Text">
+              支持浏览游戏实时数据，可将数值锁定为固定值、不低于下限或不高于上限，并保存为本地预设。
             </p>
           </article>
 
@@ -339,19 +349,9 @@
             <div class="card-icon gold">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
             </div>
-            <h3 class="card-title" data-i18n="mod.card5Title">内置纯日区兼容层（28 项 Hook）</h3>
-            <p class="card-text" data-i18n="mod.card5Text">
-              自动识别 Shift-JIS / CP932 游戏并在 DllMain 同步挂载 28 项 MinHook 钩子（动态 Win32 TlsAlloc 防多线程闪退），无需系统转区即可解决乱码。
-            </p>
-          </article>
-
-          <article class="card">
-            <div class="card-icon amethyst">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
-            </div>
-            <h3 class="card-title" data-i18n="mod.card6Title">安全隔离与便携辅助生态</h3>
+            <h3 class="card-title" data-i18n="mod.card6Title">内置日区防乱码与存档保护</h3>
             <p class="card-text" data-i18n="mod.card6Text">
-              支持 OEP 挂起 / Proxy DLL / PID 附加 / 等待外部启动四模式注入；提供 WOLF 存档隔离、自动备份、退出自动断连与可选局域网 WebUI 遥控。
+              无需额外转区工具即可兼容多数日区游戏，避免乱码或闪退；支持自动备份存档、退出自动断开及局域网手机遥控。
             </p>
           </article>
         </div>
@@ -368,40 +368,40 @@
         <div class="section-header">
           <div class="section-eyebrow gold">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1l2.7 7.8L22.5 11.5l-7.8 2.7L12 22l-2.7-7.8L1.5 11.5l7.8-2.7z"/></svg>
-            <span data-i18n="ai.eyebrow">Realtime AI Translation</span>
+            <span data-i18n="ai.eyebrow">实时 AI 翻译</span>
           </div>
-          <h2 class="section-title" data-i18n="ai.title">从离线预翻到游戏内实时 AI 补翻的完整闭环</h2>
+          <h2 class="section-title" data-i18n="ai.title">先批量精翻，游玩时再由 AI 实时补翻</h2>
           <p class="section-desc" data-i18n="ai.desc">
-            专为同人游戏打造的双轨翻译流水线：先在工作台批量提取净化并预翻，游玩时遇到未命中新台词再由游戏内悬浮控制栏即时调用 AI 补翻并回写词库。
+            既能提前将全篇剧情批量翻好，也能在游玩遇到新台词时由 AI 即时翻译并自动存入词库，让外语游戏轻松上手。
           </p>
         </div>
 
         <div class="pipeline-grid">
           <article class="pipeline-step">
-            <span class="pipeline-num" data-i18n="ai.step1Badge">STEP 01 · 提取与净化</span>
-            <h3 class="card-title" data-i18n="ai.step1Title">多引擎精准提取与自动去噪</h3>
+            <span class="pipeline-num" data-i18n="ai.step1Badge">STEP 01 · 一键提取文本</span>
+            <h3 class="card-title" data-i18n="ai.step1Title">自动提取并过滤杂项</h3>
             <p class="card-text" data-i18n="ai.step1Text">
-              支持离线扫描（含 .rpyc PyExpr、引号感知 Tyrano .ks、Ruby Marshal）及 SRPG Studio 加密 data.dts 运行期提取；自动过滤技术参数键与乱码，支持保留已锁定条目的「清空项目文本」。
+              一键提取对话、选项、菜单与说明文本（加密游戏也可在启动后自动提取），自动清理无效杂项；清空文本时会自动保留已锁定的译文。
             </p>
           </article>
 
           <article class="pipeline-step">
-            <span class="pipeline-num" data-i18n="ai.step2Badge">STEP 02 · 工作台预翻</span>
-            <h3 class="card-title" data-i18n="ai.step2Title">多模型批量翻译与术语护航</h3>
+            <span class="pipeline-num" data-i18n="ai.step2Badge">STEP 02 · 批量 AI 翻译</span>
+            <h3 class="card-title" data-i18n="ai.step2Title">自由接入主流 AI 模型</h3>
             <p class="card-text" data-i18n="ai.step2Text">
-              支持 OpenAI 兼容、Google Gemini 原生、Anthropic Claude 原生与自定义端点，API Key 经 Windows DPAPI 本地加密存储。内置提示词预设、专有术语表、单条重翻与锁定防覆盖。
+              支持 OpenAI 兼容接口、Google Gemini、Anthropic Claude 及自定义接口（密钥本地加密保存），支持提示词预设、专有术语表、单条重翻与锁定保护。
             </p>
           </article>
 
           <article class="pipeline-step">
-            <span class="pipeline-num" data-i18n="ai.step3Badge">STEP 03 · 实时补翻</span>
-            <h3 class="card-title" data-i18n="ai.step3Title">游戏内三态实时 AI 翻译栏</h3>
+            <span class="pipeline-num" data-i18n="ai.step3Badge">STEP 03 · 游戏内实时翻译</span>
+            <h3 class="card-title" data-i18n="ai.step3Title">三种模式随时切换</h3>
             <p class="card-text" data-i18n="ai.step3Text">
-              Hook 对话框、选项、Bitmap 与窗口标题实现无感替换；游玩过程中未命中本地词库的新文本可自动送入 AI 补翻并写回本地，越玩越完整。
+              游玩时实时替换对话框、选项与窗口标题；遇到词库里还没有的新台词会自动发给 AI 补翻并写回本地词库。
             </p>
             <div class="mode-pills">
               <span class="mode-pill" data-i18n="ai.modeOff">关闭翻译</span>
-              <span class="mode-pill" data-i18n="ai.modeLocal">本地译文表（自动采集）</span>
+              <span class="mode-pill" data-i18n="ai.modeLocal">仅本地译文（自动收录）</span>
               <span class="mode-pill active" data-i18n="ai.modeHybrid">本地 + 实时 AI 补翻</span>
             </div>
           </article>
@@ -414,7 +414,7 @@
             </div>
             <h3 class="card-title" data-i18n="ai.feat1Title">多格式导入与导出</h3>
             <p class="card-text" data-i18n="ai.feat1Text">
-              原生支持 ManualTransFile.json、完整工程 JSON、CSV 与 TXT 导入导出，默认自动以当前项目名称命名导出文件。
+              支持常用翻译词库、完整工程备份、CSV 与 TXT 格式导入导出，导出时默认使用当前游戏项目名称命名。
             </p>
           </article>
 
@@ -422,9 +422,9 @@
             <div class="card-icon amethyst">
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
             </div>
-            <h3 class="card-title" data-i18n="ai.feat2Title">双语词表 UI 辅助</h3>
+            <h3 class="card-title" data-i18n="ai.feat2Title">修改器界面双语对照</h3>
             <p class="card-text" data-i18n="ai.feat2Text">
-              修改器工作台支持挂载外部 ManualTransFile.json 词表，在道具、技能与变量界面同步显示双语对照，不篡改游戏本体。
+              支持加载外部翻译词库，在修改器界面里同步显示道具、技能与变量的双语名称，不改动游戏内剧情文本。
             </p>
           </article>
         </div>
@@ -435,17 +435,17 @@
       <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 1l2.7 7.8L22.5 11.5l-7.8 2.7L12 22l-2.7-7.8L1.5 11.5l7.8-2.7z"/></svg>
     </div>
 
-    <!-- Supported Engines & Known Limitations -->
+    <!-- Supported Engines (3-column clean table) -->
     <section id="engines" class="section reveal">
       <div class="container">
         <div class="section-header">
           <div class="section-eyebrow">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1l2.7 7.8L22.5 11.5l-7.8 2.7L12 22l-2.7-7.8L1.5 11.5l7.8-2.7z"/></svg>
-            <span data-i18n="engines.eyebrow">Engine Compatibility Matrix</span>
+            <span data-i18n="engines.eyebrow">支持引擎</span>
           </div>
-          <h2 class="section-title" data-i18n="engines.title">7 大主流同人引擎支持矩阵</h2>
+          <h2 class="section-title" data-i18n="engines.title">7 款主流同人游戏引擎支持一览</h2>
           <p class="section-desc" data-i18n="engines.desc">
-            v0.2.5 已实现 7 大引擎全量修改支持，并为其中 5 大引擎开放了文本提取与游戏内实时 AI 翻译。
+            当前已支持 7 款主流引擎的游戏修改，其中 5 款同步支持文本提取与游戏内实时 AI 翻译。
           </p>
         </div>
 
@@ -454,132 +454,90 @@
             <thead>
               <tr>
                 <th scope="col" data-i18n="engines.thEngine">引擎名称</th>
-                <th scope="col" data-i18n="engines.thMod">运行期修改</th>
-                <th scope="col" data-i18n="engines.thTrans">提取与实时 AI 翻译</th>
-                <th scope="col" data-i18n="engines.thNote">适配机制与说明</th>
+                <th scope="col" data-i18n="engines.thMod">游戏修改</th>
+                <th scope="col" data-i18n="engines.thTrans">AI 翻译</th>
               </tr>
             </thead>
             <tbody>
               <tr>
                 <td>
-                  <div class="engine-name-cell">
-                    <span class="engine-title" data-i18n="engines.mvmzName">RPG Maker MV / MZ</span>
-                    <code>rm-mvmz</code>
-                  </div>
+                  <span class="engine-title" data-i18n="engines.mvmzName">RPG Maker MV / MZ</span>
                 </td>
-                <td data-i18n-label="engines.thMod" data-label="运行期修改">
-                  <span class="status-tag ok" data-i18n="engines.statusModOk">完整支持</span>
+                <td data-i18n-label="engines.thMod" data-label="游戏修改">
+                  <span class="status-tag ok" data-i18n="engines.statusModOk">支持</span>
                 </td>
-                <td data-i18n-label="engines.thTrans" data-label="提取与实时 AI 翻译">
-                  <span class="status-tag ai" data-i18n="engines.statusTransOk">已开放（实时 AI）</span>
+                <td data-i18n-label="engines.thTrans" data-label="AI 翻译">
+                  <span class="status-tag ai" data-i18n="engines.statusTransOk">支持</span>
                 </td>
-                <td data-i18n="engines.mvmzNote">OEP 挂起拦截 main.js + CDP 双通道；跳过开发插件与技术键</td>
               </tr>
               <tr>
                 <td>
-                  <div class="engine-name-cell">
-                    <span class="engine-title" data-i18n="engines.rgssName">RPG Maker XP / VX / VX Ace</span>
-                    <code>rm-rgss</code>
-                  </div>
+                  <span class="engine-title" data-i18n="engines.rgssName">RPG Maker XP / VX / VX Ace</span>
                 </td>
-                <td data-i18n-label="engines.thMod" data-label="运行期修改">
-                  <span class="status-tag ok" data-i18n="engines.statusModOk">完整支持</span>
+                <td data-i18n-label="engines.thMod" data-label="游戏修改">
+                  <span class="status-tag ok" data-i18n="engines.statusModOk">支持</span>
                 </td>
-                <td data-i18n-label="engines.thTrans" data-label="提取与实时 AI 翻译">
-                  <span class="status-tag ai" data-i18n="engines.statusTransOk">已开放（实时 AI）</span>
+                <td data-i18n-label="engines.thTrans" data-label="AI 翻译">
+                  <span class="status-tag ai" data-i18n="engines.statusTransOk">支持</span>
                 </td>
-                <td data-i18n="engines.rgssNote">自研无依赖 Rust Hook + Ruby 桥接；兼容 .vxdata 加壳与 Window_Base/Bitmap 重绘</td>
               </tr>
               <tr>
                 <td>
-                  <div class="engine-name-cell">
-                    <span class="engine-title" data-i18n="engines.tyranoName">TyranoScript / Electron</span>
-                    <code>tyrano-webshell</code>
-                  </div>
+                  <span class="engine-title" data-i18n="engines.tyranoName">TyranoScript / Electron</span>
                 </td>
-                <td data-i18n-label="engines.thMod" data-label="运行期修改">
-                  <span class="status-tag ok" data-i18n="engines.statusModOk">完整支持</span>
+                <td data-i18n-label="engines.thMod" data-label="游戏修改">
+                  <span class="status-tag ok" data-i18n="engines.statusModOk">支持</span>
                 </td>
-                <td data-i18n-label="engines.thTrans" data-label="提取与实时 AI 翻译">
-                  <span class="status-tag ai" data-i18n="engines.statusTransOk">已开放（实时 AI）</span>
+                <td data-i18n-label="engines.thTrans" data-label="AI 翻译">
+                  <span class="status-tag ai" data-i18n="engines.statusTransOk">支持</span>
                 </td>
-                <td data-i18n="engines.tyranoNote">自动拉起 CDP 调试端口；引号感知 .ks 提取（含 app.asar 解包）与脚本跳转</td>
               </tr>
               <tr>
                 <td>
-                  <div class="engine-name-cell">
-                    <span class="engine-title" data-i18n="engines.renpyName">Ren'Py (7.x / 8.x)</span>
-                    <code>renpy</code>
-                  </div>
+                  <span class="engine-title" data-i18n="engines.renpyName">Ren'Py (7.x / 8.x)</span>
                 </td>
-                <td data-i18n-label="engines.thMod" data-label="运行期修改">
-                  <span class="status-tag ok" data-i18n="engines.statusModOk">完整支持</span>
+                <td data-i18n-label="engines.thMod" data-label="游戏修改">
+                  <span class="status-tag ok" data-i18n="engines.statusModOk">支持</span>
                 </td>
-                <td data-i18n-label="engines.thTrans" data-label="提取与实时 AI 翻译">
-                  <span class="status-tag ai" data-i18n="engines.statusTransOk">已开放（实时 AI）</span>
+                <td data-i18n-label="engines.thTrans" data-label="AI 翻译">
+                  <span class="status-tag ai" data-i18n="engines.statusTransOk">支持</span>
                 </td>
-                <td data-i18n="engines.renpyNote">原生 Python 2.7/3.x C API Hook；支持 .rpy/.rpyc (PyExpr) 提取与标题同步翻译</td>
               </tr>
               <tr>
                 <td>
-                  <div class="engine-name-cell">
-                    <span class="engine-title" data-i18n="engines.srpgName">SRPG Studio</span>
-                    <code>srpg-studio</code>
-                  </div>
+                  <span class="engine-title" data-i18n="engines.srpgName">SRPG Studio</span>
                 </td>
-                <td data-i18n-label="engines.thMod" data-label="运行期修改">
-                  <span class="status-tag ok" data-i18n="engines.statusModOk">完整支持</span>
+                <td data-i18n-label="engines.thMod" data-label="游戏修改">
+                  <span class="status-tag ok" data-i18n="engines.statusModOk">支持</span>
                 </td>
-                <td data-i18n-label="engines.thTrans" data-label="提取与实时 AI 翻译">
-                  <span class="status-tag ai" data-i18n="engines.statusTransRuntime">已开放（加密包需运行期提取）</span>
+                <td data-i18n-label="engines.thTrans" data-label="AI 翻译">
+                  <span class="status-tag ai" data-i18n="engines.statusTransRuntime">支持（加密版启动后提取）</span>
                 </td>
-                <td data-i18n="engines.srpgNote">原生 IActiveScript JScript/COM 桥接；未加密离线扫描，加密 data.dts 启动后实时提取</td>
               </tr>
               <tr>
                 <td>
-                  <div class="engine-name-cell">
-                    <span class="engine-title" data-i18n="engines.wolfName">WOLF RPG Editor (2.x / 3.x)</span>
-                    <code>wolf-rpg</code>
-                  </div>
+                  <span class="engine-title" data-i18n="engines.wolfName">WOLF RPG Editor (2.x / 3.x)</span>
                 </td>
-                <td data-i18n-label="engines.thMod" data-label="运行期修改">
-                  <span class="status-tag ok" data-i18n="engines.statusModOk">完整支持</span>
+                <td data-i18n-label="engines.thMod" data-label="游戏修改">
+                  <span class="status-tag ok" data-i18n="engines.statusModOk">支持</span>
                 </td>
-                <td data-i18n-label="engines.thTrans" data-label="提取与实时 AI 翻译">
-                  <span class="status-tag masked" data-i18n="engines.statusTransMasked">暂已屏蔽（仅修改可用）</span>
+                <td data-i18n-label="engines.thTrans" data-label="AI 翻译">
+                  <span class="status-tag masked" data-i18n="engines.statusTransUnsupported">暂不支持</span>
                 </td>
-                <td data-i18n="engines.wolfNote">外部 JSON AOB 特征码直连 + 官方运行时下载/存档隔离；翻译因自绘混杂问题暂屏蔽</td>
               </tr>
               <tr>
                 <td>
-                  <div class="engine-name-cell">
-                    <span class="engine-title" data-i18n="engines.krkrName">KiriKiri 2 / KiriKiri Z</span>
-                    <code>krkr</code>
-                  </div>
+                  <span class="engine-title" data-i18n="engines.krkrName">KiriKiri 2 / KiriKiri Z</span>
                 </td>
-                <td data-i18n-label="engines.thMod" data-label="运行期修改">
-                  <span class="status-tag ok" data-i18n="engines.statusModOk">完整支持</span>
+                <td data-i18n-label="engines.thMod" data-label="游戏修改">
+                  <span class="status-tag ok" data-i18n="engines.statusModOk">支持</span>
                 </td>
-                <td data-i18n-label="engines.thTrans" data-label="提取与实时 AI 翻译">
-                  <span class="status-tag masked" data-i18n="engines.statusTransMasked">暂已屏蔽（仅修改可用）</span>
+                <td data-i18n-label="engines.thTrans" data-label="AI 翻译">
+                  <span class="status-tag masked" data-i18n="engines.statusTransUnsupported">暂不支持</span>
                 </td>
-                <td data-i18n="engines.krkrNote">原生 TJS2 iTVPFunctionExporter 桥接与求值台；翻译因排版渲染问题暂屏蔽</td>
               </tr>
             </tbody>
           </table>
-        </div>
-
-        <div class="notice-box">
-          <div class="notice-header">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-            <span data-i18n="limits.title">已知限制与使用建议</span>
-          </div>
-          <ul class="notice-list">
-            <li data-i18n="limits.item1">WOLF RPG 与 KiriKiri 2/Z 的文本提取与实时翻译入口在 v0.2.5 暂已屏蔽（内存修改器仍完整可用）。</li>
-            <li data-i18n="limits.item2">SRPG Studio 加密 data.dts 等封包无法离线读取，请先点击「启动并注入」，再执行「提取游戏文本」。</li>
-            <li data-i18n="limits.item3">开启「本地 + 实时 AI 补翻」受网络与 API 并发限流影响，长篇剧情建议先在工作台批量预翻，再用实时模式查漏补缺。</li>
-            <li data-i18n="limits.item4">直接绘制在 PNG/CG 图片中的美术字无法通过文本 Hook 翻译；固定像素裁切文本框在译文过长时可能出现换行或边缘裁切。</li>
-          </ul>
         </div>
       </div>
     </section>
@@ -596,11 +554,11 @@
             <div>
               <div class="section-eyebrow gold">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1l2.7 7.8L22.5 11.5l-7.8 2.7L12 22l-2.7-7.8L1.5 11.5l7.8-2.7z"/></svg>
-                <span data-i18n="dl.eyebrow">Download &amp; Quick Start</span>
+                <span data-i18n="dl.eyebrow">下载与上手</span>
               </div>
-              <h2 class="section-title" data-i18n="dl.title">立即下载便携版，三步开启星夜工坊</h2>
+              <h2 class="section-title" data-i18n="dl.title">立即下载便携版，三步开启基米神工坊</h2>
               <p class="section-desc" data-i18n="dl.desc">
-                自动同步 GitHub Releases 最新稳定构建，内置 x64 与 x86 双架构注入器及全部引擎适配模块。
+                自动获取最新稳定版压缩包，解压即可使用，同时支持 32 位与 64 位游戏。
               </p>
 
               <div class="download-meta-pills">
@@ -610,7 +568,7 @@
                 </span>
                 <span class="download-meta-pill">
                   <span data-i18n="dl.pillSizePrefix">大小：</span>
-                  <strong id="dl-size-value" data-i18n="dl.pillSizeFallback">约 35–45 MB (x64+x86)</strong>
+                  <strong id="dl-size-value" data-i18n="dl.pillSizeFallback">约 8.4 MB</strong>
                 </span>
                 <span class="download-meta-pill">
                   <span data-i18n="dl.pillDatePrefix">发布：</span>
@@ -638,30 +596,30 @@
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                <span data-i18n="dl.btnRelease">查看 Release 更新日志</span>
+                <span data-i18n="dl.btnRelease">查看更新日志</span>
               </a>
             </div>
           </div>
 
           <p class="card-text" style="margin-bottom: 18px;" data-i18n="dl.req">
-            运行环境：Windows 10 / 11（支持 64 位与 32 位游戏）· 请解压至非系统受保护的可写目录
+            运行环境：Windows 10 / 11（支持 32 位与 64 位游戏）· 请解压至普通可写文件夹（勿放在系统受保护目录）
           </p>
 
           <div class="steps-grid">
             <div class="step-card">
               <span class="step-num">1</span>
               <h3 data-i18n="dl.step1Title">下载并解压</h3>
-              <p data-i18n="dl.step1Text">下载便携版 ZIP 并解压至任意可写目录（勿放在 Program Files 等受限路径），运行 gemikami-atelier.exe。</p>
+              <p data-i18n="dl.step1Text">下载便携版 ZIP 并解压到任意可写目录，双击运行 gemikami-atelier.exe。</p>
             </div>
             <div class="step-card">
               <span class="step-num">2</span>
-              <h3 data-i18n="dl.step2Title">添加游戏并启动注入</h3>
-              <p data-i18n="dl.step2Text">点击「选择游戏 (.exe)」或直接将 Game.exe / GamePro.exe 拖入窗口，按需勾选日区兼容后点击「启动并注入」。</p>
+              <h3 data-i18n="dl.step2Title">添加游戏并启动</h3>
+              <p data-i18n="dl.step2Text">点击「选择游戏 (.exe)」或直接把游戏主程序拖进窗口，按需勾选日区兼容后点击「启动并注入」。</p>
             </div>
             <div class="step-card">
               <span class="step-num">3</span>
               <h3 data-i18n="dl.step3Title">开始修改或 AI 翻译</h3>
-              <p data-i18n="dl.step3Text">连接成功后即可在修改工作台编辑数值，或在 AI 翻译工作台批量预翻并开启游戏内实时 AI 补翻。</p>
+              <p data-i18n="dl.step3Text">连接成功后即可直接修改各项数值，或在 AI 翻译页提前批量翻译并开启游戏内实时补翻。</p>
             </div>
           </div>
         </div>
@@ -676,23 +634,21 @@
           <img src="assets/app-icon.png" alt="Gemikami Atelier" width="32" height="32" />
           <span class="brand-title">
             <span class="brand-name" data-i18n="brand.name">Gemikami Atelier</span>
-            <span class="brand-sub" data-i18n="footer.docsTitle">技术文档与源码</span>
+            <span class="brand-sub" data-i18n="footer.sub">开源 · 免费 · GPL-3.0</span>
           </span>
         </div>
 
         <nav class="footer-links" aria-label="Footer">
           <a href="https://github.com/Mimikami/Gemikami-Atelier" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://github.com/Mimikami/Gemikami-Atelier/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-          <a href="https://github.com/Mimikami/Gemikami-Atelier/blob/main/docs/01-architecture.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.docArch">系统架构 (01)</a>
-          <a href="https://github.com/Mimikami/Gemikami-Atelier/blob/main/docs/02-protocol-spec.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.docProto">IPC 协议 (02)</a>
-          <a href="https://github.com/Mimikami/Gemikami-Atelier/blob/main/docs/03-engine-adapters.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.docAdapters">引擎矩阵 (03)</a>
-          <a href="https://github.com/Mimikami/Gemikami-Atelier/blob/main/docs/04-ui-and-roadmap.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.docUi">路线图 (04)</a>
+          <a href="https://github.com/Mimikami/Gemikami-Atelier/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" data-i18n="footer.licenseLink">开源协议 (GPL-3.0)</a>
+          <a href="https://github.com/Mimikami/Gemikami-Atelier/tree/main/docs" target="_blank" rel="noopener noreferrer" data-i18n="footer.docsLink">开发文档</a>
         </nav>
       </div>
 
       <div class="footer-legal">
         <p style="margin: 0;" data-i18n="footer.license">
-          本项目采用 GNU General Public License v3.0 (GPL-3.0) 开源协议，严格遵循净室（Clean-Room）实现原则，仓库内不包含任何第三方闭源工具或游戏专有运行时。
+          本项目采用 GNU General Public License v3.0 (GPL-3.0) 开源协议，完全开源免费，仓库内不包含任何游戏文件或第三方闭源程序。
         </p>
         <p style="margin: 0;">
           <span data-i18n="footer.iconCreditPrefix">应用图标形象声明：改编自 </span>
