@@ -67,6 +67,11 @@ module OkmRgss
   @trans_captured = []
   @trans_captured_set = {{}}
   @trans_last_msg = ''
+  @trans_msg_lines = []
+  @trans_msg_initial_lines = []
+  @trans_last_rendered_msg = nil
+  @trans_msg_pending_redraw = false
+  @in_instant_redraw = false
   @trans_hits = 0
   @trans_misses = 0
   @trans_hooked = false
@@ -212,25 +217,145 @@ module OkmRgss
     raw
   end
 
+  def self.reset_msg_tracking
+    @trans_msg_lines = []
+    @trans_msg_initial_lines = []
+    @trans_last_rendered_msg = nil
+    @trans_msg_pending_redraw = false
+    @trans_last_msg = ''
+  end
+
+  def self.lookup_translation_only(raw)
+    return nil unless raw.is_a?(String)
+    key = utf8_str(raw).gsub("\r\n", "\n").gsub("\r", "\n")
+    tr = key.strip
+    return nil if tr.empty? || tr =~ /\A\d+\z/ || @trans_outputs[key] || single_junk_char?(key)
+    hit = @trans_dict[key]
+    return hit if hit && !hit.empty?
+    if key =~ /\d/
+      okey = key.gsub(/\d+/, "\0N\0")
+      tpl = @trans_num_tpl[okey]
+      if tpl && !tpl.empty?
+        nums = key.scan(/\d+/)
+        idx = 0
+        out = tpl.gsub("\0N\0") {{ nums[idx] ? (v = nums[idx]; idx += 1; v) : '' }}
+        @trans_outputs[out] = true
+        return out
+      end
+    end
+    nil
+  end
+
+  def self.resolve_message_translation
+    lines = @trans_msg_lines
+    if (!lines || lines.empty?) && defined?($game_message) && $game_message && $game_message.respond_to?(:texts) && $game_message.texts.is_a?(Array) && !$game_message.texts.empty?
+      lines = $game_message.texts.map {{ |t| utf8_str(t) }}
+    end
+    if (!lines || lines.empty?) && @trans_last_msg && !@trans_last_msg.empty?
+      lines = [@trans_last_msg]
+    end
+    return nil if !lines || lines.empty?
+    joined = lines.map {{ |l| utf8_str(l).gsub("\r\n", "\n").gsub("\r", "\n") }}.join("\n")
+    full_hit = @trans_dict[joined]
+    return full_hit if full_hit && !full_hit.empty?
+    changed = false
+    out_lines = lines.map do |l|
+      tr = lookup_translation_only(l)
+      if tr && !tr.empty?
+        changed = true
+        tr
+      else
+        utf8_str(l)
+      end
+    end
+    changed ? out_lines.join("\n") : nil
+  rescue Exception
+    nil
+  end
+
+  def self.redraw_message_window(w, force_now = false)
+    return unless w && w.respond_to?(:contents) && w.contents
+    tr_m = resolve_message_translation
+    return if tr_m.nil? || tr_m.empty?
+    init_m = @trans_msg_initial_lines ? @trans_msg_initial_lines.join("\n") : ''
+    return if tr_m == @trans_last_rendered_msg || (@trans_last_rendered_msg.nil? && !init_m.empty? && tr_m == init_m)
+    unless force_now
+      fib = w.instance_variable_get(:@fiber)
+      is_paused = w.respond_to?(:pause) && w.pause
+      sub_active = false
+      [:@choice_window, :@number_window, :@item_window].each do |siv|
+        sw = w.instance_variable_get(siv)
+        if sw && sw.respond_to?(:active) && sw.active
+          sub_active = true
+          break
+        end
+      end
+      if fib && !is_paused && !sub_active
+        @trans_msg_pending_redraw = true
+        return
+      end
+    end
+    was_p = w.respond_to?(:pause) ? w.pause : false
+    has_sf = w.instance_variable_defined?(:@show_fast)
+    has_lsf = w.instance_variable_defined?(:@line_show_fast)
+    has_ps = w.instance_variable_defined?(:@pause_skip)
+    was_sf = has_sf ? w.instance_variable_get(:@show_fast) : nil
+    was_lsf = has_lsf ? w.instance_variable_get(:@line_show_fast) : nil
+    was_ps = has_ps ? w.instance_variable_get(:@pause_skip) : nil
+    prev_instant = @in_instant_redraw
+    @in_instant_redraw = true
+    begin
+      w.instance_variable_set(:@show_fast, true) if has_sf
+      w.instance_variable_set(:@line_show_fast, true) if has_lsf
+      w.instance_variable_set(:@pause_skip, true) if has_ps
+      w.contents.clear
+      ensure_bitmap_cjk_font(w.contents)
+      if defined?($game_message) && $game_message && $game_message.respond_to?(:face_name)
+        fn = $game_message.face_name
+        if fn && !fn.empty? && w.respond_to?(:draw_face)
+          fi = $game_message.respond_to?(:face_index) ? $game_message.face_index.to_i : 0
+          w.draw_face(fn, fi, 0, 0) rescue nil
+        end
+      end
+      start_x = w.respond_to?(:new_line_x) ? (w.new_line_x.to_i rescue 0) : 0
+      if w.respond_to?(:draw_text_ex)
+        w.draw_text_ex(start_x, 0, tr_m)
+      elsif w.contents.respond_to?(:draw_text)
+        lh = w.respond_to?(:line_height) ? (w.line_height.to_i rescue 24) : 24
+        lh = 24 if lh <= 0
+        y = 0
+        tr_m.split("\n").each do |line|
+          w.contents.draw_text(start_x, y, [w.contents.width - start_x, 1].max, lh, line)
+          y += lh
+        end
+      end
+      @trans_last_rendered_msg = tr_m
+      @trans_msg_pending_redraw = false
+    rescue Exception
+    ensure
+      @in_instant_redraw = prev_instant
+      w.instance_variable_set(:@show_fast, was_sf) if has_sf
+      w.instance_variable_set(:@line_show_fast, was_lsf) if has_lsf
+      w.instance_variable_set(:@pause_skip, was_ps) if has_ps
+      w.pause = was_p if w.respond_to?(:pause=)
+    end
+  end
+
   def self.refresh_single_window(w)
     return unless w && w.respond_to?(:visible) && w.visible
     return if w.respond_to?(:openness) && w.openness <= 0
     ensure_bitmap_cjk_font(w.contents) if w.respond_to?(:contents) && w.contents
     if defined?(Window_Message) && w.is_a?(Window_Message)
-      last_m = @trans_last_msg
-      tr_m = (last_m && !last_m.empty?) ? (@trans_dict[last_m] || nil) : nil
-      if tr_m && w.respond_to?(:contents) && w.contents
-        was_p = w.respond_to?(:pause) ? w.pause : false
-        begin
-          w.contents.clear
-          if w.respond_to?(:draw_text_ex)
-            w.draw_text_ex(0, 0, tr_m)
-          elsif w.contents.respond_to?(:draw_text)
-            w.contents.draw_text(0, 0, w.contents.width, 32, tr_m)
-          end
-        rescue Exception
+      redraw_message_window(w, false)
+      [:@choice_window, :@gold_window, :@number_window, :@item_window].each do |siv|
+        sub = w.instance_variable_get(siv)
+        next unless sub && sub.respond_to?(:visible) && sub.visible
+        next if sub.respond_to?(:openness) && sub.openness <= 0
+        ensure_bitmap_cjk_font(sub.contents) if sub.respond_to?(:contents) && sub.contents
+        if siv == :@choice_window && sub.respond_to?(:update_placement)
+          sub.update_placement rescue nil
         end
-        w.pause = was_p if w.respond_to?(:pause=)
+        sub.refresh rescue nil
       end
     elsif w.respond_to?(:refresh)
       w.refresh rescue nil
@@ -238,8 +363,9 @@ module OkmRgss
   end
 
   def self.refresh_open_windows
-    return unless @trans_enabled && defined?(SceneManager) && SceneManager.respond_to?(:scene) && SceneManager.scene
-    sc = SceneManager.scene
+    return unless @trans_enabled
+    sc = (defined?(SceneManager) && SceneManager.respond_to?(:scene) && SceneManager.scene) || (defined?($scene) ? $scene : nil)
+    return unless sc
     sc.instance_variables.each do |iv|
       val = sc.instance_variable_get(iv)
       if val.is_a?(Array)
@@ -361,23 +487,125 @@ module OkmRgss
         hooked_any = true
       end
     end
-    if defined?(Game_Message) && Game_Message.method_defined?(:add) && !Game_Message.method_defined?(:okm_orig_add)
-      Game_Message.class_eval do
-        alias_method :okm_orig_add, :add
-        def add(text)
-          if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && text.is_a?(String)
-            OkmRgss.instance_variable_set(:@trans_last_msg, OkmRgss.utf8_str(text))
-            OkmRgss.instance_variable_set(:@in_trans, true)
-            begin
-              text = OkmRgss.translate_str(text, 'Game_Message')
-            ensure
-              OkmRgss.instance_variable_set(:@in_trans, false)
-            end
+    if defined?(Window_Message)
+      if Window_Message.method_defined?(:wait_for_one_character) && !Window_Message.method_defined?(:okm_orig_wait_for_one_character)
+        Window_Message.class_eval do
+          alias_method :okm_orig_wait_for_one_character, :wait_for_one_character
+          def wait_for_one_character
+            return if OkmRgss.instance_variable_get(:@in_instant_redraw)
+            okm_orig_wait_for_one_character
           end
-          okm_orig_add(text)
         end
+        hooked_any = true
       end
-      hooked_any = true
+      if Window_Message.method_defined?(:wait) && !Window_Message.method_defined?(:okm_orig_msg_wait)
+        Window_Message.class_eval do
+          alias_method :okm_orig_msg_wait, :wait
+          def wait(duration)
+            return if OkmRgss.instance_variable_get(:@in_instant_redraw)
+            okm_orig_msg_wait(duration)
+          end
+        end
+        hooked_any = true
+      end
+      if Window_Message.method_defined?(:new_page) && !Window_Message.method_defined?(:okm_orig_new_page)
+        Window_Message.class_eval do
+          alias_method :okm_orig_new_page, :new_page
+          def new_page(*args)
+            return if OkmRgss.instance_variable_get(:@in_instant_redraw)
+            okm_orig_new_page(*args)
+          end
+        end
+        hooked_any = true
+      end
+      if Window_Message.method_defined?(:input_pause) && !Window_Message.method_defined?(:okm_orig_input_pause)
+        Window_Message.class_eval do
+          alias_method :okm_orig_input_pause, :input_pause
+          def input_pause
+            return if OkmRgss.instance_variable_get(:@in_instant_redraw)
+            if OkmRgss.instance_variable_get(:@trans_msg_pending_redraw)
+              OkmRgss.redraw_message_window(self, true)
+            end
+            okm_orig_input_pause
+          end
+        end
+        hooked_any = true
+      end
+      if Window_Message.method_defined?(:input_choice) && !Window_Message.method_defined?(:okm_orig_input_choice)
+        Window_Message.class_eval do
+          alias_method :okm_orig_input_choice, :input_choice
+          def input_choice
+            return if OkmRgss.instance_variable_get(:@in_instant_redraw)
+            if OkmRgss.instance_variable_get(:@trans_msg_pending_redraw)
+              OkmRgss.redraw_message_window(self, true)
+            end
+            okm_orig_input_choice
+          end
+        end
+        hooked_any = true
+      end
+      if Window_Message.method_defined?(:input_number) && !Window_Message.method_defined?(:okm_orig_input_number)
+        Window_Message.class_eval do
+          alias_method :okm_orig_input_number, :input_number
+          def input_number
+            return if OkmRgss.instance_variable_get(:@in_instant_redraw)
+            if OkmRgss.instance_variable_get(:@trans_msg_pending_redraw)
+              OkmRgss.redraw_message_window(self, true)
+            end
+            okm_orig_input_number
+          end
+        end
+        hooked_any = true
+      end
+      if Window_Message.method_defined?(:input_item) && !Window_Message.method_defined?(:okm_orig_input_item)
+        Window_Message.class_eval do
+          alias_method :okm_orig_input_item, :input_item
+          def input_item
+            return if OkmRgss.instance_variable_get(:@in_instant_redraw)
+            if OkmRgss.instance_variable_get(:@trans_msg_pending_redraw)
+              OkmRgss.redraw_message_window(self, true)
+            end
+            okm_orig_input_item
+          end
+        end
+        hooked_any = true
+      end
+    end
+    if defined?(Game_Message)
+      if Game_Message.method_defined?(:clear) && !Game_Message.method_defined?(:okm_orig_gm_clear)
+        Game_Message.class_eval do
+          alias_method :okm_orig_gm_clear, :clear
+          def clear
+            OkmRgss.reset_msg_tracking
+            okm_orig_gm_clear
+          end
+        end
+        hooked_any = true
+      end
+      if Game_Message.method_defined?(:add) && !Game_Message.method_defined?(:okm_orig_add)
+        Game_Message.class_eval do
+          alias_method :okm_orig_add, :add
+          def add(text)
+            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && text.is_a?(String)
+              if self.respond_to?(:texts) && self.texts.is_a?(Array) && self.texts.empty?
+                OkmRgss.reset_msg_tracking
+              end
+              raw_u8 = OkmRgss.utf8_str(text)
+              OkmRgss.instance_variable_get(:@trans_msg_lines) << raw_u8
+              OkmRgss.instance_variable_set(:@trans_last_msg, raw_u8)
+              OkmRgss.instance_variable_set(:@in_trans, true)
+              begin
+                text = OkmRgss.translate_str(text, 'Game_Message')
+              ensure
+                OkmRgss.instance_variable_set(:@in_trans, false)
+              end
+              OkmRgss.instance_variable_get(:@trans_msg_initial_lines) << OkmRgss.utf8_str(text)
+            end
+            okm_orig_add(text)
+          end
+        end
+        hooked_any = true
+      end
     end
     @trans_hooked = true if hooked_any
   rescue Exception

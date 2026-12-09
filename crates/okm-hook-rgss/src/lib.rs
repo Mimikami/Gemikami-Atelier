@@ -556,6 +556,16 @@ mod tests {
         assert!(vxace.contains("@in_draw_text_ex).to_i <= 0"));
         assert!(vxace.contains("okm_rgss_set_title_win32"));
         assert!(vxace.contains("sync_window_title"));
+        assert!(vxace.contains("okm_orig_wait_for_one_character"));
+        assert!(vxace.contains("okm_orig_msg_wait"));
+        assert!(vxace.contains("okm_orig_input_pause"));
+        assert!(vxace.contains("okm_orig_gm_clear"));
+        assert!(vxace.contains("redraw_message_window"));
+        assert!(vxace.contains("resolve_message_translation"));
+        assert!(vxace.contains("@in_instant_redraw"));
+        assert!(vxace.contains("draw_face"));
+        assert!(vxace.contains("new_line_x"));
+        assert!(vxace.contains("@choice_window"));
     }
 
     #[test]
