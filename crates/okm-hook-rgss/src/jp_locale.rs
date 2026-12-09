@@ -351,7 +351,15 @@ unsafe extern "system" fn mh_hook_create_window_ex_a(
 unsafe extern "system" fn mh_hook_set_window_text_a(hwnd: *mut c_void, text: *const u8) -> i32 {
     if !text.is_null() {
         let w = cp932_cstr_to_wide(text);
+        let len = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+        let incoming = String::from_utf16_lossy(&w[..len]);
+        if let Some(rc) = crate::apply_protected_title_for_hwnd(hwnd, &incoming) {
+            return rc;
+        }
         return SetWindowTextW(hwnd, w.as_ptr());
+    }
+    if let Some(rc) = crate::apply_protected_title_for_hwnd(hwnd, "") {
+        return rc;
     }
     if !MH_ORIG_SET_WND_TEXT_A.is_null() {
         let f: unsafe extern "system" fn(*mut c_void, *const u8) -> i32 =

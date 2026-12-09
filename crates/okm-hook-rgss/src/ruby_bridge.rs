@@ -614,16 +614,43 @@ module OkmRgss
   @dll_path = '{dll_escaped}'
   @reply_api = nil
   @title_api = nil
+  @title_pair_api = nil
+  @get_title_api = nil
   @orig_window_title = nil
   @last_window_title = nil
-  begin
-    if defined?(Win32API) && !@dll_path.empty?
+  @title_sync_tick = 0
+  if defined?(Win32API) && !@dll_path.empty?
+    begin
       @reply_api = Win32API.new(@dll_path, 'okm_rgss_reply_win32', 'llpl', 'l')
-      @title_api = Win32API.new(@dll_path, 'okm_rgss_set_title_win32', 'pl', 'l')
+    rescue Exception
+      @reply_api = nil
     end
+    begin
+      @title_api = Win32API.new(@dll_path, 'okm_rgss_set_title_win32', 'pl', 'l')
+    rescue Exception
+      @title_api = nil
+    end
+    begin
+      @title_pair_api = Win32API.new(@dll_path, 'okm_rgss_set_title_pair_win32', 'plpl', 'l')
+    rescue Exception
+      @title_pair_api = nil
+    end
+    begin
+      @get_title_api = Win32API.new(@dll_path, 'okm_rgss_get_title_win32', 'pl', 'l')
+    rescue Exception
+      @get_title_api = nil
+    end
+  end
+
+  def self.read_live_window_title
+    return nil unless @get_title_api
+    buf = "\0" * 512
+    n = @get_title_api.call(buf, 512).to_i
+    return nil if n <= 0
+    s = force_utf8(buf[0, n]).strip
+    s.empty? ? nil : s
   rescue Exception
-    @reply_api = nil
-    @title_api = nil
+    nil
   end
 
   def self.sync_window_title
@@ -631,13 +658,33 @@ module OkmRgss
       gt = utf8_str($data_system.game_title.to_s).strip
       @orig_window_title = gt unless gt.empty?
     end
-    return unless @orig_window_title && !@orig_window_title.empty? && @title_api
+    if @orig_window_title.nil?
+      lt = read_live_window_title
+      @orig_window_title = lt if lt && !lt.empty?
+    end
+    return unless @orig_window_title && !@orig_window_title.empty? && (@title_pair_api || @title_api)
     desired = @trans_enabled ? translate_str(@orig_window_title, 'System.game_title') : @orig_window_title
     desired = utf8_str(desired)
-    if !desired.empty? && desired != @last_window_title
+    orig_for_pair = @orig_window_title
+    if @trans_enabled && desired == @orig_window_title
+      lt = read_live_window_title
+      if lt && !lt.empty? && lt != @orig_window_title
+        tr_lt = lookup_translation_only(lt)
+        if tr_lt && !tr_lt.empty?
+          orig_for_pair = lt
+          desired = utf8_str(tr_lt)
+        end
+      end
+    end
+    if !desired.empty?
       blen = desired.respond_to?(:bytesize) ? desired.bytesize : desired.length
-      @title_api.call(desired, blen)
-      @last_window_title = desired
+      rc = if @title_pair_api
+             olen = orig_for_pair.respond_to?(:bytesize) ? orig_for_pair.bytesize : orig_for_pair.length
+             @title_pair_api.call(orig_for_pair, olen, desired, blen).to_i
+           else
+             @title_api.call(desired, blen).to_i
+           end
+      @last_window_title = desired if rc != 0
     end
   rescue Exception
   end
@@ -883,7 +930,13 @@ module OkmRgss
   end
 
   def self.apply_locks
-    install_translation_hooks if @trans_enabled
+    if @trans_enabled
+      install_translation_hooks
+      @title_sync_tick = @title_sync_tick.to_i + 1
+      if (@title_sync_tick % 30) == 0
+        sync_window_title
+      end
+    end
     return unless $game_party
     @locks.each do |rule|
       next unless rule['enabled']
