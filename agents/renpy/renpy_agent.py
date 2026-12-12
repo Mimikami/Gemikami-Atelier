@@ -11,6 +11,12 @@ import weakref
 _STARTED_AT = time.time()
 _LOCKS = []
 _PY2 = sys.version_info[0] < 3
+_MAX_SAFE_FRAME_BYTES = 12 * 1024 * 1024
+_SNAPSHOT_MAX_STRING = 512
+_PLACEHOLDER_RE = re.compile(
+    r"^(?:\[\.\.\. \+\d+ (?:items|keys)\]|\[(?:Binary|Buffer|DOM|Object|[A-Za-z0-9_]+Array)\b.*\])$"
+)
+_TRUNCATED_STR_RE = re.compile(r"\.\.\. \[Truncated \d+ chars\]$")
 _TRANS = {
     "enabled": False,
     "capture": False,
@@ -1133,20 +1139,53 @@ def _data_inspect(params):
     return {"path": path, "type": _infer_type(obj), "entries": entries}
 
 
-def _serialize_tree(obj, depth=0, max_depth=4, max_items=150, ancestors=None, at_root=False):
+def _is_snapshot_placeholder(val):
+    if not isinstance(val, _TEXT_TYPE):
+        return False
+    if val in ("[MaxDepth]", "[Circular]", "<Circular>", "[Truncated:SizeLimit]", "[Unreadable]"):
+        return True
+    return bool(_PLACEHOLDER_RE.match(val) or _TRUNCATED_STR_RE.search(val))
+
+
+def _serialize_tree(obj, depth=0, max_depth=4, max_items=150, ancestors=None, at_root=False, budget=None):
+    if budget is None:
+        budget = {"nodes": 0, "max_nodes": 2500, "chars": 0, "max_chars": 300000}
     if obj is None or isinstance(obj, bool):
+        budget["chars"] += 5
         return obj
     if isinstance(obj, _INT_TYPES) or isinstance(obj, float):
+        budget["chars"] += 8
         return obj
     if isinstance(obj, _TEXT_TYPE):
+        if len(obj) > _SNAPSHOT_MAX_STRING:
+            out_s = obj[:_SNAPSHOT_MAX_STRING] + ("... [Truncated %d chars]" % len(obj))
+            budget["chars"] += len(out_s)
+            return out_s
+        budget["chars"] += len(obj)
         return obj
-    if isinstance(obj, bytes):
+    if isinstance(obj, (bytes, bytearray)):
+        if len(obj) > 256:
+            summary = "[Binary(%d bytes)]" % len(obj)
+            budget["chars"] += len(summary)
+            return summary
         try:
-            return obj.decode("utf-8", "replace")
+            decoded = bytes(obj).decode("utf-8", "replace")
+            budget["chars"] += len(decoded)
+            return decoded
         except Exception:
-            return repr(obj)
+            rep = repr(obj)
+            budget["chars"] += len(rep)
+            return rep
     if depth >= max_depth:
-        return _preview_value(obj)
+        pv = _preview_value(obj)
+        if isinstance(pv, _TEXT_TYPE) and len(pv) > _SNAPSHOT_MAX_STRING:
+            pv = pv[:_SNAPSHOT_MAX_STRING] + ("... [Truncated %d chars]" % len(pv))
+        budget["chars"] += len(_safe_text(pv))
+        return pv
+
+    if budget["nodes"] >= budget["max_nodes"] or budget["chars"] >= budget["max_chars"]:
+        return "[Truncated:SizeLimit]"
+    budget["nodes"] += 1
 
     if ancestors is None:
         ancestors = set()
@@ -1157,28 +1196,43 @@ def _serialize_tree(obj, depth=0, max_depth=4, max_items=150, ancestors=None, at
     try:
         if isinstance(obj, (list, tuple)) or type(obj).__name__ == "RevertableList":
             out_list = []
-            for i in range(min(len(obj), max_items)):
+            total_len = len(obj)
+            limit = min(total_len, max_items)
+            for i in range(limit):
+                if budget["nodes"] >= budget["max_nodes"] or budget["chars"] >= budget["max_chars"]:
+                    out_list.append("[... +%d items]" % (total_len - i))
+                    break
                 v = obj[i]
                 if _is_skip_object(v):
                     continue
-                out_list.append(_serialize_tree(v, depth + 1, max_depth, max_items, ancestors, False))
+                out_list.append(_serialize_tree(v, depth + 1, max_depth, max_items, ancestors, False, budget))
             return out_list
 
         if isinstance(obj, dict) or type(obj).__name__ == "RevertableDict" or hasattr(obj, "__dict__"):
             out_dict = {}
             count = 0
-            for k, v in _children_items(obj, include_private=False):
+            items_list = _children_items(obj, include_private=False)
+            total_items = len(items_list)
+            for idx, (k, v) in enumerate(items_list):
+                if budget["nodes"] >= budget["max_nodes"] or budget["chars"] >= budget["max_chars"]:
+                    out_dict["__truncated__"] = "[... +%d keys]" % (total_items - idx)
+                    break
                 if _is_skip_object(v):
                     continue
                 if _is_engine_object(k, v, at_root):
                     continue
-                out_dict[k] = _serialize_tree(v, depth + 1, max_depth, max_items, ancestors, False)
+                budget["chars"] += len(_safe_text(k)) + 4
+                out_dict[k] = _serialize_tree(v, depth + 1, max_depth, max_items, ancestors, False, budget)
                 count += 1
                 if count >= max_items:
                     break
             return out_dict
 
-        return _safe_text(obj)
+        txt = _safe_text(obj)
+        if len(txt) > _SNAPSHOT_MAX_STRING:
+            txt = txt[:_SNAPSHOT_MAX_STRING] + ("... [Truncated %d chars]" % len(txt))
+        budget["chars"] += len(txt)
+        return txt
     finally:
         ancestors.discard(oid)
 
@@ -1187,16 +1241,21 @@ def _data_snapshot():
     snap = {}
     store_obj = _get_scope_obj("store")
     if store_obj is not None:
-        snap["store"] = _serialize_tree(store_obj, 0, 4, 150, None, True)
+        snap["store"] = _serialize_tree(
+            store_obj, 0, 4, 150, None, True, {"nodes": 0, "max_nodes": 2500, "chars": 0, "max_chars": 300000}
+        )
     pers_obj = _get_scope_obj("persistent")
     if pers_obj is not None:
-        snap["persistent"] = _serialize_tree(pers_obj, 0, 4, 150, None, False)
+        snap["persistent"] = _serialize_tree(
+            pers_obj, 0, 4, 150, None, False, {"nodes": 0, "max_nodes": 2500, "chars": 0, "max_chars": 300000}
+        )
     cfg_obj = _get_scope_obj("config")
     if cfg_obj is not None:
         cfg_dict = {}
+        cfg_budget = {"nodes": 0, "max_nodes": 1000, "chars": 0, "max_chars": 120000}
         for k, v in _children_items(cfg_obj, include_private=False):
             if _is_scalar(v):
-                cfg_dict[k] = _serialize_tree(v, 0, 2, 100, None, False)
+                cfg_dict[k] = _serialize_tree(v, 0, 2, 100, None, False, cfg_budget)
                 if len(cfg_dict) >= 120:
                     break
         snap["config"] = cfg_dict
@@ -1204,6 +1263,8 @@ def _data_snapshot():
 
 
 def _data_apply_patch(params):
+    if _is_snapshot_placeholder(params.get("value")):
+        raise ValueError("cannot patch read-only truncated/summary placeholder")
     path = _safe_text(params.get("path", "") or "").strip(".")
     if "." not in path:
         raise ValueError("invalid patch path: %s" % path)
@@ -1413,6 +1474,10 @@ def __okm_renpy_dispatch(method, params_json):
             res = {"items": ext_items}
         else:
             return _to_wire(json.dumps({"ok": False, "code": -32601, "message": "Method not found: %s" % method}))
-        return _to_wire(json.dumps({"ok": True, "result": res}, ensure_ascii=False))
+        out_wire = _to_wire(json.dumps({"ok": True, "result": res}, ensure_ascii=False))
+        byte_len = len(out_wire) if isinstance(out_wire, bytes) else len(out_wire.encode("utf-8"))
+        if byte_len > _MAX_SAFE_FRAME_BYTES:
+            return _to_wire(json.dumps({"ok": False, "code": -32010, "message": "RPC response too large (%d bytes)" % byte_len}, ensure_ascii=False))
+        return out_wire
     except Exception as exc:
         return _to_wire(json.dumps({"ok": False, "code": -32000, "message": _safe_text(exc)}, ensure_ascii=False))

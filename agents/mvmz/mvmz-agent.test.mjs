@@ -407,7 +407,65 @@ async function runTest() {
       assert.equal(sandbox.document.title, "DemoRPGTitle");
       await rpc(30, "translation.configure", { enabled: true, captureUntranslated: true });
 
-      console.log("mvmz-agent E2E test passed (30/30 RPCs + frame lock + RM parity + translation + title guard verified)");
+      // data.snapshot size/binary/getter/branch-fairness hardening & applyPatch placeholder guard
+      const origDataManager = sandbox.DataManager;
+      sandbox.DataManager = {
+        makeSaveContents: () => ({
+          hugePluginBlob: {
+            base64: "B".repeat(20000),
+            pixels: new Uint8Array(65536),
+            bmp: Object.assign(Object.create({ constructor: { name: "Bitmap" } }), { width: 100 }),
+            bigArray: Array.from({ length: 1000 }, (_, i) => ({ idx: i, txt: "Z".repeat(800) })),
+          },
+          party: sandbox.$gameParty,
+          variables: sandbox.$gameVariables,
+        }),
+        loadGlobalInfo: () => [],
+      };
+      const origConfigManager = sandbox.ConfigManager;
+      sandbox.ConfigManager = {
+        volume: 80,
+        get brokenGetter() {
+          throw new Error("boom");
+        },
+      };
+      const hardenedSnap = await rpc(31, "data.snapshot");
+      const snapBytes = Buffer.byteLength(JSON.stringify(hardenedSnap.result), "utf8");
+      assert.ok(snapBytes < 2 * 1024 * 1024, `snapshot too large: ${snapBytes}`);
+      assert.equal(hardenedSnap.result.contents.party._gold, 54321);
+      assert.ok(String(hardenedSnap.result.contents.hugePluginBlob.base64).includes("[Truncated 20000 chars]"));
+      assert.equal(hardenedSnap.result.contents.hugePluginBlob.pixels, "[Uint8Array(65536)]");
+      assert.equal(hardenedSnap.result.contents.hugePluginBlob.bmp, "[Object:Bitmap]");
+      assert.equal(hardenedSnap.result.config.brokenGetter, "[Unreadable]");
+      sandbox.DataManager = origDataManager;
+      sandbox.ConfigManager = origConfigManager;
+
+      const badPatch = await rpc(32, "data.applyPatch", {
+        path: "contents.party._gold",
+        value: "AAAA... [Truncated 20000 chars]",
+      });
+      assert.equal(badPatch.error.code, -32602);
+      const badPatch2 = await rpc(33, "data.applyPatch", {
+        path: "contents.party._gold",
+        value: "[Uint8Array(65536)]",
+      });
+      assert.equal(badPatch2.error.code, -32602);
+
+      // Oversized RPC response circuit breaker (> 12 MB) keeps pipe alive
+      const origCommonEvents = sandbox.$dataCommonEvents;
+      const bigCes = [null];
+      const bigName = "X".repeat(700);
+      for (let i = 1; i <= 20000; i++) {
+        bigCes.push({ id: i, name: bigName, trigger: 0, switchId: 0, list: [] });
+      }
+      sandbox.$dataCommonEvents = bigCes;
+      const tooBigResp = await rpc(34, "commonEvents.list");
+      assert.equal(tooBigResp.error.code, -32010);
+      sandbox.$dataCommonEvents = origCommonEvents;
+      const pingAfter = await rpc(35, "session.ping");
+      assert.ok(typeof pingAfter.result.uptimeMs === "number");
+
+      console.log("mvmz-agent E2E test passed (35/35 RPCs + frame lock + RM parity + snapshot hardening + circuit breaker verified)");
       transport.close();
       server.close();
     })().catch((err) => {

@@ -301,4 +301,15 @@ handleRpc("translation.configure", { enabled: false });
 assert.equal(globalThis.document.title, "小さな神さま");
 delete globalThis.document;
 
+// 5) data.snapshot string/binary truncation & applyPatch placeholder guard
+globalThis.TYRANO.kag.stat.f.hugeStr = "S".repeat(2000);
+globalThis.TYRANO.kag.stat.f.binData = new Uint8Array(4096);
+const hardenedTyranoSnap = handleRpc("data.snapshot", {});
+assert.ok(String(hardenedTyranoSnap.f.hugeStr).includes("[Truncated 2000 chars]"));
+assert.equal(hardenedTyranoSnap.f.binData, "[Uint8Array(4096)]");
+assert.throws(
+  () => handleRpc("data.applyPatch", { path: "f.hugeStr", value: "SSSS... [Truncated 2000 chars]" }),
+  /placeholder/
+);
+
 console.log("tyrano-agent.test.mjs: ALL TESTS PASSED");

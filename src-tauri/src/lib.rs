@@ -1625,7 +1625,7 @@ pub fn run() {
                                 });
                             }
                         }
-                        Ok(SessionEvent::Closed { session_id }) => {
+                        Ok(SessionEvent::Closed { session_id, .. }) => {
                             translation_rt.stop_session(&session_id).await;
                             let _ = app_handle.emit(
                                 "okm:session-event",

@@ -246,6 +246,18 @@ assert snap["config"]["name"] == "Test Ren'Py Story"
 call_rpc("data.applyPatch", {"path": "store.ashley.affection", "value": 888})
 assert ashley.affection == 888
 
+# data.snapshot truncation & binary summary + placeholder patch guard
+store_mod.huge_str = "R" * 2000
+store_mod.raw_bytes = b"x" * 1024
+hardened_rp_snap = call_rpc("data.snapshot")
+assert "[Truncated 2000 chars]" in hardened_rp_snap["store"]["huge_str"]
+assert hardened_rp_snap["store"]["raw_bytes"] == "[Binary(1024 bytes)]"
+try:
+    call_rpc("data.applyPatch", {"path": "store.huge_str", "value": "RRRR... [Truncated 2000 chars]"})
+    assert False, "expected placeholder patch rejection"
+except AssertionError as exc:
+    assert "placeholder" in str(exc)
+
 # Runtime translation tests
 assert "translation.runtime" in ready["capabilities"]
 call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True})

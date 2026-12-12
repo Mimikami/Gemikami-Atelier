@@ -6,6 +6,117 @@
   }
   globalScope.__OKM_MVMZ_INSTALLED__ = true;
 
+  var MAX_SAFE_FRAME_BYTES = 12 * 1024 * 1024;
+  var SNAPSHOT_MAX_STRING = 512;
+  var SNAPSHOT_GLOBAL_MAX_NODES = 12000;
+  var SNAPSHOT_GLOBAL_MAX_CHARS = 1500000;
+  var SNAPSHOT_SPECIAL_CTORS = {
+    Bitmap: true,
+    Sprite: true,
+    Window: true,
+    Stage: true,
+    Texture: true,
+    BaseTexture: true,
+    Graphics: true,
+    WebAudio: true,
+    AudioBuffer: true,
+    HTMLCanvasElement: true,
+    HTMLImageElement: true,
+    CanvasRenderingContext2D: true,
+    WebGLRenderingContext: true,
+    WebGL2RenderingContext: true,
+  };
+
+  function utf8ByteLen(str) {
+    if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") {
+      return Buffer.byteLength(str, "utf8");
+    }
+    if (typeof TextEncoder !== "undefined") {
+      return new TextEncoder().encode(str).length;
+    }
+    try {
+      return unescape(encodeURIComponent(str)).length;
+    } catch (_) {
+      return str.length * 3;
+    }
+  }
+
+  function encodeSafeFrame(obj) {
+    var jsonStr = JSON.stringify(obj);
+    if (typeof jsonStr !== "string") jsonStr = "null";
+    var byteLen = utf8ByteLen(jsonStr);
+    if (byteLen > MAX_SAFE_FRAME_BYTES) {
+      if (obj && typeof obj.id !== "undefined") {
+        jsonStr = JSON.stringify({
+          jsonrpc: "2.0",
+          id: obj.id,
+          error: {
+            code: -32010,
+            message: "RPC response too large (" + byteLen + " bytes > " + MAX_SAFE_FRAME_BYTES + " bytes)",
+          },
+        });
+        byteLen = utf8ByteLen(jsonStr);
+      } else {
+        return null;
+      }
+    }
+    return { jsonStr: jsonStr, byteLen: byteLen };
+  }
+
+  function isSnapshotPlaceholder(val) {
+    if (typeof val !== "string") return false;
+    if (
+      val === "[MaxDepth]" ||
+      val === "[Circular]" ||
+      val === "<Circular>" ||
+      val === "[Truncated:SizeLimit]" ||
+      val === "[Unreadable]"
+    ) {
+      return true;
+    }
+    if (/^\[(?:\.\.\. \+\d+ (?:items|keys)|(?:Binary|Buffer|DOM|Object|[A-Za-z0-9_]+Array)\b.*)\]$/.test(val)) {
+      return true;
+    }
+    return /\.\.\. \[Truncated \d+ chars\]$/.test(val);
+  }
+
+  function summarizeSpecialObject(val) {
+    try {
+      if (typeof Buffer !== "undefined" && typeof Buffer.isBuffer === "function" && Buffer.isBuffer(val)) {
+        return "[Buffer(" + val.length + ")]";
+      }
+      if (typeof ArrayBuffer !== "undefined") {
+        if (val instanceof ArrayBuffer) {
+          return "[ArrayBuffer(" + val.byteLength + ")]";
+        }
+        if (typeof ArrayBuffer.isView === "function" && ArrayBuffer.isView(val)) {
+          var viewName = (val.constructor && val.constructor.name) || "TypedArray";
+          var viewLen = typeof val.length === "number" ? val.length : (val.byteLength || 0);
+          return "[" + viewName + "(" + viewLen + ")]";
+        }
+      }
+      if (val && typeof val.nodeType === "number" && typeof val.nodeName === "string") {
+        return "[DOM:" + val.nodeName + "]";
+      }
+      if (globalScope.PIXI && globalScope.PIXI.DisplayObject && val instanceof globalScope.PIXI.DisplayObject) {
+        var pixiName = (val.constructor && val.constructor.name) || "DisplayObject";
+        return "[Object:" + pixiName + "]";
+      }
+      var ctorName = val && val.constructor && typeof val.constructor.name === "string" ? val.constructor.name : "";
+      if (
+        ctorName &&
+        (SNAPSHOT_SPECIAL_CTORS[ctorName] ||
+          ctorName.indexOf("Scene_") === 0 ||
+          ctorName.indexOf("Sprite_") === 0 ||
+          ctorName.indexOf("Window_") === 0 ||
+          ctorName.indexOf("Spriteset_") === 0)
+      ) {
+        return "[Object:" + ctorName + "]";
+      }
+    } catch (_) {}
+    return null;
+  }
+
   var startedAt = Date.now();
   var locks = [];
   var flags = {
@@ -156,7 +267,10 @@
     ws.addEventListener("close", fireClose);
     return {
       send: function (obj) {
-        if (ws.readyState === 1) ws.send(JSON.stringify(obj));
+        if (ws.readyState === 1) {
+          var framed = encodeSafeFrame(obj);
+          if (framed) ws.send(framed.jsonStr);
+        }
       },
       close: function () {
         ws.close();
@@ -237,7 +351,9 @@
               return;
             }
             try {
-              var json = bufFromUtf8(JSON.stringify(obj));
+              var framed = encodeSafeFrame(obj);
+              if (!framed) return;
+              var json = bufFromUtf8(framed.jsonStr);
               var hdr = bufAllocUnsafe(4);
               hdr.writeUInt32LE(json.length, 0);
               sock.write(Buffer.concat([hdr, json]));
@@ -1377,38 +1493,109 @@
     return out;
   }
 
-  function safeCloneJson(val, depth, seen) {
+  function safeCloneJson(val, depth, seen, budget) {
+    if (!budget) {
+      budget = { nodes: 0, maxNodes: 2000, chars: 0, maxChars: 250000 };
+    }
     if (depth > 4) return "[MaxDepth]";
-    if (val === null || val === undefined) return null;
+    if (val === null || val === undefined) {
+      budget.chars += 4;
+      return null;
+    }
     var t = typeof val;
-    if (t === "boolean" || t === "number" || t === "string") return val;
+    if (t === "boolean") {
+      budget.chars += 5;
+      return val;
+    }
+    if (t === "number") {
+      budget.chars += 8;
+      return isFinite(val) ? val : null;
+    }
+    if (t === "string") {
+      if (val.length > SNAPSHOT_MAX_STRING) {
+        var truncatedStr = val.slice(0, SNAPSHOT_MAX_STRING) + "... [Truncated " + val.length + " chars]";
+        budget.chars += truncatedStr.length;
+        return truncatedStr;
+      }
+      budget.chars += val.length;
+      return val;
+    }
     if (t === "function") return undefined;
-    if (t !== "object") return String(val);
+    if (t !== "object") {
+      var sVal = String(val);
+      if (sVal.length > SNAPSHOT_MAX_STRING) {
+        sVal = sVal.slice(0, SNAPSHOT_MAX_STRING) + "... [Truncated " + sVal.length + " chars]";
+      }
+      budget.chars += sVal.length;
+      return sVal;
+    }
+
+    var specialSummary = summarizeSpecialObject(val);
+    if (specialSummary !== null) {
+      budget.chars += specialSummary.length;
+      return specialSummary;
+    }
+
+    if (budget.nodes >= budget.maxNodes || budget.chars >= budget.maxChars) {
+      return "[Truncated:SizeLimit]";
+    }
+    budget.nodes += 1;
+
     for (var si = 0; si < seen.length; si++) {
       if (seen[si] === val) return "[Circular]";
     }
     seen.push(val);
-    if (Array.isArray(val)) {
-      var arr = [];
-      var maxArr = Math.min(val.length, 200);
-      for (var i = 0; i < maxArr; i++) {
-        var cv = safeCloneJson(val[i], depth + 1, seen);
-        arr.push(cv === undefined ? null : cv);
+    try {
+      if (Array.isArray(val)) {
+        var arr = [];
+        var maxArr = Math.min(val.length, 200);
+        for (var i = 0; i < maxArr; i++) {
+          if (budget.nodes >= budget.maxNodes || budget.chars >= budget.maxChars) {
+            arr.push("[... +" + (val.length - i) + " items]");
+            break;
+          }
+          var elem;
+          try {
+            elem = val[i];
+          } catch (_) {
+            arr.push("[Unreadable]");
+            continue;
+          }
+          var cv = safeCloneJson(elem, depth + 1, seen, budget);
+          arr.push(cv === undefined ? null : cv);
+        }
+        return arr;
       }
+      var obj = {};
+      var keys;
+      try {
+        keys = Object.keys(val);
+      } catch (_) {
+        return "[Unreadable]";
+      }
+      var maxKeys = Math.min(keys.length, 150);
+      for (var k = 0; k < maxKeys; k++) {
+        if (budget.nodes >= budget.maxNodes || budget.chars >= budget.maxChars) {
+          obj.__truncated__ = "[... +" + (keys.length - k) + " keys]";
+          break;
+        }
+        var key = keys[k];
+        if (key.indexOf("__OKM") === 0) continue;
+        var propVal;
+        try {
+          propVal = val[key];
+        } catch (_) {
+          obj[key] = "[Unreadable]";
+          continue;
+        }
+        budget.chars += key.length + 4;
+        var v = safeCloneJson(propVal, depth + 1, seen, budget);
+        if (v !== undefined) obj[key] = v;
+      }
+      return obj;
+    } finally {
       seen.pop();
-      return arr;
     }
-    var obj = {};
-    var keys = Object.keys(val);
-    var maxKeys = Math.min(keys.length, 150);
-    for (var k = 0; k < maxKeys; k++) {
-      var key = keys[k];
-      if (key.indexOf("__OKM") === 0) continue;
-      var v = safeCloneJson(val[key], depth + 1, seen);
-      if (v !== undefined) obj[key] = v;
-    }
-    seen.pop();
-    return obj;
   }
 
   function serializeActor(actor, dataActor, partyIds) {
@@ -2061,25 +2248,98 @@
       if (globalScope.SceneManager && globalScope.SceneManager._scene && globalScope.SceneManager._scene.constructor) {
         scName = globalScope.SceneManager._scene.constructor.name || "";
       }
-      var contents = {};
+      var remainingNodes = SNAPSHOT_GLOBAL_MAX_NODES;
+      var remainingChars = SNAPSHOT_GLOBAL_MAX_CHARS;
+      function cloneWithBranchBudget(val, capNodes, capChars) {
+        if (remainingNodes <= 0 || remainingChars <= 0) {
+          return "[Truncated:SizeLimit]";
+        }
+        var b = {
+          nodes: 0,
+          maxNodes: Math.min(capNodes, remainingNodes),
+          chars: 0,
+          maxChars: Math.min(capChars, remainingChars),
+        };
+        var cloned = safeCloneJson(val, 0, [], b);
+        remainingNodes = Math.max(0, remainingNodes - b.nodes);
+        remainingChars = Math.max(0, remainingChars - b.chars);
+        return cloned;
+      }
+
+      var rawContents = null;
       if (globalScope.DataManager && typeof globalScope.DataManager.makeSaveContents === "function" && globalScope.$gameParty) {
         try {
-          contents = safeCloneJson(globalScope.DataManager.makeSaveContents(), 0, []);
+          rawContents = globalScope.DataManager.makeSaveContents();
         } catch (_) {}
-      } else {
-        contents = safeCloneJson({
+      }
+      if (!rawContents || typeof rawContents !== "object") {
+        rawContents = {
           system: globalScope.$gameSystem,
           party: globalScope.$gameParty,
           switches: globalScope.$gameSwitches ? globalScope.$gameSwitches._data : [],
           variables: globalScope.$gameVariables ? globalScope.$gameVariables._data : [],
-        }, 0, []);
+        };
       }
-      var globalInfo = [];
-      if (globalScope.DataManager && typeof globalScope.DataManager.loadGlobalInfo === "function") {
+
+      var contents = {};
+      var priorityKeys = [
+        "party",
+        "actors",
+        "variables",
+        "switches",
+        "selfSwitches",
+        "system",
+        "map",
+        "player",
+        "screen",
+        "timer",
+      ];
+      var visitedContentKeys = Object.create(null);
+      for (var pki = 0; pki < priorityKeys.length; pki++) {
+        var pk = priorityKeys[pki];
+        if (Object.prototype.hasOwnProperty.call(rawContents, pk)) {
+          visitedContentKeys[pk] = true;
+          try {
+            contents[pk] = cloneWithBranchBudget(rawContents[pk], 1800, 220000);
+          } catch (_) {
+            contents[pk] = "[Unreadable]";
+          }
+        }
+      }
+      var allContentKeys = [];
+      try {
+        allContentKeys = Object.keys(rawContents);
+      } catch (_) {}
+      for (var cki = 0; cki < allContentKeys.length && cki < 150; cki++) {
+        var ck = allContentKeys[cki];
+        if (visitedContentKeys[ck] || ck.indexOf("__OKM") === 0) continue;
         try {
-          globalInfo = safeCloneJson(globalScope.DataManager.loadGlobalInfo(), 0, []);
+          contents[ck] = cloneWithBranchBudget(rawContents[ck], 1800, 220000);
+        } catch (_) {
+          contents[ck] = "[Unreadable]";
+        }
+      }
+
+      var globalInfo = [];
+      try {
+        var rawGlobalInfo = null;
+        if (globalScope.DataManager && typeof globalScope.DataManager.loadGlobalInfo === "function") {
+          rawGlobalInfo = globalScope.DataManager.loadGlobalInfo();
+        } else if (globalScope.DataManager && globalScope.DataManager._globalInfo) {
+          rawGlobalInfo = globalScope.DataManager._globalInfo;
+        }
+        if (rawGlobalInfo !== null && rawGlobalInfo !== undefined) {
+          globalInfo = cloneWithBranchBudget(rawGlobalInfo, 1000, 120000);
+        }
+      } catch (_) {}
+
+      var configSnap = {};
+      if (globalScope.ConfigManager) {
+        try {
+          configSnap = cloneWithBranchBudget(globalScope.ConfigManager, 1000, 120000);
         } catch (_) {}
       }
+
       return {
         sceneName: scName,
         mapName: safeMapName(),
@@ -2087,10 +2347,13 @@
         playTimeStr: globalScope.$gameSystem && globalScope.$gameSystem.playtimeText ? globalScope.$gameSystem.playtimeText() : "",
         contents: contents,
         globalInfo: globalInfo,
-        config: globalScope.ConfigManager ? safeCloneJson(globalScope.ConfigManager, 0, []) : {},
+        config: configSnap,
       };
     }
     if (method === "data.applyPatch") {
+      if (isSnapshotPlaceholder(params.value)) {
+        throw { code: -32602, message: "cannot patch read-only truncated/summary placeholder" };
+      }
       var pathStr = String(params.path || "");
       var parts = pathStr.split(".");
       if (parts.length < 2) throw { code: -32602, message: "invalid data path" };

@@ -883,8 +883,20 @@ fn ensure_session_log_forwarder(
                             );
                         }
                     }
-                    okm_core::session::SessionEvent::Closed { session_id } => {
-                        push_log(&logs, "info", format!("Session closed ({session_id})"));
+                    okm_core::session::SessionEvent::Closed { session_id, reason } => {
+                        match reason {
+                            Some(ref r)
+                                if r.contains("exceeds max size") || r.contains("FrameTooLarge") =>
+                            {
+                                push_log(&logs, "warn", format!("Session closed ({session_id}): {r}"));
+                            }
+                            Some(r) => {
+                                push_log(&logs, "info", format!("Session closed ({session_id}): {r}"));
+                            }
+                            None => {
+                                push_log(&logs, "info", format!("Session closed ({session_id})"));
+                            }
+                        }
                     }
                 }
             }

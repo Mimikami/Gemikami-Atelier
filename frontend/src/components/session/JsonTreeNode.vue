@@ -23,6 +23,24 @@ const draft = ref("");
 
 const isObject = computed(() => props.value !== null && typeof props.value === "object");
 const isArray = computed(() => Array.isArray(props.value));
+const isReadOnlyPlaceholder = computed(() => {
+  if (props.label === "__truncated__") return true;
+  if (typeof props.value !== "string") return false;
+  const v = props.value;
+  if (
+    v === "[MaxDepth]" ||
+    v === "[Circular]" ||
+    v === "<Circular>" ||
+    v === "[Truncated:SizeLimit]" ||
+    v === "[Unreadable]"
+  ) {
+    return true;
+  }
+  if (/^\[(?:\.\.\. \+\d+ (?:items|keys)|(?:Binary|Buffer|DOM|Object|[A-Za-z0-9_]+Array)\b.*)\]$/.test(v)) {
+    return true;
+  }
+  return /\.\.\. \[Truncated \d+ chars\]$/.test(v);
+});
 const summaryLabel = computed(() => {
   if (!isObject.value) return "";
   return isArray.value
@@ -45,7 +63,7 @@ const entries = computed<[string, unknown][]>(() => {
 });
 
 function startEdit() {
-  if (isObject.value) return;
+  if (isObject.value || isReadOnlyPlaceholder.value) return;
   draft.value = props.value === null ? "null" : String(props.value);
   editing.value = true;
 }
@@ -86,6 +104,13 @@ function commitEdit() {
           @keydown.enter="commitEdit"
           @blur="commitEdit"
         />
+        <span
+          v-else-if="isReadOnlyPlaceholder"
+          class="cursor-default rounded px-1 italic text-slate-500"
+          title="截断或只读摘要，不可直接编辑"
+        >
+          {{ String(value) }}
+        </span>
         <span
           v-else
           class="cursor-pointer rounded px-1 hover:bg-slate-800"
