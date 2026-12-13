@@ -7,12 +7,16 @@ renpy_mod = types.ModuleType("renpy")
 renpy_mod.version_string = "Ren'Py 7.4.11.2266"
 
 renpy_char_mod = types.ModuleType("renpy.character")
+def mock_display_say(who, what, *args, **kwargs):
+    t = renpy_text_mod.Text(what, id="what", font="Lato.ttf")
+    t.set_text(what)
+    if t.text != what:
+        raise Exception("The displayable with id 'what' was not given the exact contents of the what variable given to the say screen.")
+    return t
+renpy_char_mod.display_say = mock_display_say
 class ADVCharacter(object):
     def do_display(self, who, what, *args, **kwargs):
-        t = renpy_text_mod.Text(what, id="what", font="Lato.ttf")
-        if t.text != what:
-            raise Exception("id 'what' displayable did not receive exact what variable!")
-        return t
+        return renpy_char_mod.display_say(who, what, *args, **kwargs)
 ADVCharacter.__module__ = "renpy.character"
 renpy_char_mod.ADVCharacter = ADVCharacter
 sys.modules["renpy.character"] = renpy_char_mod
@@ -45,6 +49,7 @@ config_mod.skipping = False
 config_mod.rollback_enabled = True
 config_mod.searchpath = ["game"]
 config_mod.font_name_map = {}
+config_mod.periodic_callbacks = []
 renpy_mod.config = config_mod
 
 renpy_loader_mod = types.ModuleType("renpy.loader")
@@ -342,5 +347,346 @@ call_rpc("translation.setEntries", {"entries": {"My RenPy Novel": "我的RenPy�
 assert renpy_mod.config.window_title == "我的RenPy小说"
 call_rpc("translation.configure", {"enabled": False})
 assert renpy_mod.config.window_title == "My RenPy Novel"
+
+# Regression: background RPC thread must NEVER call SDL2/UI set_title or refresh off main thread,
+# and unrelated setEntries must not trigger redundant restart_interaction()
+import threading
+
+title_calls = []
+class MockInterface(object):
+    def set_title(self, t):
+        is_main = threading.current_thread() is threading.main_thread()
+        assert is_main, "set_title called off main thread!"
+        title_calls.append((t, is_main))
+
+class MockCore(object):
+    interface = MockInterface()
+
+renpy_disp_pkg.core = MockCore()
+call_rpc("translation.configure", {"enabled": True})
+title_calls.clear()
+
+# Empty setEntries (added == 0) must not increment restart_count, while added > 0 triggers immediate screen refresh
+prev_restarts_idle = renpy_mod.restart_count
+call_rpc("translation.setEntries", {"entries": {}, "replace": False})
+assert renpy_mod.restart_count == prev_restarts_idle
+call_rpc("translation.setEntries", {"entries": {"Unseen Line XYZ": "未出现文本"}, "replace": False})
+assert renpy_mod.restart_count == prev_restarts_idle + 1
+
+# Early boot regression: if interface is None when configure runs on bg thread, refresh_queued must NOT get stuck
+renpy_disp_pkg.core.interface = None
+renpy_mod.game.interface = None
+queued_early = []
+renpy_mod.invoke_in_main_thread = lambda fn, *a, **kw: queued_early.append((fn, a, kw))
+def bg_early_cfg():
+    call_rpc("translation.configure", {"enabled": True})
+t_early = threading.Thread(target=bg_early_cfg)
+t_early.start()
+t_early.join()
+assert renpy_agent._TRANS["refresh_queued"] is False
+assert len(queued_early) == 0
+
+# Restore interface and verify subsequent bg setEntries queues both title and refresh to main thread
+renpy_disp_pkg.core.interface = MockInterface()
+queued_callbacks = []
+renpy_mod.invoke_in_main_thread = lambda fn, *a, **kw: queued_callbacks.append((fn, a, kw))
+renpy_mod.config.window_title = "Thread Safe Title"
+renpy_agent._TRANS["orig_window_title"] = "Thread Safe Title"
+renpy_agent._TRANS["last_applied_title"] = None
+bg_err_a = []
+def bg_worker_a():
+    try:
+        call_rpc("translation.setEntries", {"entries": {"Thread Safe Title": "线程安全标题"}, "replace": False})
+    except Exception as exc:
+        bg_err_a.append(exc)
+
+t_a = threading.Thread(target=bg_worker_a)
+t_a.start()
+t_a.join()
+assert not bg_err_a, bg_err_a
+assert len(title_calls) == 0
+assert len(queued_callbacks) >= 1
+for fn, a, kw in queued_callbacks:
+    fn(*a, **kw)
+assert ("线程安全标题", True) in title_calls
+
+# Case B: background thread without invoke_in_main_thread skips SDL2 set_title safely
+delattr(renpy_mod, "invoke_in_main_thread")
+title_calls_before_b = len(title_calls)
+renpy_mod.config.window_title = "No Invoker Title"
+renpy_agent._TRANS["orig_window_title"] = "No Invoker Title"
+renpy_agent._TRANS["last_applied_title"] = None
+bg_err_b = []
+def bg_worker_b():
+    try:
+        call_rpc("translation.setEntries", {"entries": {"No Invoker Title": "无调度器标题"}, "replace": False})
+    except Exception as exc:
+        bg_err_b.append(exc)
+
+t_b = threading.Thread(target=bg_worker_b)
+t_b.start()
+t_b.join()
+assert not bg_err_b, bg_err_b
+assert len(title_calls) == title_calls_before_b
+
+# Window title None regression: config.window_title = None must fall back to config.name and never become "None"
+renpy_mod.config.window_title = None
+renpy_mod.config.name = "Imperial Chronicles"
+renpy_agent._TRANS["orig_window_title"] = None
+renpy_agent._TRANS["last_applied_title"] = None
+call_rpc("translation.configure", {"enabled": True})
+assert renpy_agent._TRANS["orig_window_title"] == "Imperial Chronicles"
+assert renpy_mod.config.window_title is None
+call_rpc("translation.setEntries", {"entries": {"Imperial Chronicles": "帝国编年史"}, "replace": False})
+assert renpy_mod.config.window_title == "帝国编年史"
+
+# Realistic Ren'Py 8 ScreenDisplayable (with .screen blueprint, ._kwargs, ._args, Transform wrapper)
+class MockTransform(object):
+    def __init__(self, child):
+        self.child = child
+
+class MockRealScreenDisplayable(object):
+    def __init__(self, scope):
+        self.screen = object()  # blueprint has NO .scope
+        self.scope = scope
+
+real_scr = MockRealScreenDisplayable({
+    "who": "耳神",
+    "what": "From one castle to another.",
+    "_kwargs": {"who": "耳神", "what": "From one castle to another."},
+    "_args": ("Loading will lose unsaved progress.",),
+})
+wrapped_scr = MockTransform(real_scr)
+
+class MockSLE(object):
+    def __init__(self, disp):
+        self.displayable = disp
+
+class LayersSceneLists(object):
+    layers = {"transient": [MockSLE(wrapped_scr)]}
+    def get_all_displayables(self):
+        return []
+
+orig_ctx_fn = renpy_mod.game.context
+class LayersCtx(object):
+    scene_lists = LayersSceneLists()
+renpy_mod.game.context = lambda: LayersCtx()
+call_rpc("translation.setEntries", {
+    "entries": {
+        "From one castle to another.": "从一座城堡到另一座城堡。",
+        "Loading will lose unsaved progress.": "读取将丢失未保存的进度。",
+    },
+    "replace": False,
+})
+assert real_scr.scope["what"] == "从一座城堡到另一座城堡。"
+assert real_scr.scope["_kwargs"]["what"] == "从一座城堡到另一座城堡。"
+assert real_scr.scope["_args"] == ("读取将丢失未保存的进度。",)
+
+call_rpc("translation.configure", {"enabled": False})
+assert real_scr.scope["what"] == "From one castle to another."
+assert real_scr.scope["_kwargs"]["what"] == "From one castle to another."
+assert real_scr.scope["_args"] == ("Loading will lose unsaved progress.",)
+call_rpc("translation.configure", {"enabled": True})
+renpy_mod.game.context = orig_ctx_fn
+
+# Active do_display must NOT block Load/Yes UI Text translation
+class BlockingADV(ADVCharacter):
+    def do_display(self, who, what, *args, **kwargs):
+        self.load_t = renpy_text_mod.Text("Load")
+        self.yes_t = renpy_text_mod.Text("Yes")
+        return ADVCharacter.do_display(self, who, what, *args, **kwargs)
+
+call_rpc("translation.setEntries", {"entries": {"Load": "读取", "Yes": "是"}, "replace": False})
+blocking_adv = BlockingADV()
+blocking_adv.do_display("Ashley", "おはよう")
+assert blocking_adv.load_t.text == "读取"
+assert blocking_adv.yes_t.text == "是"
+
+# Periodic pump registration, _duplicate() tree refresh from bg thread, and 250ms screen watchdog
+assert renpy_agent._TRANS["periodic_installed"] is True
+assert len(renpy_mod.config.periodic_callbacks) >= 1
+pump_fn = renpy_mod.config.periodic_callbacks[0]
+
+dup_text = MockText("Duplicated English Line")  # NOT in _TRANS["live_texts"]
+class DupScreenDisplayable(object):
+    def __init__(self):
+        self.screen = object()
+        self.scope = {"screen_name": "say"}
+        self.widgets = {"what": dup_text}
+        self.child = dup_text
+
+dup_scr = DupScreenDisplayable()
+class DupSceneLists(object):
+    layers = {"screens": [MockSLE(dup_scr)]}
+    def get_all_displayables(self):
+        return []
+class DupCtx(object):
+    scene_lists = DupSceneLists()
+renpy_mod.game.context = lambda: DupCtx()
+
+prev_restarts_dup = renpy_mod.restart_count
+dup_resp = []
+def bg_dup_worker():
+    dup_resp.append(call_rpc("translation.setEntries", {
+        "entries": {"Duplicated English Line": "复制后的中文台词"},
+        "replace": False,
+    }))
+t_dup = threading.Thread(target=bg_dup_worker)
+t_dup.start()
+t_dup.join()
+assert dup_resp and "debug" in dup_resp[0]
+assert dup_text.text == "Duplicated English Line"  # bg thread must not touch UI directly
+pump_fn()  # simulate Ren'Py 50ms main-thread periodic tick
+assert dup_text.text == "复制后的中文台词"
+assert renpy_mod.restart_count > prev_restarts_dup
+
+# 250ms screen watchdog captures untranslated English text directly from live tree
+uncaptured_text = MockText("Uncaptured screen text")
+dup_scr.widgets["extra"] = uncaptured_text
+call_rpc("translation.pollCaptured", {"limit": 200})  # drain prior
+for _ in range(5):
+    pump_fn()
+watchdog_poll = call_rpc("translation.pollCaptured", {"limit": 50})
+assert any(
+    it["original"] == "Uncaptured screen text" and it["context"] == "renpy.screen"
+    for it in watchdog_poll["items"]
+), watchdog_poll
+
+renpy_mod.game.context = orig_ctx_fn
+
+# Regression: display_say + id='what' invariant (must never mutate Text(id='what') behind display_say's back)
+call_rpc("translation.setEntries", {"entries": {"耳神?": "耳神？"}, "replace": False})
+say_res = renpy_char_mod.display_say("ukrad", "耳神?")
+assert say_res.text == "耳神？"
+raw_what = renpy_text_mod.Text("耳神?", id="what")
+assert raw_what.text == "耳神?"
+raw_what.set_text("耳神?")
+assert raw_what.text == "耳神?"
+dup_scr.widgets = {"what": raw_what}
+dup_scr.child = raw_what
+renpy_mod.game.context = lambda: DupCtx()
+pump_fn()
+assert raw_what.text == "耳神？"
+renpy_mod.game.context = orig_ctx_fn
+
+# Regression: Text(..., id="who") captures with context == "renpy.who"
+call_rpc("translation.pollCaptured", {"limit": 200})
+who_t = renpy_text_mod.Text("Corwin", id="who")
+assert who_t.text == "Corwin"
+who_poll = call_rpc("translation.pollCaptured", {"limit": 50})
+assert any(
+    it["original"] == "Corwin" and it["context"] == "renpy.who"
+    for it in who_poll["items"]
+), who_poll
+
+# Regression: multilingual Ren'Py game (e.g. Russian base + tl/english/) resolves
+# active language BEFORE capture so only English is captured, with fallback when missing.
+call_rpc("translation.pollCaptured", {"limit": 200})
+_prev_orig_ts = renpy_agent._TRANS["orig_translate_string"]
+_prev_lang = getattr(renpy_mod.game.preferences, "language", None)
+_ru_to_en = {
+    "Клавиатура": "Keyboard",
+    "Поблагодарить ее": "Thank her",
+    "Корвин": "Corwin",
+    "Привет!": "Hi!",
+}
+def _mock_ru_to_en_ts(s, *args, **kwargs):
+    return _ru_to_en.get(s, s)
+renpy_agent._TRANS["orig_translate_string"] = _mock_ru_to_en_ts
+renpy_mod.game.preferences.language = "english"
+try:
+    t_ui = renpy_text_mod.Text("Клавиатура")
+    assert t_ui.text == "Keyboard", t_ui.text
+    menu_res = renpy_exp_mod.display_menu([("Поблагодарить ее", "act")])
+    assert menu_res[0][0] == "Thank her", menu_res
+    say_res = renpy_char_mod.display_say("Корвин", "Привет!")
+    assert say_res.text == "Hi!", say_res.text
+    t_fallback = renpy_text_mod.Text("Непереведенная строка")
+    assert t_fallback.text == "Непереведенная строка", t_fallback.text
+
+    ml_poll = call_rpc("translation.pollCaptured", {"limit": 100})
+    ml_originals = {it["original"]: it["context"] for it in ml_poll["items"]}
+    assert "Keyboard" in ml_originals, ml_originals
+    assert "Thank her" in ml_originals, ml_originals
+    assert ml_originals.get("Corwin") == "renpy.who", ml_originals
+    assert ml_originals.get("Hi!") == "renpy.say", ml_originals
+    assert "Непереведенная строка" in ml_originals, ml_originals
+    for ru_src in ("Клавиатура", "Поблагодарить ее", "Корвин", "Привет!"):
+        assert ru_src not in ml_originals, (ru_src, ml_originals)
+finally:
+    renpy_agent._TRANS["orig_translate_string"] = _prev_orig_ts
+    renpy_mod.game.preferences.language = _prev_lang
+
+# Regression: Ren'Py save-slot timestamps ({#file_time} and pure strftime templates)
+# are skipped across translate_string, Text (including outer-tagged), and capture,
+# while plain untagged dates and mixed strings like "Day %d" are still captured.
+call_rpc("translation.pollCaptured", {"limit": 200})
+call_rpc("translation.setEntries", {
+    "entries": {
+        "{#file_time}%A, %d %B %Y, %H:%M": "{#file_time}%Y年%m月%d日 %A, %H:%M",
+        "{#file_time}{#weekday}Sunday, 13 {#month}December 2026, 20:36": "{#file_time}{#weekday}2026年12月13日 星期日, 20:36",
+    },
+    "replace": False,
+})
+assert renpy_tr_mod.translate_string("{#file_time}%A, %d %B %Y, %H:%M") == "{#file_time}%A, %d %B %Y, %H:%M"
+ft_t1 = renpy_text_mod.Text("{#file_time}{#weekday}Sunday, 13 {#month}December 2026, 20:36")
+assert ft_t1.text == "{#file_time}{#weekday}Sunday, 13 {#month}December 2026, 20:36", ft_t1.text
+ft_t2 = renpy_text_mod.Text("{size=16}{#file_time}{#weekday}Sunday, 13 {#month}December 2026, 20:36{/size}")
+assert ft_t2.text == "{size=16}{#file_time}{#weekday}Sunday, 13 {#month}December 2026, 20:36{/size}", ft_t2.text
+ft_t3 = renpy_text_mod.Text("%Y-%m-%d %H:%M")
+assert ft_t3.text == "%Y-%m-%d %H:%M", ft_t3.text
+ft_plain = renpy_text_mod.Text("Sunday, 13 December 2026, 20:36")
+assert ft_plain.text == "Sunday, 13 December 2026, 20:36"
+ft_mixed = renpy_text_mod.Text("Day %d")
+assert ft_mixed.text == "Day %d"
+
+ft_poll = call_rpc("translation.pollCaptured", {"limit": 100})
+ft_originals = set(it["original"] for it in ft_poll["items"])
+assert "{#file_time}%A, %d %B %Y, %H:%M" not in ft_originals, ft_originals
+assert "{#file_time}{#weekday}Sunday, 13 {#month}December 2026, 20:36" not in ft_originals, ft_originals
+assert "{size=16}{#file_time}{#weekday}Sunday, 13 {#month}December 2026, 20:36{/size}" not in ft_originals, ft_originals
+assert "%Y-%m-%d %H:%M" not in ft_originals, ft_originals
+assert "Sunday, 13 December 2026, 20:36" in ft_originals, ft_originals
+assert "Day %d" in ft_originals, ft_originals
+
+# Regression: Ren'Py runtime safety fuse rejects corrupted [var]/{tag} translations
+# in setEntries and falls back to original text on lookup if directly poisoned.
+unsafe_res = call_rpc("translation.setEntries", {
+    "entries": {
+        "Staring at [mom]": "盯着[妈]",
+        "Hello!": "你好[注释]！",
+        "{color=#f00}Red{/color}": "{颜色=#f00}红{/color}",
+        "{i}Hi{/i}": "{i}你好",
+        "Unbalanced": "未闭合[abc",
+        "Safe [mom] and {i}hi{/i}": "安全的[mom]和{i}嗨{/i}",
+        "Press [[Enter]]": "按 [[Enter]]",
+    },
+    "replace": False,
+})
+assert unsafe_res["rejectedUnsafe"] == 5, unsafe_res
+assert unsafe_res["added"] == 2, unsafe_res
+assert renpy_text_mod.Text("Safe [mom] and {i}hi{/i}").text == "安全的[mom]和{i}嗨{/i}"
+assert renpy_text_mod.Text("Press [[Enter]]").text == "按 [[Enter]]"
+
+renpy_agent._TRANS["dict"]["Poisoned [mom]"] = "中毒[妈]"
+renpy_agent._TRANS["dict"]["{i}Poisoned{/i}"] = "{i}中毒"
+assert renpy_text_mod.Text("Poisoned [mom]").text == "Poisoned [mom]"
+assert renpy_text_mod.Text("{i}Poisoned{/i}").text == "{i}Poisoned{/i}"
+
+# Regression: Ren'Py backflow prevention skips interpolated [var] outputs and tag-stripped outputs
+call_rpc("translation.pollCaptured", {"limit": 200})
+call_rpc("translation.setEntries", {
+    "entries": {
+        "If [jen] is in there, I'm dead.": "如果[jen]在里面，我就死定了。",
+        "{size=+8}To the tough guy!{/size}": "{size=+8}敬硬汉！{/size}",
+    },
+    "replace": False,
+})
+renpy_char_mod.display_say("MC", "如果Guinevere在里面，我就死定了。")
+renpy_text_mod.Text("敬硬汉！")
+bf_poll = call_rpc("translation.pollCaptured", {"limit": 100})
+bf_originals = set(it["original"] for it in bf_poll["items"])
+assert "如果Guinevere在里面，我就死定了。" not in bf_originals, bf_originals
+assert "敬硬汉！" not in bf_originals, bf_originals
 
 print("renpy_agent.test.py: ALL TESTS PASSED")

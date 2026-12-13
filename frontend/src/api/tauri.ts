@@ -607,6 +607,7 @@ export interface AiProviderSettingsPublic {
   defaultTargetLang: string;
   promptPreset: string;
   customSystemPrompt: string;
+  preserveCharacterNames: boolean;
 }
 
 export interface ProviderTestResult {
@@ -711,10 +712,11 @@ export async function getAiProviderSettings(): Promise<AiProviderSettingsPublic>
     return {
       activeProviderId: null,
       providers: [],
-      defaultSourceLang: "ja",
+      defaultSourceLang: "auto",
       defaultTargetLang: "zh-CN",
       promptPreset: "rpg",
       customSystemPrompt: "",
+      preserveCharacterNames: true,
     };
   }
   return invoke<AiProviderSettingsPublic>("get_ai_provider_settings");
@@ -736,13 +738,15 @@ export async function saveAiGlobalPrefs(
   defaultSourceLang: string,
   defaultTargetLang: string,
   promptPreset: string,
-  customSystemPrompt: string
+  customSystemPrompt: string,
+  preserveCharacterNames?: boolean
 ): Promise<AiProviderSettingsPublic> {
   return invoke<AiProviderSettingsPublic>("save_ai_global_prefs", {
     defaultSourceLang,
     defaultTargetLang,
     promptPreset,
     customSystemPrompt,
+    preserveCharacterNames,
   });
 }
 

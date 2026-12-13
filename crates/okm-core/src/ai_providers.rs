@@ -135,6 +135,8 @@ pub struct AiProviderStore {
     pub prompt_preset: String,
     #[serde(default)]
     pub custom_system_prompt: String,
+    #[serde(default = "default_true")]
+    pub preserve_character_names: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,6 +148,7 @@ pub struct AiProviderSettingsPublic {
     pub default_target_lang: String,
     pub prompt_preset: String,
     pub custom_system_prompt: String,
+    pub preserve_character_names: bool,
 }
 
 fn default_temperature() -> f32 {
@@ -165,8 +168,14 @@ fn default_concurrency() -> usize {
 }
 
 fn default_source_lang() -> String {
-    "ja".to_string()
+    "auto".to_string()
 }
+
+fn default_true() -> bool {
+    true
+}
+
+pub const PRESERVE_NAMES_PROMPT_RULE: &str = "人名处理规则：所有人物姓名与角色称呼中的人名（包括独立出现的角色名及对话句中的姓氏、名字、昵称）一律保留原文不音译（例如 Helen、Corvin 保持原样），但头衔或称谓词（如 Lord→大人、Lady→女士、Prince→王子）可正常翻译；若术语对照表中已明确指定某人名的译名，则以术语表为准。";
 
 fn default_target_lang() -> String {
     "zh-CN".to_string()
@@ -185,6 +194,7 @@ impl Default for AiProviderStore {
             default_target_lang: default_target_lang(),
             prompt_preset: default_prompt_preset(),
             custom_system_prompt: String::new(),
+            preserve_character_names: true,
         }
     }
 }
@@ -391,6 +401,7 @@ impl AiProviderStore {
             default_target_lang: self.default_target_lang.clone(),
             prompt_preset: self.prompt_preset.clone(),
             custom_system_prompt: self.custom_system_prompt.clone(),
+            preserve_character_names: self.preserve_character_names,
         }
     }
 
@@ -491,21 +502,30 @@ impl AiProviderStore {
     }
 
     pub fn resolved_system_prompt(&self) -> String {
-        if self.prompt_preset == "custom" {
+        let mut base = if self.prompt_preset == "custom" {
             let trimmed = self.custom_system_prompt.trim();
             if !trimmed.is_empty() {
-                return trimmed.to_string();
+                trimmed.to_string()
+            } else {
+                builtin_prompt_presets()[0].system_prompt.to_string()
             }
-        }
-        if let Some(preset) = builtin_prompt_presets()
+        } else if let Some(preset) = builtin_prompt_presets()
             .into_iter()
             .find(|p| p.id == self.prompt_preset)
         {
             if !preset.system_prompt.is_empty() {
-                return preset.system_prompt.to_string();
+                preset.system_prompt.to_string()
+            } else {
+                builtin_prompt_presets()[0].system_prompt.to_string()
             }
+        } else {
+            builtin_prompt_presets()[0].system_prompt.to_string()
+        };
+        if self.preserve_character_names {
+            base.push_str("\n\n");
+            base.push_str(PRESERVE_NAMES_PROMPT_RULE);
         }
-        builtin_prompt_presets()[0].system_prompt.to_string()
+        base
     }
 }
 
@@ -628,5 +648,11 @@ mod tests {
 
         assert!(reloaded.delete_provider(&saved.id));
         assert!(reloaded.active_provider_id.is_none());
+
+        assert_eq!(reloaded.default_source_lang, "auto");
+        assert!(reloaded.preserve_character_names);
+        assert!(reloaded.resolved_system_prompt().contains(PRESERVE_NAMES_PROMPT_RULE));
+        reloaded.preserve_character_names = false;
+        assert!(!reloaded.resolved_system_prompt().contains(PRESERVE_NAMES_PROMPT_RULE));
     }
 }

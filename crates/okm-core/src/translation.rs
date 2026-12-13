@@ -41,7 +41,7 @@ pub struct TranslationEntry {
 pub struct TranslationProject {
     pub project_id: String,
     pub title: String,
-    #[serde(default = "default_ja")]
+    #[serde(default = "default_auto")]
     pub source_lang: String,
     #[serde(default = "default_zh")]
     pub target_lang: String,
@@ -53,8 +53,8 @@ pub struct TranslationProject {
     pub updated_at: u64,
 }
 
-fn default_ja() -> String {
-    "ja".to_string()
+fn default_auto() -> String {
+    "auto".to_string()
 }
 
 fn default_zh() -> String {
@@ -155,7 +155,7 @@ impl TranslationProject {
             } else {
                 title.trim().to_string()
             },
-            source_lang: default_ja(),
+            source_lang: default_auto(),
             target_lang: default_zh(),
             entries: Vec::new(),
             term_glossary: HashMap::new(),
@@ -329,6 +329,75 @@ fn is_pure_number_time_or_ratio(trimmed: &str) -> bool {
     })
 }
 
+pub fn is_renpy_file_time_text(raw: &str) -> bool {
+    if raw.contains("{#file_time}") {
+        return true;
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut no_tags = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '[' || c == '{' {
+            let close = if c == '[' { ']' } else { '}' };
+            if let Some(rel_end) = chars[i + 1..].iter().position(|&ch| ch == close) {
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+        }
+        no_tags.push(c);
+        i += 1;
+    }
+
+    let mut spec_count = 0usize;
+    let mut has_non_d_spec = false;
+    let mut rest = String::with_capacity(no_tags.len());
+    let mut k = 0usize;
+    while k < no_tags.len() {
+        if no_tags[k] == '%' {
+            let mut j = k + 1;
+            if j < no_tags.len() && matches!(no_tags[j], '-' | '#' | '_' | '0' | '^') {
+                j += 1;
+            }
+            if j < no_tags.len()
+                && matches!(
+                    no_tags[j],
+                    'a' | 'A'
+                        | 'b'
+                        | 'B'
+                        | 'c'
+                        | 'd'
+                        | 'H'
+                        | 'I'
+                        | 'j'
+                        | 'm'
+                        | 'M'
+                        | 'p'
+                        | 'S'
+                        | 'w'
+                        | 'W'
+                        | 'x'
+                        | 'X'
+                        | 'y'
+                        | 'Y'
+                        | 'Z'
+                )
+            {
+                spec_count += 1;
+                if no_tags[j] != 'd' {
+                    has_non_d_spec = true;
+                }
+                k = j + 1;
+                continue;
+            }
+        }
+        rest.push(no_tags[k]);
+        k += 1;
+    }
+
+    (spec_count >= 2 || has_non_d_spec) && !has_any_letter_or_cjk(&rest)
+}
+
 fn strip_common_placeholders(s: &str) -> (String, bool) {
     let mut out = String::with_capacity(s.len());
     let mut had_placeholder = false;
@@ -404,7 +473,10 @@ pub fn is_translatable_text(raw: &str) -> bool {
             return false;
         }
     }
-    if is_pure_number_time_or_ratio(trimmed) || !has_any_letter_or_cjk(trimmed) {
+    if is_pure_number_time_or_ratio(trimmed)
+        || is_renpy_file_time_text(trimmed)
+        || !has_any_letter_or_cjk(trimmed)
+    {
         return false;
     }
     let low = trimmed.to_ascii_lowercase();
@@ -428,11 +500,52 @@ pub fn is_transient_wolf_title(raw: &str) -> bool {
         || raw.contains("起動中です、初期化処理を行って")
 }
 
+pub fn heal_corrupted_renpy_markup_entries(project: &mut TranslationProject) -> (usize, usize) {
+    let mut repaired_count = 0usize;
+    let mut cleared_count = 0usize;
+    let now = now_unix_secs();
+
+    for e in &mut project.entries {
+        if e.locked || e.status == TranslationStatus::Reviewed || e.translated.trim().is_empty() {
+            continue;
+        }
+        let strict = crate::ai_client::is_renpy_context(&e.context);
+        if crate::ai_client::check_renpy_markup_safety(&e.original, &e.translated, strict).is_some()
+        {
+            if let Some(repaired) =
+                crate::ai_client::try_repair_renpy_markup(&e.original, &e.translated)
+            {
+                e.translated = repaired;
+                e.warning = crate::ai_client::check_control_token_mismatch(
+                    &e.original,
+                    &e.translated,
+                );
+                e.updated_at = now;
+                repaired_count += 1;
+            } else {
+                e.translated.clear();
+                e.status = TranslationStatus::Untranslated;
+                e.warning = None;
+                e.updated_at = now;
+                cleared_count += 1;
+            }
+        }
+    }
+
+    if repaired_count + cleared_count > 0 {
+        project.updated_at = now;
+    }
+    (repaired_count, cleared_count)
+}
+
 pub fn prune_polluted_single_char_entries(project: &mut TranslationProject) -> usize {
     let before = project.entries.len();
     project.entries.retain(|e| {
         if e.locked || e.status == TranslationStatus::Reviewed {
             return true;
+        }
+        if is_renpy_file_time_text(&e.original) {
+            return false;
         }
         if e.context == "wolf.draw.seq" {
             return false;
@@ -454,6 +567,357 @@ pub fn prune_polluted_single_char_entries(project: &mut TranslationProject) -> u
         }
         true
     });
+    let pruned = before.saturating_sub(project.entries.len());
+    if pruned > 0 {
+        project.updated_at = now_unix_secs();
+    }
+    let (repaired, cleared) = heal_corrupted_renpy_markup_entries(project);
+    let backflow_pruned = prune_chinese_backflow_entries(project);
+    pruned + repaired + cleared + backflow_pruned
+}
+
+fn has_cjk_hanzi(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn strip_markup_for_backflow(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if matches!(next, '.' | '^' | '|' | '!' | '<' | '>' | '{' | '}' | '$') {
+                i += 2;
+                continue;
+            }
+            if next.is_ascii_alphabetic() {
+                let mut end = i + 2;
+                while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                    end += 1;
+                }
+                if end < chars.len() && chars[end] == '[' {
+                    if let Some(rel) = chars[end + 1..].iter().position(|&c| c == ']') {
+                        i = end + 1 + rel + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if ch == '{' {
+            if i + 1 < chars.len() && chars[i + 1] == '{' {
+                out.push_str("{{");
+                i += 2;
+                continue;
+            }
+            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == '}') {
+                i = i + 1 + rel + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn split_interp_parts(s: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut i = 0usize;
+    let mut found = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '[' | ']' | '\\') {
+            cur.push(ch);
+            cur.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if ch == '[' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            cur.push_str("[[");
+            i += 2;
+            continue;
+        }
+        if ch == '[' {
+            if let Some(rel) = chars[i + 1..].iter().position(|&c| c == ']') {
+                if rel > 0 {
+                    found = true;
+                    parts.push(cur);
+                    cur = String::new();
+                    i = i + 1 + rel + 1;
+                    continue;
+                }
+            }
+        }
+        cur.push(ch);
+        i += 1;
+    }
+    if !found {
+        return None;
+    }
+    parts.push(cur);
+    if parts.len() >= 2 {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
+fn matches_interp_parts(text: &str, anchor: &str, parts: &[String]) -> bool {
+    if parts.len() < 2 || !text.contains(anchor) {
+        return false;
+    }
+    if !text.starts_with(&parts[0]) {
+        return false;
+    }
+    let mut pos = parts[0].len();
+    for mid in &parts[1..parts.len() - 1] {
+        if let Some(found) = text[pos..].find(mid.as_str()) {
+            pos += found + mid.len();
+        } else {
+            return false;
+        }
+    }
+    text[pos..].ends_with(&parts[parts.len() - 1])
+}
+
+pub struct TranslationBackflowMatcher {
+    exact_outputs: HashSet<String>,
+    line_outputs: HashSet<String>,
+    interp_patterns: Vec<(String, Vec<String>)>,
+}
+
+impl TranslationBackflowMatcher {
+    pub fn from_project(project: &TranslationProject) -> Self {
+        let mut exact_outputs = HashSet::new();
+        let mut line_outputs = HashSet::new();
+        let mut interp_patterns = Vec::new();
+        let mut seen_parts: HashSet<Vec<String>> = HashSet::new();
+
+        for e in &project.entries {
+            let tr = e.translated.trim();
+            if tr.is_empty() || tr == e.original.trim() {
+                continue;
+            }
+            exact_outputs.insert(tr.to_string());
+            let stripped = strip_markup_for_backflow(tr);
+            let tr_s = stripped.trim();
+            if !tr_s.is_empty() {
+                exact_outputs.insert(tr_s.to_string());
+            }
+            if tr.contains('\n') {
+                for ln in tr.lines() {
+                    let lt = ln.trim();
+                    if lt.chars().count() >= 3 {
+                        line_outputs.insert(lt.to_string());
+                    }
+                    let ls_raw = strip_markup_for_backflow(lt);
+                    let ls = ls_raw.trim();
+                    if ls.chars().count() >= 3 {
+                        line_outputs.insert(ls.to_string());
+                    }
+                }
+            }
+            for cand in [tr, tr_s] {
+                if cand.is_empty() || !cand.contains('[') {
+                    continue;
+                }
+                if let Some(parts) = split_interp_parts(cand) {
+                    let non_ws: usize = parts
+                        .iter()
+                        .map(|p| p.chars().filter(|c| !c.is_whitespace()).count())
+                        .sum();
+                    if non_ws < 3 {
+                        continue;
+                    }
+                    let anchor = parts
+                        .iter()
+                        .max_by_key(|p| p.trim().chars().count())
+                        .map(|p| p.as_str())
+                        .unwrap_or("");
+                    if anchor.trim().chars().count() < 2 {
+                        continue;
+                    }
+                    if interp_patterns.len() < 4000 && seen_parts.insert(parts.clone()) {
+                        interp_patterns.push((anchor.to_string(), parts));
+                    }
+                }
+            }
+        }
+
+        Self {
+            exact_outputs,
+            line_outputs,
+            interp_patterns,
+        }
+    }
+
+    fn matches_single(&self, text: &str, stripped: &str) -> bool {
+        if self.exact_outputs.contains(text)
+            || (!stripped.is_empty() && self.exact_outputs.contains(stripped))
+        {
+            return true;
+        }
+        for (anchor, parts) in &self.interp_patterns {
+            if matches_interp_parts(text, anchor, parts)
+                || (!stripped.is_empty() && matches_interp_parts(stripped, anchor, parts))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn matches(&self, candidate: &str) -> bool {
+        let c = candidate.trim();
+        if c.is_empty() {
+            return false;
+        }
+        let c_s_raw = strip_markup_for_backflow(c);
+        let c_s = c_s_raw.trim();
+        if self.matches_single(c, c_s) {
+            return true;
+        }
+        if c.contains('\n') {
+            let lines: Vec<&str> = c
+                .lines()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if lines.len() >= 2 {
+                let all_hit = lines.iter().all(|ln| {
+                    let ls_raw = strip_markup_for_backflow(ln);
+                    let ls = ls_raw.trim();
+                    self.exact_outputs.contains(*ln)
+                        || self.line_outputs.contains(*ln)
+                        || (!ls.is_empty()
+                            && (self.exact_outputs.contains(ls) || self.line_outputs.contains(ls)))
+                        || self
+                            .interp_patterns
+                            .iter()
+                            .any(|(a, p)| matches_interp_parts(ln, a, p) || (!ls.is_empty() && matches_interp_parts(ls, a, p)))
+                });
+                if all_hit {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn matches_for_project(&self, candidate: &str, project_is_japanese: bool) -> bool {
+        if !project_is_japanese {
+            return self.matches(candidate);
+        }
+        let c = candidate.trim();
+        if c.is_empty() {
+            return false;
+        }
+        let c_s_raw = strip_markup_for_backflow(c);
+        let c_s = c_s_raw.trim();
+        if self.interp_patterns.iter().any(|(anchor, parts)| {
+            matches_interp_parts(c, anchor, parts)
+                || (!c_s.is_empty() && matches_interp_parts(c_s, anchor, parts))
+        }) {
+            return true;
+        }
+        if c.contains('\n') && self.matches(c) {
+            return true;
+        }
+        is_already_target_chinese(c, true) && self.matches(c)
+    }
+}
+
+pub fn project_has_japanese_source(project: &TranslationProject) -> bool {
+    let kana_count = project
+        .entries
+        .iter()
+        .filter(|e| crate::ai_client::contains_kana(&e.original))
+        .count();
+    kana_count >= 3 || (project.entries.len() < 20 && kana_count >= 1)
+}
+
+pub fn project_targets_chinese(project: &TranslationProject) -> bool {
+    let tl = project.target_lang.trim().to_ascii_lowercase();
+    if !tl.is_empty() {
+        return tl.starts_with("zh");
+    }
+    let zh_tr_count = project
+        .entries
+        .iter()
+        .filter(|e| {
+            let tr = e.translated.trim();
+            !tr.is_empty()
+                && tr != e.original.trim()
+                && has_cjk_hanzi(tr)
+                && !crate::ai_client::contains_kana(tr)
+        })
+        .count();
+    zh_tr_count >= 3
+}
+
+pub fn is_already_target_chinese(raw: &str, project_is_japanese: bool) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || !has_cjk_hanzi(s) {
+        return false;
+    }
+    if crate::ai_client::contains_kana(s)
+        || crate::ai_client::contains_cyrillic(s)
+        || crate::ai_client::contains_hangul(s)
+    {
+        return false;
+    }
+    if crate::ai_client::latin_word_count(s) > 1 {
+        return false;
+    }
+    if !project_is_japanese {
+        return true;
+    }
+    let hanzi_count = s
+        .chars()
+        .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
+        .count();
+    if hanzi_count < 4 {
+        return false;
+    }
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '这' | '们' | '吗' | '呢' | '么' | '为' | '说' | '还' | '过' | '对'
+                | '给' | '让' | '两' | '样' | '觉' | '欢' | '问' | '进' | '经' | '总'
+                | '该' | '关' | '开' | '长' | '头' | '脸' | '话' | '请' | '谢' | '虽'
+                | '吧' | '啊' | '嗯' | '咱' | '啥' | '闭' | '张' | '紧' | '态' | '邻'
+                | '战' | '胜' | '终' | '渐' | '复' | '伟' | '边' | '现' | '时' | '间'
+                | '东' | '门' | '见' | '书' | '亲' | '伤' | '优'
+        )
+    })
+}
+
+pub fn prune_chinese_backflow_entries(project: &mut TranslationProject) -> usize {
+    let matcher = TranslationBackflowMatcher::from_project(project);
+    let is_jp = project_has_japanese_source(project);
+    let targets_zh = project_targets_chinese(project);
+    let before = project.entries.len();
+
+    project.entries.retain(|e| {
+        if e.locked || e.status == TranslationStatus::Reviewed {
+            return true;
+        }
+        let no_foreign_src = !crate::ai_client::contains_kana(&e.original)
+            && !crate::ai_client::contains_cyrillic(&e.original)
+            && crate::ai_client::latin_word_count(&e.original) <= 1;
+        if no_foreign_src && matcher.matches_for_project(&e.original, is_jp) {
+            return false;
+        }
+        if targets_zh && is_already_target_chinese(&e.original, is_jp) {
+            return false;
+        }
+        true
+    });
+
     let pruned = before.saturating_sub(project.entries.len());
     if pruned > 0 {
         project.updated_at = now_unix_secs();
@@ -2877,5 +3341,305 @@ mod tests {
         assert!(p_texts.contains("アクターを選択してください。"));
         assert!(!p_texts.contains("右クリック"));
         assert!(!p_texts.contains("HUD_Rage"));
+    }
+
+    #[test]
+    fn renpy_file_time_rejected_and_pruned() {
+        assert!(!is_translatable_text("{#file_time}%A, %d %B %Y, %H:%M"));
+        assert!(!is_translatable_text(
+            "{#file_time}{#weekday}Sunday, 13 {#month}December 2026, 20:36"
+        ));
+        assert!(!is_translatable_text(
+            "{#file_time}2026年12月13日 {#weekday}Sunday, 20:36"
+        ));
+        assert!(!is_translatable_text("%A, %d %B %Y, %H:%M"));
+        assert!(!is_translatable_text("%Y-%m-%d %H:%M"));
+        assert!(!is_translatable_text("%-d/%m/%Y"));
+
+        assert!(is_translatable_text("Sunday, 13 December 2026, 20:36"));
+        assert!(is_translatable_text("Day %d"));
+        assert!(is_translatable_text("0日目    08:00"));
+        assert!(is_translatable_text("Great! What do you think of Thursday?"));
+
+        let mut proj = TranslationProject::new("p_ft", "Test");
+        let now = now_unix_secs();
+        let mut push = |orig: &str, tr: &str, ctx: &str, status: TranslationStatus, locked: bool| {
+            proj.entries.push(TranslationEntry {
+                original: orig.into(),
+                translated: tr.into(),
+                context: ctx.into(),
+                status,
+                locked,
+                warning: None,
+                updated_at: now,
+            });
+        };
+        push(
+            "{#file_time}%A, %d %B %Y, %H:%M",
+            "{#file_time}%Y年%m月%d日 %A, %H:%M",
+            "renpy.string",
+            TranslationStatus::Machine,
+            false,
+        );
+        push(
+            "{#file_time}{#weekday}Sunday, 13 {#month}December 2026, 20:36",
+            "{#file_time}{#weekday}2026年12月13日 星期日, 20:36",
+            "renpy.text",
+            TranslationStatus::Machine,
+            false,
+        );
+        push(
+            "%Y-%m-%d %H:%M",
+            "",
+            "renpy.string",
+            TranslationStatus::Untranslated,
+            false,
+        );
+        push(
+            "{#file_time}%A, %d %B %Y, %H:%M",
+            "锁定保留",
+            "renpy.string",
+            TranslationStatus::Machine,
+            true,
+        );
+        push(
+            "{#file_time}{#weekday}Sunday, 13 {#month}December 2026, 20:36",
+            "人工校对保留",
+            "renpy.text",
+            TranslationStatus::Reviewed,
+            false,
+        );
+        push(
+            "Hello, world!",
+            "你好，世界！",
+            "renpy.say",
+            TranslationStatus::Machine,
+            false,
+        );
+
+        let pruned = prune_polluted_single_char_entries(&mut proj);
+        assert_eq!(pruned, 3);
+        assert_eq!(proj.entries.len(), 3);
+        assert!(proj.entries.iter().any(|e| e.translated == "锁定保留"));
+        assert!(proj.entries.iter().any(|e| e.translated == "人工校对保留"));
+        assert!(proj.entries.iter().any(|e| e.original == "Hello, world!"));
+    }
+
+    #[test]
+    fn heal_corrupted_renpy_markup_repairs_or_clears() {
+        let mut proj = TranslationProject::new("p_heal", "Test");
+        let now = now_unix_secs();
+        let mut push = |orig: &str, tr: &str, ctx: &str, status: TranslationStatus, locked: bool, warn: Option<&str>| {
+            proj.entries.push(TranslationEntry {
+                original: orig.into(),
+                translated: tr.into(),
+                context: ctx.into(),
+                status,
+                locked,
+                warning: warn.map(|s| s.into()),
+                updated_at: now,
+            });
+        };
+        push(
+            "Why the hell do I keep staring at my [mom]'s breasts?",
+            "我他妈为什么一直盯着我[妈]的胸看？",
+            "renpy.text",
+            TranslationStatus::Machine,
+            false,
+            Some("缺少控制符: [mom]"),
+        );
+        push(
+            "{i}Hi{/i}",
+            "{i}你好",
+            "renpy.text",
+            TranslationStatus::Machine,
+            false,
+            Some("缺少控制符: {/i}"),
+        );
+        push(
+            "Staring at [mom]",
+            "盯着[妈]",
+            "renpy.text",
+            TranslationStatus::Machine,
+            true,
+            Some("缺少控制符: [mom]"),
+        );
+        push(
+            "Staring at [dad]",
+            "盯着[爸]",
+            "renpy.text",
+            TranslationStatus::Reviewed,
+            false,
+            Some("缺少控制符: [dad]"),
+        );
+
+        let (repaired, cleared) = heal_corrupted_renpy_markup_entries(&mut proj);
+        assert_eq!(repaired, 1);
+        assert_eq!(cleared, 1);
+        assert_eq!(proj.entries[0].translated, "我他妈为什么一直盯着我[mom]的胸看？");
+        assert_eq!(proj.entries[0].warning, None);
+        assert_eq!(proj.entries[1].translated, "");
+        assert_eq!(proj.entries[1].status, TranslationStatus::Untranslated);
+        assert_eq!(proj.entries[1].warning, None);
+        assert_eq!(proj.entries[2].translated, "盯着[妈]");
+        assert_eq!(proj.entries[3].translated, "盯着[爸]");
+    }
+
+    #[test]
+    fn backflow_and_already_chinese_detection_and_pruning() {
+        let mut proj = TranslationProject::new("p_bf", "Test");
+        proj.target_lang = "zh-CN".into();
+        let now = now_unix_secs();
+        let mut push = |orig: &str, tr: &str, ctx: &str, status: TranslationStatus, locked: bool| {
+            proj.entries.push(TranslationEntry {
+                original: orig.into(),
+                translated: tr.into(),
+                context: ctx.into(),
+                status,
+                locked,
+                warning: None,
+                updated_at: now,
+            });
+        };
+
+        // Authentic English entries
+        push("If [jen] is in there, I'm dead.", "如果[jen]在里面，我就死定了。", "renpy.say", TranslationStatus::Machine, false);
+        push("{size=+8}To the tough guy!{/size}", "{size=+8}敬硬汉！{/size}", "renpy.text", TranslationStatus::Machine, false);
+        push("What is going on here?", "这里发生什么事了？", "renpy.say", TranslationStatus::Machine, false);
+        // Backflow & player-typed Chinese entries in EN project
+        push("如果Guinevere在里面，我就死定了。", "如果Guinevere在里面，我就死定了。", "renpy.say", TranslationStatus::Machine, false);
+        push("敬硬汉！", "敬硬汉！", "renpy.text", TranslationStatus::Machine, false);
+        push("耳神", "耳神", "renpy.string", TranslationStatus::Machine, false);
+        push("Locked Chinese", "已锁定", "renpy.text", TranslationStatus::Machine, false);
+        push("如果Locked在里面，我就死定了。", "", "renpy.say", TranslationStatus::Untranslated, true);
+
+        let matcher = TranslationBackflowMatcher::from_project(&proj);
+        assert!(matcher.matches("如果Guinevere在里面，我就死定了。"));
+        assert!(matcher.matches("敬硬汉！"));
+        assert!(!matcher.matches("What is going on here?"));
+
+        let pruned = prune_chinese_backflow_entries(&mut proj);
+        assert_eq!(pruned, 3);
+        assert!(!proj.entries.iter().any(|e| e.original == "如果Guinevere在里面，我就死定了。"));
+        assert!(!proj.entries.iter().any(|e| e.original == "敬硬汉！"));
+        assert!(!proj.entries.iter().any(|e| e.original == "耳神"));
+        assert!(proj.entries.iter().any(|e| e.original == "如果Locked在里面，我就死定了。" && e.locked));
+
+        // Japanese project: preserve pure-Kanji Japanese words, catch Simplified Chinese sentences
+        let mut jp_proj = TranslationProject::new("p_jp", "JP");
+        jp_proj.target_lang = "zh-CN".into();
+        for kana in ["こんにちは", "ありがとう", "さようなら"] {
+            jp_proj.entries.push(TranslationEntry {
+                original: kana.into(),
+                translated: "你好".into(),
+                context: "Window_Base.draw_text_ex".into(),
+                status: TranslationStatus::Machine,
+                locked: false,
+                warning: None,
+                updated_at: now,
+            });
+        }
+        jp_proj.entries.push(TranslationEntry {
+            original: "設定".into(),
+            translated: "设置".into(),
+            context: "Menu".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        jp_proj.entries.push(TranslationEntry {
+            original: "冒険者".into(),
+            translated: "冒险者".into(),
+            context: "Menu".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        jp_proj.entries.push(TranslationEntry {
+            original: "不幸".into(),
+            translated: "不幸".into(),
+            context: "wolf.db.user".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        jp_proj.entries.push(TranslationEntry {
+            original: "Line A\nLine B".into(),
+            translated: "第一行文本\n第二行文本".into(),
+            context: "Window_Base.draw_text_ex".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        jp_proj.entries.push(TranslationEntry {
+            original: "第一行文本\n第二行文本".into(),
+            translated: "第一行文本\n第二行文本".into(),
+            context: "Window_Base.draw_text_ex".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        jp_proj.entries.push(TranslationEntry {
+            original: "闭嘴！赶紧把腿张开！".into(),
+            translated: "闭嘴！赶紧把腿张开！".into(),
+            context: "".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        jp_proj.entries.push(TranslationEntry {
+            original: "誓約Lv0\r\n【会心率+5%/命中率+5%】".into(),
+            translated: "".into(),
+            context: "Skills.description".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        jp_proj.entries.push(TranslationEntry {
+            original: "__作戦会議".into(),
+            translated: "".into(),
+            context: "CommonEvents".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        jp_proj.entries.push(TranslationEntry {
+            original: "機械音声".into(),
+            translated: "机械音".into(),
+            context: "Actors".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        jp_proj.entries.push(TranslationEntry {
+            original: "中央起点".into(),
+            translated: "中央起点".into(),
+            context: "wolf.db.user".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+
+        let jp_pruned = prune_chinese_backflow_entries(&mut jp_proj);
+        assert_eq!(jp_pruned, 2);
+        assert!(jp_proj.entries.iter().any(|e| e.original == "設定"));
+        assert!(jp_proj.entries.iter().any(|e| e.original == "冒険者"));
+        assert!(jp_proj.entries.iter().any(|e| e.original == "不幸"));
+        assert!(jp_proj.entries.iter().any(|e| e.original == "誓約Lv0\r\n【会心率+5%/命中率+5%】"));
+        assert!(jp_proj.entries.iter().any(|e| e.original == "__作戦会議"));
+        assert!(jp_proj.entries.iter().any(|e| e.original == "機械音声"));
+        assert!(jp_proj.entries.iter().any(|e| e.original == "中央起点"));
+        assert!(!jp_proj.entries.iter().any(|e| e.original == "第一行文本\n第二行文本"));
+        assert!(!jp_proj.entries.iter().any(|e| e.original == "闭嘴！赶紧把腿张开！"));
     }
 }

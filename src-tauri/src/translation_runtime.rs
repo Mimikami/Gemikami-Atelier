@@ -9,9 +9,10 @@ use okm_core::ai_providers::{
 use okm_core::glossary::GlossaryStore;
 use okm_core::session::SessionManager;
 use okm_core::translation::{
-    is_translatable_text, load_or_create_project, merge_extracted_items, now_unix_secs,
-    prune_polluted_single_char_entries, save_project_atomic, to_dictionary_map, TranslationEntry,
-    TranslationStatus,
+    is_already_target_chinese, is_translatable_text, load_or_create_project, merge_extracted_items,
+    now_unix_secs, project_has_japanese_source, project_targets_chinese,
+    prune_polluted_single_char_entries, save_project_atomic, to_dictionary_map,
+    TranslationBackflowMatcher, TranslationEntry, TranslationStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -248,6 +249,7 @@ impl TranslationRuntime {
         default_target_lang: String,
         prompt_preset: String,
         custom_system_prompt: String,
+        preserve_character_names: Option<bool>,
     ) -> Result<AiProviderSettingsPublic, String> {
         let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
         if !default_source_lang.trim().is_empty() {
@@ -260,8 +262,18 @@ impl TranslationRuntime {
             guard.prompt_preset = prompt_preset.trim().to_string();
         }
         guard.custom_system_prompt = custom_system_prompt;
+        if let Some(preserve) = preserve_character_names {
+            guard.preserve_character_names = preserve;
+        }
         guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
         Ok(guard.to_public())
+    }
+
+    pub fn preserve_character_names(&self) -> bool {
+        self.ai_store
+            .lock()
+            .map(|g| g.preserve_character_names)
+            .unwrap_or(true)
     }
 
     pub fn resolve_provider_and_key(
@@ -418,6 +430,7 @@ impl TranslationRuntime {
 
         let (provider, key, sys_prompt, default_src, default_tgt) =
             self.resolve_provider_and_key(provider_id.as_deref())?;
+        let preserve_names = self.preserve_character_names();
 
         let (items_to_translate, terms, src_lang, tgt_lang) = {
             let _io = self.project_io_lock.lock().await;
@@ -425,6 +438,13 @@ impl TranslationRuntime {
             let selected_set: HashSet<String> = selected_originals.into_iter().collect();
             let mut items = Vec::new();
             for (idx, entry) in proj.entries.iter().enumerate() {
+                if preserve_names
+                    && scope != BatchScope::Selected
+                    && okm_core::ai_client::is_standalone_speaker_context(&entry.context)
+                    && !proj.term_glossary.contains_key(&entry.original)
+                {
+                    continue;
+                }
                 let take = match scope {
                     BatchScope::UntranslatedOnly => {
                         !entry.locked && entry.translated.trim().is_empty()
@@ -845,6 +865,7 @@ impl TranslationRuntime {
             let mut pending_ai: Vec<(String, String)> = Vec::new();
             let mut last_flush = tokio::time::Instant::now();
             let mut consecutive_poll_errors = 0u32;
+            let mut set_entries_batches = 0u32;
 
             while !cancel_flag.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(150)).await;
@@ -922,6 +943,13 @@ impl TranslationRuntime {
                     {
                         let _io = runtime.project_io_lock.lock().await;
                         if let Ok(mut proj) = load_or_create_project(&project_id, &title) {
+                            let matcher = TranslationBackflowMatcher::from_project(&proj);
+                            let proj_is_jp = project_has_japanese_source(&proj);
+                            let target_is_zh = project_targets_chinese(&proj);
+                            newly_captured.retain(|(orig, _ctx)| {
+                                !matcher.matches_for_project(orig, proj_is_jp)
+                                    && !(target_is_zh && is_already_target_chinese(orig, proj_is_jp))
+                            });
                             let added = merge_extracted_items(&mut proj, &newly_captured);
                             if added > 0 {
                                 let _ = save_project_atomic(&proj);
@@ -944,8 +972,22 @@ impl TranslationRuntime {
                                 .filter(|(orig, _)| orig.contains('\n'))
                                 .flat_map(|(orig, _)| orig.lines().map(|l| l.to_string()))
                                 .collect();
+                            let preserve_names = runtime.preserve_character_names();
                             for (orig, ctx) in &newly_captured {
                                 if !is_translatable_text(orig) {
+                                    continue;
+                                }
+                                if preserve_names
+                                    && okm_core::ai_client::is_standalone_speaker_context(ctx)
+                                {
+                                    if let Some(gloss_tr) = proj.term_glossary.get(orig) {
+                                        if !gloss_tr.trim().is_empty() {
+                                            instant_hits.insert(
+                                                orig.clone(),
+                                                Value::String(gloss_tr.clone()),
+                                            );
+                                        }
+                                    }
                                     continue;
                                 }
                                 if let Some(existing_tr) = translated_map.get(orig) {
@@ -962,7 +1004,7 @@ impl TranslationRuntime {
                         }
                     }
                     if !instant_hits.is_empty() {
-                        let _ = sessions
+                        if let Err(e) = sessions
                             .call(
                                 &session_id,
                                 "translation.setEntries",
@@ -972,7 +1014,14 @@ impl TranslationRuntime {
                                 }),
                                 Duration::from_secs(5),
                             )
-                            .await;
+                            .await
+                        {
+                            okm_core::logging::append_default_log(
+                                "warn",
+                                "ai-trans",
+                                &format!("Realtime setEntries failed for {session_id}: {e}"),
+                            );
+                        }
                     }
                 }
 
@@ -992,6 +1041,12 @@ impl TranslationRuntime {
                             | "Window_Base.draw_text_ex"
                             | "Bitmap.draw_text"
                             | "renpy.say"
+                            | "renpy.string"
+                            | "renpy.text"
+                            | "renpy.menu"
+                            | "renpy.who"
+                            | "renpy.title"
+                            | "renpy.screen"
                             | "kag.ch"
                             | "srpg.message"
                             | "srpg.drawText"
@@ -1029,7 +1084,10 @@ impl TranslationRuntime {
                             if let Ok(proj) = load_or_create_project(&project_id, &title) {
                                 (
                                     proj.term_glossary,
-                                    if proj.source_lang.is_empty() {
+                                    if proj.source_lang.is_empty()
+                                        || (proj.source_lang.eq_ignore_ascii_case("ja")
+                                            && def_src.eq_ignore_ascii_case("auto"))
+                                    {
                                         def_src
                                     } else {
                                         proj.source_lang
@@ -1133,7 +1191,7 @@ impl TranslationRuntime {
                                     }
                                 }
                                 if !delta.is_empty() {
-                                    let _ = sessions
+                                    match sessions
                                         .call(
                                             &session_id,
                                             "translation.setEntries",
@@ -1143,7 +1201,39 @@ impl TranslationRuntime {
                                             }),
                                             Duration::from_secs(5),
                                         )
-                                        .await;
+                                        .await
+                                    {
+                                        Ok(resp) => {
+                                            set_entries_batches += 1;
+                                            if let Some(dbg) = resp.get("debug") {
+                                                let has_err = dbg
+                                                    .get("lastErr")
+                                                    .and_then(|v| v.as_str())
+                                                    .is_some_and(|s| !s.is_empty());
+                                                if has_err
+                                                    || set_entries_batches <= 5
+                                                    || set_entries_batches % 10 == 0
+                                                {
+                                                    okm_core::logging::append_default_log(
+                                                        if has_err { "warn" } else { "info" },
+                                                        "ai-trans",
+                                                        &format!(
+                                                            "Realtime setEntries applied ({ai_done_now} entries, batch #{set_entries_batches}) for {session_id}: {dbg}"
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            okm_core::logging::append_default_log(
+                                                "warn",
+                                                "ai-trans",
+                                                &format!(
+                                                    "Realtime setEntries failed for {session_id}: {e}"
+                                                ),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             Err(e) => {
