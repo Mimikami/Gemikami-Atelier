@@ -17,6 +17,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -59,7 +60,8 @@ GetFileAttributesExW_t g_orig_GetFileAttributesExW = nullptr;
 FindFirstFileExW_t g_orig_FindFirstFileExW = nullptr;
 thread_local bool g_in_fs_hook = false;
 std::mutex g_splice_mu;
-std::wstring g_cached_main_path;
+std::unordered_map<std::wstring, std::wstring> g_cached_spliced_paths;
+std::atomic<uint32_t> g_splice_seq{0};
 
 std::string json_escape(const std::string& s) {
     std::string out;
@@ -164,18 +166,28 @@ bool write_file_bytes_raw(const std::wstring& path, const std::string& data) {
     return true;
 }
 
-std::wstring temp_file_path(const wchar_t* prefix, const wchar_t* ext) {
+std::wstring extract_filename_w(const wchar_t* path) {
+    if (!path) return L"main.js";
+    std::wstring s(path);
+    size_t pos = s.find_last_of(L"\\/");
+    std::wstring name = (pos == std::wstring::npos) ? s : s.substr(pos + 1);
+    return name.empty() ? L"main.js" : name;
+}
+
+std::wstring temp_splice_path(uint32_t seq, const std::wstring& filename) {
     wchar_t tmp_dir[MAX_PATH] = {};
     DWORD len = GetTempPathW(MAX_PATH, tmp_dir);
     if (len == 0 || len >= MAX_PATH) return {};
     std::wstringstream ss;
-    ss << tmp_dir << prefix << GetCurrentProcessId() << ext;
+    ss << tmp_dir << L"okm_splice_" << GetCurrentProcessId() << L"_" << seq << L"_" << filename;
     return ss.str();
 }
 
 std::wstring build_spliced_main_js(const std::wstring& orig_path) {
     std::lock_guard<std::mutex> lock(g_splice_mu);
-    if (!g_cached_main_path.empty()) return g_cached_main_path;
+    std::wstring key = normalize_lower_path(orig_path.c_str());
+    auto it = g_cached_spliced_paths.find(key);
+    if (it != g_cached_spliced_paths.end()) return it->second;
 
     std::wstring agent_w = utf8_to_wide(g_agent_js_path);
     std::string agent_js = read_file_bytes_raw(agent_w);
@@ -191,10 +203,11 @@ std::wstring build_spliced_main_js(const std::wstring& orig_path) {
     combined += agent_js;
     combined += "\n";
 
-    std::wstring out_path = temp_file_path(L"okm_mvmz_main_", L".js");
+    uint32_t seq = g_splice_seq.fetch_add(1) + 1;
+    std::wstring out_path = temp_splice_path(seq, extract_filename_w(orig_path.c_str()));
     if (out_path.empty() || !write_file_bytes_raw(out_path, combined)) return {};
-    g_cached_main_path = out_path;
-    return g_cached_main_path;
+    g_cached_spliced_paths.emplace(std::move(key), out_path);
+    return out_path;
 }
 
 bool is_target_main_js(const wchar_t* path) {
@@ -223,7 +236,7 @@ HANDLE WINAPI hook_CreateFileW(
         g_in_fs_hook = true;
         std::wstring redirected = build_spliced_main_js(lpFileName);
         if (!redirected.empty()) {
-            notify_log("info", "Redirected main.js to " + wide_to_utf8(redirected));
+            notify_log("info", "Redirected " + wide_to_utf8(extract_filename_w(lpFileName)) + " to " + wide_to_utf8(redirected));
             HANDLE h = g_orig_CreateFileW(
                 redirected.c_str(),
                 dwDesiredAccess,
@@ -258,7 +271,7 @@ BOOL WINAPI hook_GetFileAttributesExW(
             BOOL ok = g_orig_GetFileAttributesExW(redirected.c_str(), fInfoLevelId, lpFileInformation);
             if (ok && fInfoLevelId == GetFileExInfoStandard && lpFileInformation) {
                 auto* data = reinterpret_cast<WIN32_FILE_ATTRIBUTE_DATA*>(lpFileInformation);
-                notify_log("info", "Redirected GetFileAttributesExW(main.js) size=" + std::to_string(data->nFileSizeLow));
+                notify_log("info", "Redirected GetFileAttributesExW(" + wide_to_utf8(extract_filename_w(lpFileName)) + ") size=" + std::to_string(data->nFileSizeLow));
             }
             g_in_fs_hook = false;
             return ok;
@@ -289,9 +302,10 @@ HANDLE WINAPI hook_FindFirstFileExW(
             if (h != INVALID_HANDLE_VALUE && lpFindFileData &&
                 (fInfoLevelId == FindExInfoStandard || fInfoLevelId == FindExInfoBasic)) {
                 auto* fd = reinterpret_cast<WIN32_FIND_DATAW*>(lpFindFileData);
-                wcsncpy_s(fd->cFileName, MAX_PATH, L"main.js", _TRUNCATE);
+                std::wstring orig_name = extract_filename_w(lpFileName);
+                wcsncpy_s(fd->cFileName, MAX_PATH, orig_name.c_str(), _TRUNCATE);
                 fd->cAlternateFileName[0] = L'\0';
-                notify_log("info", "Redirected FindFirstFileExW(main.js) size=" + std::to_string(fd->nFileSizeLow));
+                notify_log("info", "Redirected FindFirstFileExW(" + wide_to_utf8(orig_name) + ") size=" + std::to_string(fd->nFileSizeLow));
             }
             g_in_fs_hook = false;
             return h;
