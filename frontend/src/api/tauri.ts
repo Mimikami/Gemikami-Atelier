@@ -274,7 +274,7 @@ function isTauriEnv(): boolean {
 
 export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriEnv()) {
-    return { name: "Gemikami Atelier", version: "0.2.5-preview", license: "GPL-3.0-only", arch: "browser" };
+    return { name: "Gemikami Atelier", version: "0.2.6-preview", license: "GPL-3.0-only", arch: "browser" };
   }
   return invoke<AppInfo>("get_app_info");
 }

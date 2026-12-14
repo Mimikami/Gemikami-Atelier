@@ -22,7 +22,12 @@
 
 ---
 
-## v0.2.5 Key Features
+## v0.2.6 Key Features
+
+### 0. What's New in v0.2.6 (Live AI Stability & Multi-Engine Hardening)
+- **Ren'Py Live AI Hardening**: Fixed GIL/SDL2 `SetWindowTitle` deadlock with a main-thread periodic refresh pump & live displayable tree redraw, enforced `display_say` `what` invariant, resolved active game language before capture to prevent multilingual duplicates, skipped `{#file_time}` and pure `strftime` save timestamps, added 3-layer `[var]`/`{tag}` crash protection & auto-heal, and prevented interpolated/tag-stripped Chinese backflow.
+- **RGSS / MVMZ / Tyrano Stability**: Fixed RGSS `Fiber.yield` truncation & window title flickering during live translation; bounded `data.snapshot` payloads with an IPC frame-size guard to prevent disconnects on large projects.
+- **AI Quality & Name Preservation**: Added a "Preserve Character Names" toggle, smart source-language resolution, and automatic retry guards against kana leaks and untranslated echoes.
 
 ### 1. Supported Engines (7 Engines for Modification)
 - **RPG Maker MV / MZ (`rm-mvmz`)**: Dual-channel injection via OEP-suspended `main.js` redirection and CDP attach.
@@ -71,7 +76,7 @@
 ## Quick Start
 
 ### Option 1: Portable Release (Recommended)
-1. Download `Gemikami-Atelier-v0.2.5-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
+1. Download `Gemikami-Atelier-v0.2.6-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
 2. Extract to a writable folder.
 3. Launch `gemikami-atelier.exe`, click **Select Game (.exe)** or drag & drop `Game.exe` / `GamePro.exe`, then click **Launch & Inject**.
 
