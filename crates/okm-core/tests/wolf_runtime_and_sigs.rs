@@ -1,12 +1,6 @@
-use flate2::write::DeflateEncoder;
-use flate2::Compression;
-use okm_core::wolf_runtime::{
-    import_wolf_runtime, list_imported_wolf_runtimes, prepare_isolated_save_dir,
-    remove_wolf_runtime, ISOLATED_SAVE_DIR_NAME,
-};
+use okm_core::wolf_runtime::{prepare_isolated_save_dir, ISOLATED_SAVE_DIR_NAME};
 use okm_core::wolf_signatures::{load_wolf_signatures, parse_aob, probe_wolf_executable, scan_aob};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
@@ -27,67 +21,6 @@ impl Drop for TempDir {
     }
 }
 
-fn build_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut cd = Vec::new();
-    for &(name, data, deflate) in entries {
-        let local_off = out.len() as u32;
-        let (method, comp): (u16, Vec<u8>) = if deflate {
-            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
-            enc.write_all(data).unwrap();
-            (8, enc.finish().unwrap())
-        } else {
-            (0, data.to_vec())
-        };
-        let nb = name.as_bytes();
-        // Local file header
-        out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
-        out.extend_from_slice(&20u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&method.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(nb);
-        out.extend_from_slice(&comp);
-
-        // Central directory header
-        cd.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
-        cd.extend_from_slice(&20u16.to_le_bytes());
-        cd.extend_from_slice(&20u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&method.to_le_bytes());
-        cd.extend_from_slice(&0u32.to_le_bytes());
-        cd.extend_from_slice(&0u32.to_le_bytes());
-        cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
-        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u16.to_le_bytes());
-        cd.extend_from_slice(&0u32.to_le_bytes());
-        cd.extend_from_slice(&local_off.to_le_bytes());
-        cd.extend_from_slice(nb);
-    }
-
-    let cd_off = out.len() as u32;
-    let cd_size = cd.len() as u32;
-    out.extend_from_slice(&cd);
-    // EOCD
-    out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    out.extend_from_slice(&cd_size.to_le_bytes());
-    out.extend_from_slice(&cd_off.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out
-}
-
 #[test]
 fn wolf_signatures_load_and_scan_aob() {
     let sig_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../signatures/wolf");
@@ -100,33 +33,8 @@ fn wolf_signatures_load_and_scan_aob() {
 }
 
 #[test]
-fn wolf_runtime_zip_import_sha256_zipslip_and_save_isolation() {
+fn wolf_isolated_save_dir_creates_clean_dir_when_no_save_present() {
     let dir = TempDir::new("wolf_rt");
-    let runtimes_base = dir.path().join("runtimes");
-
-    // 1. Valid deflate + stored zip import
-    let zip_bytes = build_zip(&[
-        ("Wolf350/GamePro.exe", b"MZ_FAKE_GAMEPRO", true),
-        ("Wolf350/GuruGuruSMF4.dll", b"MZ_FAKE_SMF4", false),
-    ]);
-    let zip_path = dir.path().join("wolf350.zip");
-    fs::write(&zip_path, zip_bytes).unwrap();
-
-    let manifest = import_wolf_runtime(&runtimes_base, "3.50", &zip_path).unwrap();
-    assert_eq!(manifest.exe_name, "GamePro.exe");
-    assert_eq!(manifest.files.len(), 2);
-
-    let listed = list_imported_wolf_runtimes(&runtimes_base).unwrap();
-    assert_eq!(listed.len(), 1);
-    assert!(remove_wolf_runtime(&runtimes_base, "3.50").unwrap());
-
-    // 2. Zip-slip rejection
-    let bad_zip = build_zip(&[("../../evil/Game.exe", b"BAD", false)]);
-    let bad_path = dir.path().join("bad.zip");
-    fs::write(&bad_path, bad_zip).unwrap();
-    assert!(import_wolf_runtime(&runtimes_base, "3.50", &bad_path).is_err());
-
-    // 3. Isolated save dir (no Save/ present)
     let game_dir = dir.path().join("MyWolfGame");
     fs::create_dir_all(&game_dir).unwrap();
     let save_dir = prepare_isolated_save_dir(&game_dir).unwrap();

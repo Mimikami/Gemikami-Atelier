@@ -14,12 +14,6 @@ use okm_core::session::{
     SessionSummary,
 };
 use okm_core::ws_bridge::WsBridgeServer;
-use okm_core::wolf_runtime::{
-    default_wolf_runtimes_dir, import_wolf_runtime as core_import_wolf_runtime,
-    known_official_wolf_versions, list_imported_wolf_runtimes,
-    remove_wolf_runtime as core_remove_wolf_runtime, WolfRuntimeCatalogItem, WolfRuntimeManifest,
-    WOLF_OFFICIAL_URL,
-};
 use okm_core::wolf_signatures::{load_wolf_signatures, WolfSignatureFile};
 use okm_injector::{inspect_proxy, list_running_processes, uninstall_proxy};
 use okm_protocol::{
@@ -92,15 +86,6 @@ pub struct AppInfo {
     pub version: &'static str,
     pub license: &'static str,
     pub arch: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WolfRuntimeOverview {
-    pub official_url: &'static str,
-    pub catalog: Vec<WolfRuntimeCatalogItem>,
-    pub imported: Vec<WolfRuntimeManifest>,
-    pub runtimes_dir: String,
 }
 
 #[tauri::command]
@@ -380,30 +365,6 @@ async fn get_lan_webui_status(state: State<'_, AppState>) -> Result<LanWebUiStat
         pin: None,
         port: None,
     })
-}
-
-#[tauri::command]
-fn list_wolf_runtimes() -> Result<WolfRuntimeOverview, String> {
-    let base = default_wolf_runtimes_dir();
-    let imported = list_imported_wolf_runtimes(&base).map_err(|e| e.to_string())?;
-    Ok(WolfRuntimeOverview {
-        official_url: WOLF_OFFICIAL_URL,
-        catalog: known_official_wolf_versions(),
-        imported,
-        runtimes_dir: base.to_string_lossy().to_string(),
-    })
-}
-
-#[tauri::command]
-fn import_wolf_runtime(version: String, source_path: String) -> Result<WolfRuntimeManifest, String> {
-    let base = default_wolf_runtimes_dir();
-    core_import_wolf_runtime(&base, &version, Path::new(&source_path)).map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-fn remove_wolf_runtime(version: String) -> Result<bool, String> {
-    let base = default_wolf_runtimes_dir();
-    core_remove_wolf_runtime(&base, &version).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1662,9 +1623,6 @@ pub fn run() {
             start_lan_webui,
             stop_lan_webui,
             get_lan_webui_status,
-            list_wolf_runtimes,
-            import_wolf_runtime,
-            remove_wolf_runtime,
             list_wolf_signatures,
             probe_wolf_exe,
             launch_game,

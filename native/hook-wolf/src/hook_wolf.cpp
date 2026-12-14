@@ -1514,7 +1514,8 @@ bool install_save_redirect_hooks(const std::string& game_dir_utf8, const std::st
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(g_save_redirect_dir_w), ec);
 
-    if (MH_Initialize() != MH_OK) {
+    MH_STATUS mh_st = MH_Initialize();
+    if (mh_st != MH_OK && mh_st != MH_ERROR_ALREADY_INITIALIZED) {
         return false;
     }
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");

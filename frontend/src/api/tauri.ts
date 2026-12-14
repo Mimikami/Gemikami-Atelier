@@ -234,26 +234,6 @@ export interface LanWebUiStatus {
   port: number | null;
 }
 
-export interface WolfRuntimeCatalogItem {
-  version: string;
-  exeName: string;
-  notes: string;
-}
-
-export interface WolfRuntimeManifest {
-  version: string;
-  importedAtUnix: number;
-  exeName: string;
-  files: Record<string, string>;
-}
-
-export interface WolfRuntimeOverview {
-  officialUrl: string;
-  catalog: WolfRuntimeCatalogItem[];
-  imported: WolfRuntimeManifest[];
-  runtimesDir: string;
-}
-
 export interface WolfSignatureFile {
   schemaVersion: number;
   engine: string;
@@ -431,26 +411,6 @@ export async function stopLanWebUi(): Promise<LanWebUiStatus> {
 export async function getLanWebUiStatus(): Promise<LanWebUiStatus> {
   if (!isTauriEnv()) return { running: false, url: null, pin: null, port: null };
   return invoke<LanWebUiStatus>("get_lan_webui_status");
-}
-
-export async function listWolfRuntimes(): Promise<WolfRuntimeOverview> {
-  if (!isTauriEnv()) {
-    return {
-      officialUrl: "https://www.silversecond.com/WolfRPGEditor/",
-      catalog: [],
-      imported: [],
-      runtimesDir: "",
-    };
-  }
-  return invoke<WolfRuntimeOverview>("list_wolf_runtimes");
-}
-
-export async function importWolfRuntime(version: string, sourcePath: string): Promise<WolfRuntimeManifest> {
-  return invoke<WolfRuntimeManifest>("import_wolf_runtime", { version, sourcePath });
-}
-
-export async function removeWolfRuntime(version: string): Promise<boolean> {
-  return invoke<boolean>("remove_wolf_runtime", { version });
 }
 
 export async function listWolfSignatures(): Promise<WolfSignatureFile[]> {
