@@ -1,11 +1,11 @@
-use crate::session::SessionManager;
+use crate::session::{SessionManager, SessionMeta};
 use crate::CoreError;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use okm_protocol::{JsonRpcRequest, JsonRpcResponse, ERR_AUTH_FAILED};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +23,7 @@ struct AuthHelloParams {
 
 pub struct WsBridgeServer {
     addr: SocketAddr,
-    allowed_tokens: Arc<Mutex<HashSet<String>>>,
+    allowed_tokens: Arc<Mutex<HashMap<String, Option<SessionMeta>>>>,
     shutdown_tx: mpsc::Sender<()>,
 }
 
@@ -31,7 +31,8 @@ impl WsBridgeServer {
     pub async fn start(sessions: Arc<SessionManager>) -> Result<Self, CoreError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
-        let allowed_tokens: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let allowed_tokens: Arc<Mutex<HashMap<String, Option<SessionMeta>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
 
         let tokens_ref = Arc::clone(&allowed_tokens);
@@ -67,7 +68,14 @@ impl WsBridgeServer {
     }
 
     pub async fn allow_token(&self, token: impl Into<String>) {
-        self.allowed_tokens.lock().await.insert(token.into());
+        self.allowed_tokens.lock().await.insert(token.into(), None);
+    }
+
+    pub async fn allow_token_with_meta(&self, token: impl Into<String>, meta: SessionMeta) {
+        self.allowed_tokens
+            .lock()
+            .await
+            .insert(token.into(), Some(meta));
     }
 
     pub async fn revoke_token(&self, token: &str) {
@@ -82,7 +90,7 @@ impl WsBridgeServer {
 async fn handle_ws_client(
     stream: TcpStream,
     sessions: Arc<SessionManager>,
-    allowed_tokens: Arc<Mutex<HashSet<String>>>,
+    allowed_tokens: Arc<Mutex<HashMap<String, Option<SessionMeta>>>>,
 ) -> Result<(), CoreError> {
     let mut reader = BufReader::new(stream);
     let mut req_lines = Vec::new();
@@ -144,13 +152,13 @@ async fn handle_ws_client(
         return Ok(());
     };
 
-    let valid = allowed_tokens.lock().await.contains(&hello.token);
-    if !valid {
+    let meta_opt = allowed_tokens.lock().await.get(&hello.token).cloned();
+    let Some(session_meta) = meta_opt else {
         let err_resp = JsonRpcResponse::err(req.id, ERR_AUTH_FAILED, "invalid session token", None);
         let _ = write_ws_text(&mut wr, &serde_json::to_vec(&err_resp)?).await;
         send_ws_close(&mut wr, 4001, "unauthorized").await;
         return Ok(());
-    }
+    };
 
     let ok_resp = JsonRpcResponse::ok(req.id, json!({ "authenticated": true }));
     write_ws_text(&mut wr, &serde_json::to_vec(&ok_resp)?).await?;
@@ -158,7 +166,7 @@ async fn handle_ws_client(
     let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(64);
     let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(64);
     let _sid = sessions
-        .register_channels("ws", outbound_tx, inbound_rx)
+        .register_channels_with_meta("ws", outbound_tx, inbound_rx, session_meta)
         .await;
 
     let writer_task = tokio::spawn(async move {

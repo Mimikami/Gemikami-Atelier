@@ -37,12 +37,31 @@ pub enum SessionEvent {
     },
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glossary_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation_launch_mode: Option<okm_protocol::TranslationLaunchMode>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
     pub session_id: String,
     pub transport: String,
     pub ready: Option<SessionReadyParams>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<SessionMeta>,
 }
 
 struct SessionHandle {
@@ -50,6 +69,7 @@ struct SessionHandle {
     outbound_tx: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<i64, oneshot::Sender<JsonRpcResponse>>>>,
     ready: Arc<Mutex<Option<SessionReadyParams>>>,
+    meta: Option<SessionMeta>,
     abort_handles: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
 }
 
@@ -80,6 +100,17 @@ impl SessionManager {
     }
 
     pub async fn register_stream<S>(&self, stream: S) -> String
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        self.register_stream_with_meta(stream, None).await
+    }
+
+    pub async fn register_stream_with_meta<S>(
+        &self,
+        stream: S,
+        meta: Option<SessionMeta>,
+    ) -> String
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -126,6 +157,7 @@ impl SessionManager {
             inbound_rx,
             vec![writer_handle.abort_handle(), reader_handle.abort_handle()],
             close_reason,
+            meta,
         )
         .await
     }
@@ -136,8 +168,26 @@ impl SessionManager {
         outbound_tx: mpsc::Sender<Vec<u8>>,
         inbound_rx: mpsc::Receiver<Vec<u8>>,
     ) -> String {
-        self.register_channels_with_handles(transport, outbound_tx, inbound_rx, Vec::new())
+        self.register_channels_with_meta(transport, outbound_tx, inbound_rx, None)
             .await
+    }
+
+    pub async fn register_channels_with_meta(
+        &self,
+        transport: &str,
+        outbound_tx: mpsc::Sender<Vec<u8>>,
+        inbound_rx: mpsc::Receiver<Vec<u8>>,
+        meta: Option<SessionMeta>,
+    ) -> String {
+        self.register_channels_with_reason(
+            transport,
+            outbound_tx,
+            inbound_rx,
+            Vec::new(),
+            Arc::new(Mutex::new(None)),
+            meta,
+        )
+        .await
     }
 
     pub async fn register_channels_with_handles(
@@ -153,6 +203,7 @@ impl SessionManager {
             inbound_rx,
             extra_handles,
             Arc::new(Mutex::new(None)),
+            None,
         )
         .await
     }
@@ -164,6 +215,7 @@ impl SessionManager {
         mut inbound_rx: mpsc::Receiver<Vec<u8>>,
         extra_handles: Vec<tokio::task::AbortHandle>,
         close_reason: Arc<Mutex<Option<String>>>,
+        meta: Option<SessionMeta>,
     ) -> String {
         let session_id = Uuid::new_v4().to_string();
         let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<JsonRpcResponse>>>> =
@@ -181,6 +233,7 @@ impl SessionManager {
                     outbound_tx,
                     pending: Arc::clone(&pending),
                     ready: Arc::clone(&ready),
+                    meta,
                     abort_handles: Arc::clone(&abort_handles),
                 },
             );
@@ -250,24 +303,37 @@ impl SessionManager {
     }
 
     pub async fn list_sessions(&self) -> Vec<SessionSummary> {
-        let items: Vec<(String, String, Arc<Mutex<Option<SessionReadyParams>>>)> = {
+        let items: Vec<(String, String, Arc<Mutex<Option<SessionReadyParams>>>, Option<SessionMeta>)> = {
             let guard = self.sessions.lock().await;
             guard
                 .iter()
-                .map(|(id, h)| (id.clone(), h.transport.clone(), Arc::clone(&h.ready)))
+                .map(|(id, h)| {
+                    (
+                        id.clone(),
+                        h.transport.clone(),
+                        Arc::clone(&h.ready),
+                        h.meta.clone(),
+                    )
+                })
                 .collect()
         };
 
         let mut out = Vec::with_capacity(items.len());
-        for (session_id, transport, ready_arc) in items {
+        for (session_id, transport, ready_arc, meta) in items {
             let ready = ready_arc.lock().await.clone();
             out.push(SessionSummary {
                 session_id,
                 transport,
                 ready,
+                meta,
             });
         }
         out
+    }
+
+    pub async fn get_session_meta(&self, session_id: &str) -> Option<SessionMeta> {
+        let guard = self.sessions.lock().await;
+        guard.get(session_id).and_then(|h| h.meta.clone())
     }
 
     pub async fn disconnect_session(&self, session_id: &str) -> bool {
@@ -340,14 +406,25 @@ impl SessionManager {
         let (resp_tx, resp_rx) = oneshot::channel();
         pending_map.lock().await.insert(id, resp_tx);
 
-        if tx_out.send(bytes).await.is_err() {
-            pending_map.lock().await.remove(&id);
-            return Err(CoreError::SessionClosed(session_id.to_string()));
+        let deadline = tokio::time::Instant::now() + timeout;
+        match tokio::time::timeout_at(deadline, tx_out.send(bytes)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) => {
+                pending_map.lock().await.remove(&id);
+                return Err(CoreError::SessionClosed(session_id.to_string()));
+            }
+            Err(_) => {
+                pending_map.lock().await.remove(&id);
+                return Err(CoreError::Timeout(method.to_string()));
+            }
         }
 
-        let resp = match tokio::time::timeout(timeout, resp_rx).await {
+        let resp = match tokio::time::timeout_at(deadline, resp_rx).await {
             Ok(Ok(r)) => r,
-            Ok(Err(_)) => return Err(CoreError::SessionClosed(session_id.to_string())),
+            Ok(Err(_)) => {
+                pending_map.lock().await.remove(&id);
+                return Err(CoreError::SessionClosed(session_id.to_string()));
+            }
             Err(_) => {
                 pending_map.lock().await.remove(&id);
                 return Err(CoreError::Timeout(method.to_string()));
@@ -1056,5 +1133,24 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn call_times_out_when_outbound_channel_is_full() {
+        let mgr = SessionManager::new();
+        let (outbound_tx, _outbound_rx) = mpsc::channel::<Vec<u8>>(1);
+        let (_inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(4);
+        outbound_tx.send(b"prefill".to_vec()).await.unwrap();
+
+        let sid = mgr
+            .register_channels("full-out", outbound_tx, inbound_rx)
+            .await;
+
+        let start = Instant::now();
+        let res = mgr
+            .call(&sid, "session.ping", json!({}), Duration::from_millis(80))
+            .await;
+        assert!(matches!(res, Err(CoreError::Timeout(_))), "got {res:?}");
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }

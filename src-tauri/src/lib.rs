@@ -11,7 +11,7 @@ use okm_core::lan_webui::{LanWebUiServer, LanWebUiStatus};
 use okm_core::library::{default_library_path, GameConfig, GameEntry, LibraryStore};
 use okm_core::session::{
     run_ipc_selftest as core_run_ipc_selftest, SelftestReport, SessionEvent, SessionManager,
-    SessionSummary,
+    SessionMeta, SessionSummary,
 };
 use okm_core::ws_bridge::WsBridgeServer;
 use okm_core::wolf_signatures::{load_wolf_signatures, WolfSignatureFile};
@@ -37,9 +37,6 @@ pub struct AppState {
     boot_mappings: Arc<Mutex<Vec<BootConfigMapping>>>,
     launch_logs: Arc<Mutex<Vec<LaunchLogEntry>>>,
     translation: Arc<translation_runtime::TranslationRuntime>,
-    last_launched_game: Arc<
-        Mutex<Option<(String, String, Option<String>, okm_protocol::TranslationLaunchMode)>>,
-    >,
 }
 
 impl AppState {
@@ -56,7 +53,6 @@ impl AppState {
             boot_mappings: Arc::new(Mutex::new(Vec::new())),
             launch_logs: Arc::new(Mutex::new(Vec::new())),
             translation: Arc::new(translation_runtime::TranslationRuntime::new()),
-            last_launched_game: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -406,21 +402,6 @@ async fn launch_game(
         guard.games[idx].clone()
     };
 
-    if let Ok(mut last_g) = state.last_launched_game.lock() {
-        let eff_engine = game.config.engine_override.unwrap_or(game.detected_engine);
-        let eff_trans_mode = if eff_engine == EngineId::Krkr {
-            okm_protocol::TranslationLaunchMode::Original
-        } else {
-            game.config.translation_launch_mode
-        };
-        *last_g = Some((
-            game.id.clone(),
-            game.title.clone(),
-            game.config.glossary_path.clone(),
-            eff_trans_mode,
-        ));
-    }
-
     let mut ws_guard = state.ws_bridge.lock().await;
     if ws_guard.is_none() {
         let srv = WsBridgeServer::start(Arc::clone(&state.sessions))
@@ -456,6 +437,58 @@ async fn attach_process(
     engine_id: EngineId,
     cdp_port: Option<u16>,
 ) -> Result<LaunchResult, String> {
+    let proc_info = list_running_processes()
+        .ok()
+        .and_then(|list| list.into_iter().find(|p| p.pid == pid));
+    let proc_exe_lower = proc_info
+        .as_ref()
+        .and_then(|p| p.exe_path.as_deref())
+        .map(|s| s.replace('/', "\\").to_ascii_lowercase());
+    let proc_parent_dir = proc_info
+        .as_ref()
+        .and_then(|p| p.exe_path.as_deref())
+        .and_then(|s| Path::new(s).parent())
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let session_meta = {
+        let guard = state.library.lock().map_err(|e| e.to_string())?;
+        let matched = proc_exe_lower.as_deref().and_then(|exe_l| {
+            guard.games.iter().find(|g| {
+                let g_exe = g.exe_path.replace('/', "\\").to_ascii_lowercase();
+                if g_exe == exe_l {
+                    return true;
+                }
+                let g_dir = g.work_dir.replace('/', "\\").to_ascii_lowercase();
+                !g_dir.is_empty() && exe_l.starts_with(&g_dir)
+            })
+        });
+        if let Some(g) = matched {
+            let eff_engine = g.config.engine_override.unwrap_or(g.detected_engine);
+            let eff_trans_mode = if matches!(eff_engine, EngineId::Krkr | EngineId::WolfRpg) {
+                okm_protocol::TranslationLaunchMode::Original
+            } else {
+                g.config.translation_launch_mode
+            };
+            SessionMeta {
+                game_id: Some(g.id.clone()),
+                game_title: Some(g.title.clone()),
+                game_dir: Some(g.work_dir.clone()),
+                pid: Some(pid),
+                glossary_path: g.config.glossary_path.clone(),
+                translation_launch_mode: Some(eff_trans_mode),
+            }
+        } else {
+            SessionMeta {
+                game_id: Some(format!("pid-{pid}")),
+                game_title: proc_info.map(|p| p.name),
+                game_dir: proc_parent_dir,
+                pid: Some(pid),
+                glossary_path: None,
+                translation_launch_mode: Some(okm_protocol::TranslationLaunchMode::Original),
+            }
+        }
+    };
+
     let mut ws_guard = state.ws_bridge.lock().await;
     if ws_guard.is_none() {
         let srv = WsBridgeServer::start(Arc::clone(&state.sessions))
@@ -473,6 +506,7 @@ async fn attach_process(
         ws_ref,
         Arc::clone(&state.boot_mappings),
         Arc::clone(&state.launch_logs),
+        session_meta,
     )
     .await;
     if let Err(ref e) = res {
@@ -1462,7 +1496,6 @@ pub fn run() {
             let mut rx = app.state::<AppState>().sessions.subscribe();
             let translation_rt = Arc::clone(&app.state::<AppState>().translation);
             let sessions_arc = Arc::clone(&app.state::<AppState>().sessions);
-            let last_launched = Arc::clone(&app.state::<AppState>().last_launched_game);
             tauri::async_runtime::spawn(async move {
                 loop {
                     match rx.recv().await {
@@ -1485,19 +1518,23 @@ pub fn run() {
                                 let app_c = app_handle.clone();
                                 let rt_c = Arc::clone(&translation_rt);
                                 let sess_c = Arc::clone(&sessions_arc);
-                                let (proj_id, proj_title, gloss_path, launch_mode) = last_launched
-                                    .lock()
-                                    .ok()
-                                    .and_then(|g| g.clone())
-                                    .unwrap_or_else(|| {
-                                        (
+                                tauri::async_runtime::spawn(async move {
+                                    let meta = sess_c.get_session_meta(&sid_clone).await;
+                                    let (proj_id, proj_title, gloss_path, launch_mode) = match meta {
+                                        Some(m) => (
+                                            m.game_id.unwrap_or_else(|| title_clone.clone()),
+                                            m.game_title.unwrap_or_else(|| title_clone.clone()),
+                                            m.glossary_path,
+                                            m.translation_launch_mode
+                                                .unwrap_or(okm_protocol::TranslationLaunchMode::Original),
+                                        ),
+                                        None => (
                                             title_clone.clone(),
-                                            title_clone.clone(),
+                                            title_clone,
                                             None,
                                             okm_protocol::TranslationLaunchMode::Original,
-                                        )
-                                    });
-                                tauri::async_runtime::spawn(async move {
+                                        ),
+                                    };
                                     match launch_mode {
                                         okm_protocol::TranslationLaunchMode::Original => {
                                             okm_core::logging::append_default_log(

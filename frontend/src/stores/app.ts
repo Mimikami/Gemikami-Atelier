@@ -545,6 +545,33 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  function resolveSessionGame(sessionId: string): { gameId: string; gameTitle: string; gameDir: string | null } {
+    const sess = sessions.value.find((s) => s.sessionId === sessionId);
+    if (sess?.meta?.gameId) {
+      return {
+        gameId: sess.meta.gameId,
+        gameTitle: sess.meta.gameTitle || sess.ready?.gameTitle || sess.meta.gameId,
+        gameDir: sess.meta.gameDir ?? null,
+      };
+    }
+    const title = sess?.ready?.gameTitle?.trim() ?? "";
+    if (title) {
+      const matched = library.value.find((g) => g.title.toLowerCase() === title.toLowerCase());
+      if (matched) {
+        return {
+          gameId: matched.id,
+          gameTitle: matched.title,
+          gameDir: matched.workDir,
+        };
+      }
+    }
+    return {
+      gameId: `session-${sessionId.slice(0, 8)}`,
+      gameTitle: title || "Game",
+      gameDir: null,
+    };
+  }
+
   return {
     activeTab,
     locale,
@@ -588,6 +615,7 @@ export const useAppStore = defineStore("app", () => {
     projectRevisionMap,
     refreshTranslationMeta,
     applyTranslationProjectToGlossary,
+    resolveSessionGame,
     bootstrap,
     addGame,
     saveGameConfig,

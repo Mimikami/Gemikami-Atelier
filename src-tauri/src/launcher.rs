@@ -3,7 +3,7 @@ use okm_core::cdp::{
     build_mvmz_injection_script, build_tyrano_injection_script, pick_free_port, wait_and_inject_cdp,
 };
 use okm_core::library::GameEntry;
-use okm_core::session::SessionManager;
+use okm_core::session::{SessionManager, SessionMeta};
 use okm_core::transport::{generate_auth_nonce, generate_pipe_name, NamedPipeServer};
 use okm_core::ws_bridge::WsBridgeServer;
 use okm_injector::{
@@ -359,9 +359,25 @@ pub async fn launch_game_entry(
         );
     }
 
+    let eff_trans_mode = if matches!(engine_id, EngineId::Krkr | EngineId::WolfRpg) {
+        okm_protocol::TranslationLaunchMode::Original
+    } else {
+        game.config.translation_launch_mode
+    };
+    let session_meta = SessionMeta {
+        game_id: Some(game.id.clone()),
+        game_title: Some(game.title.clone()),
+        game_dir: Some(game.work_dir.clone()),
+        pid: None,
+        glossary_path: game.config.glossary_path.clone(),
+        translation_launch_mode: Some(eff_trans_mode),
+    };
+
     let assets = AssetPaths::resolve();
     let nonce = generate_auth_nonce();
-    ws_bridge.allow_token(&nonce).await;
+    ws_bridge
+        .allow_token_with_meta(&nonce, session_meta.clone())
+        .await;
     let ws_url = ws_bridge.ws_url();
 
     ensure_session_log_forwarder(&sessions, &logs);
@@ -369,7 +385,13 @@ pub async fn launch_game_entry(
     let pseudo_pid = std::process::id();
     let pipe_name = generate_pipe_name(pseudo_pid);
     let pipe_srv = NamedPipeServer::bind(&pipe_name).map_err(|e| e.to_string())?;
-    spawn_pipe_accept_loop(pipe_srv, pipe_name.clone(), Arc::clone(&sessions), Arc::clone(&logs));
+    spawn_pipe_accept_loop(
+        pipe_srv,
+        pipe_name.clone(),
+        Arc::clone(&sessions),
+        Arc::clone(&logs),
+        Some(session_meta),
+    );
 
     let cdp_port = if matches!(engine_id, EngineId::RmMvmz | EngineId::TyranoWebshell) {
         Some(pick_free_port().map_err(|e| e.to_string())?)
@@ -932,6 +954,7 @@ fn spawn_pipe_accept_loop(
     pipe_name: String,
     sessions: Arc<SessionManager>,
     logs: Arc<Mutex<Vec<LaunchLogEntry>>>,
+    meta: Option<SessionMeta>,
 ) {
     tokio::spawn(async move {
         for idx in 0..16 {
@@ -942,7 +965,7 @@ fn spawn_pipe_accept_loop(
                     } else {
                         None
                     };
-                    let sid = sessions.register_stream(stream).await;
+                    let sid = sessions.register_stream_with_meta(stream, meta.clone()).await;
                     push_log(&logs, "info", format!("Named Pipe connected (session {sid})"));
                     match next {
                         Some(srv) => pipe_srv = srv,
@@ -966,17 +989,24 @@ pub async fn attach_running_process(
     ws_bridge: &WsBridgeServer,
     boot_mappings: Arc<Mutex<Vec<BootConfigMapping>>>,
     logs: Arc<Mutex<Vec<LaunchLogEntry>>>,
+    meta: SessionMeta,
 ) -> Result<LaunchResult, String> {
     let assets = AssetPaths::resolve();
     let nonce = generate_auth_nonce();
-    ws_bridge.allow_token(&nonce).await;
+    ws_bridge.allow_token_with_meta(&nonce, meta.clone()).await;
     let ws_url = ws_bridge.ws_url();
 
     ensure_session_log_forwarder(&sessions, &logs);
 
     let pipe_name = generate_pipe_name(pid);
     let pipe_srv = NamedPipeServer::bind(&pipe_name).map_err(|e| e.to_string())?;
-    spawn_pipe_accept_loop(pipe_srv, pipe_name.clone(), Arc::clone(&sessions), Arc::clone(&logs));
+    spawn_pipe_accept_loop(
+        pipe_srv,
+        pipe_name.clone(),
+        Arc::clone(&sessions),
+        Arc::clone(&logs),
+        Some(meta),
+    );
 
     let engine_runtime_dir = match engine_id {
         EngineId::WolfRpg => assets.wolf_signatures_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),

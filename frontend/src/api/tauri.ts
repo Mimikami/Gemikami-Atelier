@@ -103,10 +103,20 @@ export interface SessionReadyParams {
   capabilities: string[];
 }
 
+export interface SessionMeta {
+  gameId?: string | null;
+  gameTitle?: string | null;
+  gameDir?: string | null;
+  pid?: number | null;
+  glossaryPath?: string | null;
+  translationLaunchMode?: TranslationLaunchMode | null;
+}
+
 export interface SessionSummary {
   sessionId: string;
   transport: string;
   ready: SessionReadyParams | null;
+  meta?: SessionMeta | null;
 }
 
 export interface RmFlagsState {

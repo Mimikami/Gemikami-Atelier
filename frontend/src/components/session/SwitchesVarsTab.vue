@@ -26,10 +26,7 @@ const actionError = ref<string | null>(null);
 const presetNotice = ref<string | null>(null);
 
 function resolveGameId(): string {
-  if (store.activeGameId) return store.activeGameId;
-  const sess = store.readySessions.find((s) => s.sessionId === props.sessionId);
-  const title = sess?.ready?.gameTitle?.toLowerCase() ?? "";
-  return store.library.find((g) => g.title.toLowerCase() === title)?.id ?? store.library[0]?.id ?? "default";
+  return store.resolveSessionGame(props.sessionId).gameId;
 }
 
 async function refreshLocks() {

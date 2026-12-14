@@ -21,7 +21,7 @@ const { t } = useI18n();
 const store = useAppStore();
 
 const mode = ref<RealtimeMode>("off");
-const projectId = ref(store.activeGameId || store.activeTranslationProjectId || "custom-default");
+const projectId = ref(store.resolveSessionGame(props.sessionId).gameId);
 const providerId = ref<string>(store.aiSettings?.activeProviderId ?? "");
 const busy = ref(false);
 const extracting = ref(false);
@@ -97,7 +97,8 @@ watch(
 
 watch(
   () => props.sessionId,
-  () => {
+  (sid) => {
+    projectId.value = store.resolveSessionGame(sid).gameId;
     void syncInitialStatus();
   }
 );

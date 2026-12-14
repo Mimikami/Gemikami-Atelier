@@ -171,23 +171,24 @@ const formatName = (raw: string) => store.formatWithGlossary(raw);
 
       <RealtimeTranslationBar
         v-if="capabilities.includes('translation.runtime') && isTranslationSupportedEngine(currentSession.ready?.engineId)"
+        :key="`rt-${currentSession.sessionId}`"
         :session-id="currentSession.sessionId"
         :game-title="currentSession.ready?.gameTitle || 'Game'"
       />
 
-      <OverviewBattleTab v-if="activeSubTab === 'overview'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
-      <InventoryTab v-else-if="activeSubTab === 'inventory'" :session-id="currentSession.sessionId" :capabilities="capabilities" :format-name="formatName" />
-      <SwitchesVarsTab v-else-if="activeSubTab === 'switches'" :session-id="currentSession.sessionId" :capabilities="capabilities" :format-name="formatName" />
-      <ActorsTab v-else-if="activeSubTab === 'actors'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
-      <MapEventsTab v-else-if="activeSubTab === 'map'" :session-id="currentSession.sessionId" :format-name="formatName" />
-      <CommonEventsTab v-else-if="activeSubTab === 'commonEvents'" :session-id="currentSession.sessionId" :format-name="formatName" />
-      <DataInspectorTab v-else-if="activeSubTab === 'dataInspector'" :session-id="currentSession.sessionId" />
-      <WolfDbTab v-else-if="activeSubTab === 'wolfDb'" :session-id="currentSession.sessionId" :capabilities="capabilities" :format-name="formatName" />
-      <RenpyTab v-else-if="activeSubTab === 'renpy'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
-      <TyranoTab v-else-if="activeSubTab === 'tyrano'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
-      <KrkrTab v-else-if="activeSubTab === 'krkr'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
-      <SrpgTab v-else-if="activeSubTab === 'srpg'" :session-id="currentSession.sessionId" :capabilities="capabilities" />
-      <LocksTab v-else-if="activeSubTab === 'locks'" :session-id="currentSession.sessionId" />
+      <OverviewBattleTab v-if="activeSubTab === 'overview'" :key="`ov-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :capabilities="capabilities" />
+      <InventoryTab v-else-if="activeSubTab === 'inventory'" :key="`inv-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :capabilities="capabilities" :format-name="formatName" />
+      <SwitchesVarsTab v-else-if="activeSubTab === 'switches'" :key="`sw-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :capabilities="capabilities" :format-name="formatName" />
+      <ActorsTab v-else-if="activeSubTab === 'actors'" :key="`act-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :capabilities="capabilities" />
+      <MapEventsTab v-else-if="activeSubTab === 'map'" :key="`map-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :format-name="formatName" />
+      <CommonEventsTab v-else-if="activeSubTab === 'commonEvents'" :key="`ce-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :format-name="formatName" />
+      <DataInspectorTab v-else-if="activeSubTab === 'dataInspector'" :key="`di-${currentSession.sessionId}`" :session-id="currentSession.sessionId" />
+      <WolfDbTab v-else-if="activeSubTab === 'wolfDb'" :key="`wdb-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :capabilities="capabilities" :format-name="formatName" />
+      <RenpyTab v-else-if="activeSubTab === 'renpy'" :key="`rpy-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :capabilities="capabilities" />
+      <TyranoTab v-else-if="activeSubTab === 'tyrano'" :key="`tyr-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :capabilities="capabilities" />
+      <KrkrTab v-else-if="activeSubTab === 'krkr'" :key="`kr-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :capabilities="capabilities" />
+      <SrpgTab v-else-if="activeSubTab === 'srpg'" :key="`srpg-${currentSession.sessionId}`" :session-id="currentSession.sessionId" :capabilities="capabilities" />
+      <LocksTab v-else-if="activeSubTab === 'locks'" :key="`lck-${currentSession.sessionId}`" :session-id="currentSession.sessionId" />
     </div>
 
     <!-- Empty State when no game connected -->

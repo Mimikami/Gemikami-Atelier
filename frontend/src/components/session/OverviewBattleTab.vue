@@ -80,15 +80,10 @@ const currentEventInfo = ref<{ active: boolean; eventId: number; commands: { ind
 const hasCap = (c: string) => props.capabilities.includes(c);
 
 function resolveGameIdAndDir(): { gameId: string; gameDir: string | null } {
-  if (store.activeGameId && store.activeGameDir) {
-    return { gameId: store.activeGameId, gameDir: store.activeGameDir };
-  }
-  const sess = store.readySessions.find((s) => s.sessionId === props.sessionId);
-  const title = sess?.ready?.gameTitle?.toLowerCase() ?? "";
-  const matched = store.library.find((g) => g.title.toLowerCase() === title) ?? store.library[0];
+  const info = store.resolveSessionGame(props.sessionId);
   return {
-    gameId: matched?.id ?? "default",
-    gameDir: matched?.workDir ?? null,
+    gameId: info.gameId,
+    gameDir: info.gameDir,
   };
 }
 
