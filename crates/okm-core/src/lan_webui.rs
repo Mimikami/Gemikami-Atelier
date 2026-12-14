@@ -85,11 +85,11 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
     let max_len = ab.len().max(bb.len());
-    let mut diff: u8 = (ab.len() ^ bb.len()) as u8;
+    let mut diff: usize = ab.len() ^ bb.len();
     for i in 0..max_len {
         let x = ab.get(i).copied().unwrap_or(0);
         let y = bb.get(i).copied().unwrap_or(0);
-        diff |= x ^ y;
+        diff |= (x ^ y) as usize;
     }
     diff == 0
 }
