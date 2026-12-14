@@ -91,12 +91,13 @@ PeekMessageA_t g_orig_PeekMessageA = nullptr;
 GetMessageW_t g_orig_GetMessageW = nullptr;
 GetMessageA_t g_orig_GetMessageA = nullptr;
 
+enum class TaskState { Pending, Running, Done, Cancelled };
+
 struct MainTask {
     std::function<void()> fn;
     std::mutex mu;
     std::condition_variable cv;
-    bool done = false;
-    std::atomic<bool> cancelled{false};
+    TaskState state = TaskState::Pending;
 };
 std::mutex g_queue_mu;
 std::deque<std::shared_ptr<MainTask>> g_tasks;
@@ -483,9 +484,14 @@ bool run_on_main_thread(std::function<void()> fn) {
         g_tasks.push_back(task);
     }
     std::unique_lock<std::mutex> lk(task->mu);
-    if (!task->cv.wait_for(lk, std::chrono::milliseconds(5000), [&] { return task->done; })) {
-        task->cancelled.store(true);
-        return false;
+    if (!task->cv.wait_for(lk, std::chrono::milliseconds(5000), [&] {
+            return task->state == TaskState::Done;
+        })) {
+        if (task->state == TaskState::Pending) {
+            task->state = TaskState::Cancelled;
+            return false;
+        }
+        task->cv.wait(lk, [&] { return task->state == TaskState::Done; });
     }
     return true;
 }
@@ -517,11 +523,16 @@ void drain_main_tasks() {
             t = std::move(g_tasks.front());
             g_tasks.pop_front();
         }
-        if (t && !t->cancelled.load()) {
+        if (t) {
+            {
+                std::lock_guard<std::mutex> lk(t->mu);
+                if (t->state == TaskState::Cancelled) continue;
+                t->state = TaskState::Running;
+            }
             t->fn();
             {
                 std::lock_guard<std::mutex> lk(t->mu);
-                t->done = true;
+                t->state = TaskState::Done;
             }
             t->cv.notify_one();
         }
@@ -794,7 +805,9 @@ void on_rpc_request(int64_t req_id, const char* method, const char* params_json,
         WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
         return out;
     };
-    bool ran = run_on_main_thread([&] {
+    auto out_raw_resp = std::make_shared<std::string>();
+    auto out_eval_ok = std::make_shared<bool>(false);
+    bool ran = run_on_main_thread([expr, is_trans_title_sync, find_main_process_hwnd, wide_to_utf8_local, out_raw_resp, out_eval_ok] {
         if (is_trans_title_sync) {
             std::lock_guard<std::mutex> tlk(g_title_mu);
             if (g_orig_window_title_w.empty()) {
@@ -814,8 +827,8 @@ void on_rpc_request(int64_t req_id, const char* method, const char* params_json,
                 }
             }
         }
-        eval_ok = tjs_eval_string(expr, &raw_resp);
-        if (is_trans_title_sync && eval_ok) {
+        *out_eval_ok = tjs_eval_string(expr, out_raw_resp.get());
+        if (is_trans_title_sync && *out_eval_ok) {
             HWND hwnd = find_main_process_hwnd();
             if (hwnd) g_main_hwnd.store(hwnd);
             std::string desired;
@@ -891,6 +904,11 @@ void on_rpc_request(int64_t req_id, const char* method, const char* params_json,
         }
     });
 
+    if (ran) {
+        raw_resp = std::move(*out_raw_resp);
+        eval_ok = *out_eval_ok;
+    }
+
     if (!ran) {
         okm_rt_reply_err(g_rt, req_id, -32002, "Main UI thread timed out executing TJS2 RPC", nullptr);
         return;
@@ -923,9 +941,12 @@ void send_krkr_ready() {
     if (g_ready_sent.load()) return;
     std::string ready_json;
     if (g_tjs_loaded.load()) {
-        run_on_main_thread([&] {
-            tjs_eval_string("global.__okmKrkrReadyInfo()", &ready_json);
-        });
+        auto out_ready = std::make_shared<std::string>();
+        if (run_on_main_thread([out_ready] {
+                tjs_eval_string("global.__okmKrkrReadyInfo()", out_ready.get());
+            })) {
+            ready_json = std::move(*out_ready);
+        }
         okm::write_early_hook_log("krkr", "session.ready payload: " + ready_json);
     }
     if (ready_json.empty() || ready_json[0] != '{') {
@@ -987,14 +1008,21 @@ void worker_thread() {
             if (bind_tjs_api(exp)) {
                 bool abi_ok = g_tjs_abi_calibrated.load();
                 if (!abi_ok) {
-                    run_on_main_thread([&] {
-                        abi_ok = calibrate_tjs_abi_on_main();
-                    });
+                    auto out_abi = std::make_shared<bool>(false);
+                    if (run_on_main_thread([out_abi] {
+                            *out_abi = calibrate_tjs_abi_on_main();
+                        })) {
+                        abi_ok = *out_abi;
+                    }
                 }
                 std::string probe;
-                bool probe_ran = abi_ok && run_on_main_thread([&] {
-                    tjs_eval_string("typeof global == 'Object' ? '1' : '0'", &probe);
+                auto out_probe = std::make_shared<std::string>();
+                bool probe_ran = abi_ok && run_on_main_thread([out_probe] {
+                    tjs_eval_string("typeof global == 'Object' ? '1' : '0'", out_probe.get());
                 });
+                if (probe_ran) {
+                    probe = std::move(*out_probe);
+                }
                 if (!probe_ran || probe != "1") {
                     if (ticks % 10 == 0) {
                         okm::write_early_hook_log(
@@ -1005,10 +1033,11 @@ void worker_thread() {
                 } else {
                     std::string tjs_src = read_text_file(g_agent_tjs_path);
                     if (!tjs_src.empty()) {
-                        bool exec_ok = false;
-                        bool ran = run_on_main_thread([&] {
-                            exec_ok = tjs_exec_script(tjs_src);
+                        auto out_exec = std::make_shared<bool>(false);
+                        bool ran = run_on_main_thread([tjs_src, out_exec] {
+                            *out_exec = tjs_exec_script(tjs_src);
                         });
+                        bool exec_ok = ran && *out_exec;
                         if (ran && exec_ok) {
                             g_tjs_loaded.store(true);
                             okm::write_early_hook_log("krkr", "executed krkr-agent.tjs (" + std::to_string(tjs_src.size()) + " bytes)");
@@ -1027,7 +1056,7 @@ void worker_thread() {
             send_krkr_ready();
         }
         if (g_tjs_loaded.load() && g_has_locks.load()) {
-            run_on_main_thread([&] {
+            run_on_main_thread([] {
                 std::string dummy;
                 tjs_eval_string("global.__okmKrkrTickLocks()", &dummy);
             });

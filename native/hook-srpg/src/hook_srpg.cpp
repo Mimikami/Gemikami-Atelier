@@ -100,12 +100,13 @@ HFONT WINAPI hook_CreateFontW(
         iOutPrecision, iClipPrecision, iQuality, iPitchAndFamily, pszFaceName);
 }
 
+enum class TaskState { Pending, Running, Done, Cancelled };
+
 struct StaTask {
     std::function<void()> fn;
     std::mutex mu;
     std::condition_variable cv;
-    bool done = false;
-    std::atomic<bool> cancelled{false};
+    TaskState state = TaskState::Pending;
 };
 std::mutex g_queue_mu;
 std::deque<std::shared_ptr<StaTask>> g_tasks;
@@ -172,9 +173,14 @@ bool run_on_sta_thread(std::function<void()> fn) {
         g_tasks.push_back(task);
     }
     std::unique_lock<std::mutex> lk(task->mu);
-    if (!task->cv.wait_for(lk, std::chrono::milliseconds(5000), [&] { return task->done; })) {
-        task->cancelled.store(true);
-        return false;
+    if (!task->cv.wait_for(lk, std::chrono::milliseconds(5000), [&] {
+            return task->state == TaskState::Done;
+        })) {
+        if (task->state == TaskState::Pending) {
+            task->state = TaskState::Cancelled;
+            return false;
+        }
+        task->cv.wait(lk, [&] { return task->state == TaskState::Done; });
     }
     return true;
 }
@@ -391,11 +397,16 @@ void drain_sta_tasks() {
             t = std::move(g_tasks.front());
             g_tasks.pop_front();
         }
-        if (t && !t->cancelled.load()) {
+        if (t) {
+            {
+                std::lock_guard<std::mutex> lk(t->mu);
+                if (t->state == TaskState::Cancelled) continue;
+                t->state = TaskState::Running;
+            }
             t->fn();
             {
                 std::lock_guard<std::mutex> lk(t->mu);
-                t->done = true;
+                t->state = TaskState::Done;
             }
             t->cv.notify_one();
         }
@@ -500,8 +511,8 @@ void on_rpc_request(int64_t req_id, const char* method, const char* params_json,
     };
 
     const bool is_trans_title_sync = (m == "translation.configure" || m == "translation.setEntries");
-    std::string raw;
-    if (!run_on_sta_thread([&] {
+    auto out_raw = std::make_shared<std::string>();
+    if (!run_on_sta_thread([m, p, is_trans_title_sync, find_main_process_hwnd, out_raw] {
             if (is_trans_title_sync) {
                 std::lock_guard<std::mutex> tlk(g_title_mu);
                 if (g_orig_window_title_w.empty()) {
@@ -522,7 +533,7 @@ void on_rpc_request(int64_t req_id, const char* method, const char* params_json,
                     }
                 }
             }
-            raw = call_global_js_fn(L"__okmSrpgDispatch", { m, p });
+            *out_raw = call_global_js_fn(L"__okmSrpgDispatch", { m, p });
             if (is_trans_title_sync) {
                 std::string desired = call_global_js_fn(L"__okmSrpgDesiredTitle", {});
                 if (!desired.empty()) {
@@ -542,6 +553,7 @@ void on_rpc_request(int64_t req_id, const char* method, const char* params_json,
         if (g_rt) okm_rt_reply_err(g_rt, req_id, -32002, "SRPG Studio STA thread busy/timed out", nullptr);
         return;
     }
+    std::string raw = std::move(*out_raw);
 
     if (okm::extract_json_bool(raw, "ok", false)) {
         auto pos = raw.find("\"result\":");

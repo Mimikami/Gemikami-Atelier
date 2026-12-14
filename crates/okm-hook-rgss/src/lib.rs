@@ -5,7 +5,7 @@ pub mod scheduler;
 
 use okm_hook_runtime::{read_boot_config, HookRuntime};
 use okm_protocol::{capability, BootConfig, ERR_ENGINE_NOT_READY};
-use rgss_api::{RgssEvalBinding, RgssVariant, RubyValue};
+use rgss_api::{RgssEvalBinding, RgssVariant, RubyValue, RUBY_QNIL};
 use scheduler::MainThreadQueue;
 use serde_json::json;
 use std::ffi::{c_char, c_void};
@@ -413,10 +413,10 @@ pub unsafe extern "system" fn okm_rgss_reply_win32(
 /// Ruby global function `okm_poll_rpc()` -> returns `"task_id|method|params_json"` or `nil` (for mkxp-z).
 unsafe extern "C" fn rb_okm_poll_rpc(_self: RubyValue) -> RubyValue {
     let Some(binding) = BINDING.get() else {
-        return 4;
+        return RUBY_QNIL;
     };
     let Some(task) = shared_queue().try_pop_task() else {
-        return 4;
+        return RUBY_QNIL;
     };
     let packed = format!("{}|{}|{}", task.task_id, task.method, task.params_json);
     binding.make_ruby_string(&packed)
@@ -430,7 +430,7 @@ unsafe extern "C" fn rb_okm_reply_rpc(
     str_val: RubyValue,
 ) -> RubyValue {
     let Some(binding) = BINDING.get() else {
-        return 4;
+        return RUBY_QNIL;
     };
     let task_id = (tid_val >> 1) as u64;
     let is_ok = (ok_val >> 1) != 0;
@@ -441,7 +441,7 @@ unsafe extern "C" fn rb_okm_reply_rpc(
     } else {
         shared_queue().complete_task(task_id, Err((ERR_ENGINE_NOT_READY, payload)));
     }
-    4
+    RUBY_QNIL
 }
 
 unsafe fn tick_main_thread() {

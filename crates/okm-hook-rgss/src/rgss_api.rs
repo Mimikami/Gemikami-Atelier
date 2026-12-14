@@ -24,6 +24,11 @@ impl RgssVariant {
 
 pub type RubyValue = usize;
 
+#[cfg(target_pointer_width = "64")]
+pub const RUBY_QNIL: RubyValue = 0x08;
+#[cfg(target_pointer_width = "32")]
+pub const RUBY_QNIL: RubyValue = 0x04;
+
 pub struct RgssEvalBinding {
     pub variant: RgssVariant,
     pub module: HMODULE,
@@ -111,10 +116,10 @@ impl RgssEvalBinding {
 
     pub unsafe fn make_ruby_string(&self, s: &str) -> RubyValue {
         let Some(str_fn) = self.rb_str_new2 else {
-            return 4; // Qnil in CRuby (0x04 on 32-bit, 0x08 on 64-bit)
+            return RUBY_QNIL;
         };
         let Ok(cs) = CString::new(s) else {
-            return 4;
+            return RUBY_QNIL;
         };
         str_fn(cs.as_ptr())
     }
@@ -267,4 +272,15 @@ pub unsafe fn patch_iat_in_module(
         desc_rva += desc_sz;
     }
     false
+}
+
+#[cfg(test)]
+mod qnil_tests {
+    use super::RUBY_QNIL;
+
+    #[test]
+    fn ruby_qnil_matches_pointer_width() {
+        let expected = if std::mem::size_of::<usize>() == 8 { 8 } else { 4 };
+        assert_eq!(RUBY_QNIL, expected);
+    }
 }
