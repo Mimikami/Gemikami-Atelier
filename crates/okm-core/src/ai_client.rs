@@ -600,6 +600,15 @@ pub fn check_translation_quality_issue(
     None
 }
 
+pub fn build_quality_retry_instruction(target_lang: &str) -> String {
+    let base = "【质量纠错重试】上一轮输出存在控制符/变量插值损坏（如把 [mom] 译成 [妈]、丢失或破坏 {i}...{/i}、或擅自新增 []/{}）或质量异常。请严格保留原文中的全部 [...] 变量名、{...} 标签与控制符一字不改，严禁翻译括号内名称或新增括号。";
+    if target_lang.trim().to_ascii_lowercase().starts_with("zh") {
+        format!("{base}同时请将全部条目完整翻译为自然流畅的简体中文，严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子/界面词。")
+    } else {
+        format!("{base}请将全部条目完整且忠实地翻译为目标语言（{target_lang}），严禁原样照抄未翻译语句。")
+    }
+}
+
 pub fn build_batch_prompts(
     system_template: &str,
     source_lang: &str,
@@ -1358,7 +1367,8 @@ pub async fn translate_batch(
 
     if !retry_items.is_empty() {
         let retry_sys = format!(
-            "{system_template}\n\n【质量纠错重试】上一轮输出存在控制符/变量插值损坏（如把 [mom] 译成 [妈]、丢失或破坏 {{i}}...{{/i}}、或擅自新增 []/{{}}）、误译为日文假名或原样照抄外文的情况。请严格保留原文中的全部 [...] 变量名与 {{...}} 标签一字不改，严禁翻译括号内名称或新增括号，并将全部条目完整翻译为自然流畅的简体中文，严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子/界面词。"
+            "{system_template}\n\n{}",
+            build_quality_retry_instruction(target_lang)
         );
         let retry_temp = (provider.temperature + 0.15).clamp(0.25, 0.6);
         let (retry_res, retry_partial, _) = translate_chunk_with_temp(
@@ -1580,6 +1590,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.get(&0).map(String::as_str), Some("获得了万能药！"));
+    }
+
+    #[test]
+    fn quality_retry_instruction_respects_target_language() {
+        let zh = build_quality_retry_instruction("zh-CN");
+        assert!(zh.contains("简体中文"));
+        assert!(zh.contains("严禁输出任何日文假名"));
+
+        let en = build_quality_retry_instruction("en");
+        assert!(!en.contains("简体中文"));
+        assert!(!en.contains("严禁输出任何日文假名"));
+        assert!(en.contains("en"));
+
+        let ja = build_quality_retry_instruction("ja");
+        assert!(!ja.contains("简体中文"));
+        assert!(!ja.contains("严禁输出任何日文假名"));
+        assert!(ja.contains("ja"));
     }
 
     #[test]

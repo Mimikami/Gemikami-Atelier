@@ -92,6 +92,7 @@ pub struct TranslationRuntime {
     batch_jobs: Arc<AsyncMutex<HashMap<String, BatchJobHandle>>>,
     realtime_sessions: Arc<AsyncMutex<HashMap<String, RealtimeSessionHandle>>>,
     external_glossary: Arc<Mutex<HashMap<String, String>>>,
+    project_generations: Arc<Mutex<HashMap<String, u64>>>,
 }
 
 impl TranslationRuntime {
@@ -105,6 +106,25 @@ impl TranslationRuntime {
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
             realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             external_glossary: Arc::new(Mutex::new(HashMap::new())),
+            project_generations: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn current_project_generation(&self, project_id: &str) -> u64 {
+        self.project_generations
+            .lock()
+            .ok()
+            .and_then(|g| g.get(project_id).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn bump_project_generation(&self, project_id: &str) -> u64 {
+        if let Ok(mut g) = self.project_generations.lock() {
+            let next = g.get(project_id).copied().unwrap_or(0).wrapping_add(1);
+            g.insert(project_id.to_string(), next);
+            next
+        } else {
+            0
         }
     }
 
@@ -316,14 +336,16 @@ impl TranslationRuntime {
     ) -> Result<TranslationEntry, String> {
         let (provider, key, sys_prompt, src_lang, tgt_lang) =
             self.resolve_provider_and_key(provider_id)?;
+        let start_gen = self.current_project_generation(project_id);
 
         let (ctx, terms, proj_src, proj_tgt) = {
             let _io = self.project_io_lock.lock().await;
             let proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
-            let ctx = proj
-                .entries
-                .iter()
-                .find(|e| e.original == original)
+            let existing = proj.entries.iter().find(|e| e.original == original);
+            if existing.is_some_and(|e| e.locked) {
+                return Err("该条目已锁定，请先解锁后再使用 AI 翻译".to_string());
+            }
+            let ctx = existing
                 .map(|e| e.context.clone())
                 .unwrap_or_default();
             (
@@ -368,8 +390,14 @@ impl TranslationRuntime {
         let now = now_unix_secs();
 
         let _io = self.project_io_lock.lock().await;
+        if self.current_project_generation(project_id) != start_gen {
+            return Err("翻译项目已被清空或删除，本次翻译已取消".to_string());
+        }
         let mut proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
         let updated_entry = if let Some(entry) = proj.entries.iter_mut().find(|e| e.original == original) {
+            if entry.locked {
+                return Err("该条目已锁定，请先解锁后再使用 AI 翻译".to_string());
+            }
             entry.translated = translated;
             entry.status = TranslationStatus::Machine;
             entry.warning = warning;
@@ -492,6 +520,7 @@ impl TranslationRuntime {
         }
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let start_gen = self.current_project_generation(&project_id);
         {
             let mut guard = self.batch_jobs.lock().await;
             guard.insert(
@@ -580,6 +609,13 @@ impl TranslationRuntime {
                 match res {
                     Ok(out) => {
                         let _io = runtime.project_io_lock.lock().await;
+                        if cancel_flag.load(Ordering::Relaxed)
+                            || runtime.current_project_generation(&project_id) != start_gen
+                        {
+                            join_set.abort_all();
+                            while join_set.join_next().await.is_some() {}
+                            break;
+                        }
                         if let Ok(mut proj) = load_or_create_project(&project_id, &title) {
                             let now = now_unix_secs();
                             for item in &chunk_vec {
@@ -1079,6 +1115,7 @@ impl TranslationRuntime {
                     if let Ok((p_cfg, p_key, sys_prompt, def_src, def_tgt)) =
                         runtime.resolve_provider_and_key(provider_id.as_deref())
                     {
+                        let rt_gen = runtime.current_project_generation(&project_id);
                         let (terms, src_l, tgt_l) = {
                             let _io = runtime.project_io_lock.lock().await;
                             if let Ok(proj) = load_or_create_project(&project_id, &title) {
@@ -1128,6 +1165,12 @@ impl TranslationRuntime {
                                 let mut delta = Map::new();
                                 {
                                     let _io = runtime.project_io_lock.lock().await;
+                                    if runtime.current_project_generation(&project_id) != rt_gen {
+                                        for (orig, _) in &batch_pairs {
+                                            in_flight.remove(orig);
+                                        }
+                                        continue;
+                                    }
                                     if let Ok(mut proj) = load_or_create_project(&project_id, &title)
                                     {
                                         let now = now_unix_secs();

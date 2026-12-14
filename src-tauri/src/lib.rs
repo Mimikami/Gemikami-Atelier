@@ -874,6 +874,7 @@ async fn delete_translation_project(
 ) -> Result<bool, String> {
     state.translation.cancel_batch(&project_id).await;
     let _io = state.translation.project_io_lock.lock().await;
+    state.translation.bump_project_generation(&project_id);
     okm_core::translation::delete_project(&project_id).map_err(|e| e.to_string())
 }
 
@@ -894,6 +895,7 @@ async fn clear_translation_project_entries(
 ) -> Result<ClearProjectEntriesReport, String> {
     state.translation.cancel_batch(&project_id).await;
     let _io = state.translation.project_io_lock.lock().await;
+    state.translation.bump_project_generation(&project_id);
     let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
         .map_err(|e| e.to_string())?;
     let before = proj.entries.len();

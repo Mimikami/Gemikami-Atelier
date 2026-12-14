@@ -485,6 +485,7 @@ async function toggleLockRow(entry: TranslationEntry) {
 }
 
 async function translateOneRow(entry: TranslationEntry) {
+  if (entry.locked) return;
   rowBusy.value[entry.original] = true;
   errorMsg.value = null;
   try {
@@ -1145,8 +1146,8 @@ async function handlePushToRunningGame() {
               </button>
               <button
                 type="button"
-                :disabled="rowBusy[entry.original]"
-                :title="t('translation.aiTranslateOne')"
+                :disabled="rowBusy[entry.original] || entry.locked"
+                :title="entry.locked ? t('translation.unlock') : t('translation.aiTranslateOne')"
                 class="rounded p-1.5 text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-40"
                 @click="translateOneRow(entry)"
               >
