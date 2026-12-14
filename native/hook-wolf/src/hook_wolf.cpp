@@ -5918,18 +5918,11 @@ std::string handle_translation_extract_runtime_rpc() {
 DWORD WINAPI bootstrap_thread_proc(LPVOID) {
     DWORD pid = GetCurrentProcessId();
     okm::write_early_hook_log("wolf", "bootstrap_thread started");
-    std::vector<char> buf(8192);
-    int32_t rc = okm_rt_read_boot_config(pid, buf.data(), buf.size());
-    if (rc < 0) {
-        buf.resize(static_cast<size_t>(-rc) + 1);
-        rc = okm_rt_read_boot_config(pid, buf.data(), buf.size());
-    }
-    if (rc != 0) {
-        okm::write_early_hook_log("wolf", "okm_rt_read_boot_config failed rc=" + std::to_string(rc));
+    std::string boot_json;
+    if (!okm::read_boot_config_retry(pid, boot_json)) {
+        okm::write_early_hook_log("wolf", "okm_rt_read_boot_config failed");
         return 0;
     }
-
-    std::string boot_json(buf.data());
     std::string pipe_name = okm::extract_json_string(boot_json, "pipeName");
     std::string runtime_dir = okm::extract_json_string(boot_json, "runtimeDir");
     std::string game_dir = okm::extract_json_string(boot_json, "gameDir");

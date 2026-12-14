@@ -6,7 +6,7 @@ use okm_protocol::FramingError;
 use thiserror::Error;
 
 pub use pipe_client::{HookRuntime, RequestHandler};
-pub use shm::{boot_config_mapping_name, read_boot_config};
+pub use shm::{boot_config_mapping_name, read_boot_config, read_boot_config_retry};
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {

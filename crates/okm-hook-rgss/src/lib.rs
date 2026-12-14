@@ -3,7 +3,7 @@ pub mod rgss_api;
 pub mod ruby_bridge;
 pub mod scheduler;
 
-use okm_hook_runtime::{read_boot_config, HookRuntime};
+use okm_hook_runtime::{read_boot_config, read_boot_config_retry, HookRuntime};
 use okm_protocol::{capability, BootConfig, ERR_ENGINE_NOT_READY};
 use rgss_api::{RgssEvalBinding, RgssVariant, RubyValue, RUBY_QNIL};
 use scheduler::MainThreadQueue;
@@ -589,7 +589,7 @@ unsafe extern "system" fn bootstrap_worker_proc(_: *mut c_void) -> u32 {
 fn bootstrap_worker() {
     let pid = std::process::id();
     append_early_hook_log("bootstrap_worker started");
-    let Ok(cfg_json) = read_boot_config(pid) else {
+    let Ok(cfg_json) = read_boot_config_retry(pid, 2000) else {
         append_early_hook_log("read_boot_config failed");
         return;
     };

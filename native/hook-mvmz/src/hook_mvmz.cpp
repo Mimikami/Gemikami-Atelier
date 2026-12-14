@@ -344,17 +344,11 @@ void on_rpc_request(int64_t req_id, const char* method, const char* /*params_jso
 
 void worker_thread() {
     okm::write_early_hook_log("mvmz", "worker_thread started");
-    std::vector<char> buf(4096, '\0');
-    int32_t rc = okm_rt_read_boot_config(GetCurrentProcessId(), buf.data(), buf.size());
-    if (rc < 0) {
-        buf.resize(static_cast<size_t>(-rc) + 1, '\0');
-        rc = okm_rt_read_boot_config(GetCurrentProcessId(), buf.data(), buf.size());
-    }
-    if (rc != 0) {
-        okm::write_early_hook_log("mvmz", "okm_rt_read_boot_config failed rc=" + std::to_string(rc));
+    std::string boot_json;
+    if (!okm::read_boot_config_retry(GetCurrentProcessId(), boot_json)) {
+        okm::write_early_hook_log("mvmz", "okm_rt_read_boot_config failed");
         return;
     }
-    std::string boot_json(buf.data());
     g_pipe_name = okm::extract_json_string(boot_json, "pipeName");
     g_game_dir = okm::extract_json_string(boot_json, "gameDir");
     g_agent_js_path = okm::extract_json_string(boot_json, "runtimeDir");

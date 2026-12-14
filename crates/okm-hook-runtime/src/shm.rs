@@ -50,3 +50,19 @@ pub fn read_boot_config(pid: u32) -> Result<String, RuntimeError> {
         result
     }
 }
+
+/// Retries `read_boot_config` briefly for worker threads (never call from `DllMain`).
+pub fn read_boot_config_retry(pid: u32, max_wait_ms: u64) -> Result<String, RuntimeError> {
+    let start = std::time::Instant::now();
+    loop {
+        match read_boot_config(pid) {
+            Ok(json) => return Ok(json),
+            Err(e) => {
+                if start.elapsed().as_millis() as u64 >= max_wait_ms {
+                    return Err(e);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+}

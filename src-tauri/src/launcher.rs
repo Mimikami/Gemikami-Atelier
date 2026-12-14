@@ -8,7 +8,7 @@ use okm_core::transport::{generate_auth_nonce, generate_pipe_name, NamedPipeServ
 use okm_core::ws_bridge::WsBridgeServer;
 use okm_injector::{
     attach_pid, deploy_proxy, is_process_alive, launch_oep_suspended, list_running_processes,
-    wait_for_external_process,
+    uninstall_proxy, wait_for_external_process,
 };
 use okm_protocol::{BootConfig, EngineId, LaunchMode, ProxyKind};
 use serde::Serialize;
@@ -709,17 +709,18 @@ pub async fn launch_game_entry(
             )
             .map_err(|e| e.to_string())?;
 
-            let child = Command::new(exe_path)
-                .current_dir(work_dir)
-                .args(&args)
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let pid = child.id();
-            if let Ok(mapping) = BootConfigMapping::create(pid, &boot_cfg) {
-                if let Ok(mut guard) = boot_mappings.lock() {
-                    guard.push(mapping);
+            let launched = match launch_oep_suspended(exe_path, work_dir, &args, &boot_cfg, None) {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = uninstall_proxy(work_dir);
+                    return Err(e.to_string());
                 }
+            };
+            let pid = launched.pid;
+            if let Ok(mut guard) = boot_mappings.lock() {
+                guard.push(launched._boot_mapping);
             }
+            spawn_proxy_cleanup_watcher(pid, work_dir.to_path_buf(), Arc::clone(&logs));
             push_log(
                 &logs,
                 "info",
@@ -901,6 +902,28 @@ fn ensure_session_log_forwarder(
                 }
             }
         });
+    });
+}
+
+fn spawn_proxy_cleanup_watcher(pid: u32, game_dir: PathBuf, logs: Arc<Mutex<Vec<LaunchLogEntry>>>) {
+    tokio::spawn(async move {
+        while is_process_alive(pid) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        for _ in 0..10 {
+            match uninstall_proxy(&game_dir) {
+                Ok(true) => {
+                    push_log(&logs, "info", format!("Cleaned up proxy DLL after PID {pid} exited"));
+                    return;
+                }
+                Ok(false) => return,
+                Err(okm_injector::InjectorError::ForeignDllConflict { .. }) => return,
+                Err(_) => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+        push_log(&logs, "warn", format!("Failed to clean up proxy DLL in {}", game_dir.display()));
     });
 }
 

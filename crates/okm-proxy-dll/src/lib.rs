@@ -257,3 +257,126 @@ pub unsafe extern "system" fn VerLanguageNameW(a: u32, b: *mut u16, c: u32) -> u
     }
     0
 }
+
+#[no_mangle]
+pub unsafe extern "system" fn GetFileVersionInfoByHandle(
+    a: u32,
+    b: *mut c_void,
+    c: *mut *mut c_void,
+    d: *mut u32,
+) -> i32 {
+    if let Some(p) = resolve_proc(b"GetFileVersionInfoByHandle\0") {
+        let f: unsafe extern "system" fn(u32, *mut c_void, *mut *mut c_void, *mut u32) -> i32 =
+            std::mem::transmute(p);
+        return f(a, b, c, d);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn VerFindFileA(
+    a: u32,
+    b: *const u8,
+    c: *const u8,
+    d: *const u8,
+    e: *mut u8,
+    f: *mut u32,
+    g: *mut u8,
+    h: *mut u32,
+) -> u32 {
+    if let Some(p) = resolve_proc(b"VerFindFileA\0") {
+        let func: unsafe extern "system" fn(
+            u32,
+            *const u8,
+            *const u8,
+            *const u8,
+            *mut u8,
+            *mut u32,
+            *mut u8,
+            *mut u32,
+        ) -> u32 = std::mem::transmute(p);
+        return func(a, b, c, d, e, f, g, h);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn VerFindFileW(
+    a: u32,
+    b: *const u16,
+    c: *const u16,
+    d: *const u16,
+    e: *mut u16,
+    f: *mut u32,
+    g: *mut u16,
+    h: *mut u32,
+) -> u32 {
+    if let Some(p) = resolve_proc(b"VerFindFileW\0") {
+        let func: unsafe extern "system" fn(
+            u32,
+            *const u16,
+            *const u16,
+            *const u16,
+            *mut u16,
+            *mut u32,
+            *mut u16,
+            *mut u32,
+        ) -> u32 = std::mem::transmute(p);
+        return func(a, b, c, d, e, f, g, h);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn VerInstallFileA(
+    a: u32,
+    b: *const u8,
+    c: *const u8,
+    d: *const u8,
+    e: *const u8,
+    f: *const u8,
+    g: *mut u8,
+    h: *mut u32,
+) -> u32 {
+    if let Some(p) = resolve_proc(b"VerInstallFileA\0") {
+        let func: unsafe extern "system" fn(
+            u32,
+            *const u8,
+            *const u8,
+            *const u8,
+            *const u8,
+            *const u8,
+            *mut u8,
+            *mut u32,
+        ) -> u32 = std::mem::transmute(p);
+        return func(a, b, c, d, e, f, g, h);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn VerInstallFileW(
+    a: u32,
+    b: *const u16,
+    c: *const u16,
+    d: *const u16,
+    e: *const u16,
+    f: *const u16,
+    g: *mut u16,
+    h: *mut u32,
+) -> u32 {
+    if let Some(p) = resolve_proc(b"VerInstallFileW\0") {
+        let func: unsafe extern "system" fn(
+            u32,
+            *const u16,
+            *const u16,
+            *const u16,
+            *const u16,
+            *const u16,
+            *mut u16,
+            *mut u32,
+        ) -> u32 = std::mem::transmute(p);
+        return func(a, b, c, d, e, f, g, h);
+    }
+    0
+}

@@ -1,8 +1,10 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 #include "okm_runtime.h"
 
@@ -111,6 +113,27 @@ inline std::string json_escape(const std::string& s) {
         }
     }
     return out;
+}
+
+inline bool read_boot_config_retry(uint32_t pid, std::string& out_json, int max_wait_ms = 2000) {
+    std::vector<char> buf(4096, '\0');
+    int waited = 0;
+    for (;;) {
+        int32_t rc = okm_rt_read_boot_config(pid, buf.data(), buf.size());
+        if (rc < 0) {
+            buf.resize(static_cast<size_t>(-rc) + 1, '\0');
+            rc = okm_rt_read_boot_config(pid, buf.data(), buf.size());
+        }
+        if (rc == 0) {
+            out_json.assign(buf.data());
+            return true;
+        }
+        if (waited >= max_wait_ms) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        waited += 25;
+    }
 }
 
 } // namespace okm
