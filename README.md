@@ -22,7 +22,12 @@
 
 ---
 
-## v0.2.5 核心特性
+## v0.2.6 核心特性
+
+### 0. v0.2.6 重点更新（实时 AI 翻译稳定性与多引擎加固）
+- **Ren'Py 实时 AI 全面加固**：修复 `SetWindowTitle` 与 GIL 死锁、实现主线程周期刷新与控件树即时重绘、守卫 `display_say` 的 `what` 不变量防止异常崩溃、多语言游戏先解析当前语言再去重、自动跳过 `{#file_time}` 与纯 `strftime` 存档时间、新增 `[var]`/`{tag}` 三层防崩溃保护与自愈、拦截译文插值/去标签回流。
+- **RGSS / MVMZ / Tyrano 稳定性提升**：修复 RGSS 实时重绘 `Fiber.yield` 截断与标题闪烁；限制 `data.snapshot` 载荷上限并增加 IPC 帧大小保护，防止大工程打开数据修改页断开连接。
+- **AI 质量与人名保护**：新增「保留角色人名（暂不翻译）」开关、智能源语言识别与日文假名/原文照抄自动纠错重试。
 
 ### 1. 已支持引擎（7 大引擎全量适配修改）
 - **RPG Maker MV / MZ（`rm-mvmz`）**：支持 OEP 挂起文件重定向拦截 `main.js` 与 CDP 注入双通道，即开即用。
@@ -73,7 +78,7 @@
 ## 快速上手
 
 ### 方式一：直接下载便携版（推荐）
-1. 前往 [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases) 下载最新 `Gemikami-Atelier-v0.2.5-windows-x64.zip`。
+1. 前往 [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases) 下载最新 `Gemikami-Atelier-v0.2.6-windows-x64.zip`。
 2. 解压至任意目录（**请勿放在需要管理员权限的受保护系统目录**）。
 3. 运行 `gemikami-atelier.exe`，点击 **选择游戏 (.exe)** 或直接将游戏的 `Game.exe` / `GamePro.exe` 拖入窗口，点击 **启动并注入** 即可。
 

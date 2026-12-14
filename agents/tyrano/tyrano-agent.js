@@ -6,6 +6,84 @@
   }
   globalScope.__OKM_TYRANO_INSTALLED__ = true;
 
+  var MAX_SAFE_FRAME_BYTES = 12 * 1024 * 1024;
+  var SNAPSHOT_MAX_STRING = 512;
+
+  function utf8ByteLen(str) {
+    if (typeof Buffer !== "undefined" && typeof Buffer.byteLength === "function") {
+      return Buffer.byteLength(str, "utf8");
+    }
+    if (typeof TextEncoder !== "undefined") {
+      return new TextEncoder().encode(str).length;
+    }
+    try {
+      return unescape(encodeURIComponent(str)).length;
+    } catch (_) {
+      return str.length * 3;
+    }
+  }
+
+  function encodeSafeFrame(obj) {
+    var jsonStr = JSON.stringify(obj);
+    if (typeof jsonStr !== "string") jsonStr = "null";
+    var byteLen = utf8ByteLen(jsonStr);
+    if (byteLen > MAX_SAFE_FRAME_BYTES) {
+      if (obj && typeof obj.id !== "undefined") {
+        jsonStr = JSON.stringify({
+          jsonrpc: "2.0",
+          id: obj.id,
+          error: {
+            code: -32010,
+            message: "RPC response too large (" + byteLen + " bytes > " + MAX_SAFE_FRAME_BYTES + " bytes)",
+          },
+        });
+        byteLen = utf8ByteLen(jsonStr);
+      } else {
+        return null;
+      }
+    }
+    return { jsonStr: jsonStr, byteLen: byteLen };
+  }
+
+  function isSnapshotPlaceholder(val) {
+    if (typeof val !== "string") return false;
+    if (
+      val === "[MaxDepth]" ||
+      val === "[Circular]" ||
+      val === "<Circular>" ||
+      val === "[Truncated:SizeLimit]" ||
+      val === "[Unreadable]"
+    ) {
+      return true;
+    }
+    if (/^\[(?:\.\.\. \+\d+ (?:items|keys)|(?:Binary|Buffer|DOM|Object|[A-Za-z0-9_]+Array)\b.*)\]$/.test(val)) {
+      return true;
+    }
+    return /\.\.\. \[Truncated \d+ chars\]$/.test(val);
+  }
+
+  function summarizeSpecialObject(val) {
+    try {
+      if (typeof Buffer !== "undefined" && typeof Buffer.isBuffer === "function" && Buffer.isBuffer(val)) {
+        return "[Buffer(" + val.length + ")]";
+      }
+      if (typeof ArrayBuffer !== "undefined") {
+        if (val instanceof ArrayBuffer) {
+          return "[ArrayBuffer(" + val.byteLength + ")]";
+        }
+        if (typeof ArrayBuffer.isView === "function" && ArrayBuffer.isView(val)) {
+          var viewName = (val.constructor && val.constructor.name) || "TypedArray";
+          var viewLen = typeof val.length === "number" ? val.length : (val.byteLength || 0);
+          return "[" + viewName + "(" + viewLen + ")]";
+        }
+      }
+      if (val && typeof val.nodeType === "number" && typeof val.nodeName === "string") {
+        return "[DOM:" + val.nodeName + "]";
+      }
+    } catch (_) {}
+    return null;
+  }
+
   var startedAt = Date.now();
   var locks = [];
   var transState = {
@@ -779,13 +857,50 @@
     return { path: path, type: Array.isArray(val) ? "array" : "object", entries: entries };
   }
 
-  function serializeTree(val, depth, seen) {
+  function serializeTree(val, depth, seen, budget) {
     depth = depth || 0;
-    if (val === null || val === undefined || typeof val === "boolean" || typeof val === "number" || typeof val === "string") {
-      return val === undefined ? null : val;
+    if (!budget) {
+      budget = { nodes: 0, maxNodes: 2500, chars: 0, maxChars: 300000 };
     }
-    if (typeof val !== "object") return String(val);
+    if (val === null || val === undefined) {
+      budget.chars += 4;
+      return null;
+    }
+    if (typeof val === "boolean") {
+      budget.chars += 5;
+      return val;
+    }
+    if (typeof val === "number") {
+      budget.chars += 8;
+      return isFinite(val) ? val : null;
+    }
+    if (typeof val === "string") {
+      if (val.length > SNAPSHOT_MAX_STRING) {
+        var truncatedStr = val.slice(0, SNAPSHOT_MAX_STRING) + "... [Truncated " + val.length + " chars]";
+        budget.chars += truncatedStr.length;
+        return truncatedStr;
+      }
+      budget.chars += val.length;
+      return val;
+    }
+    if (typeof val !== "object") {
+      var strVal = String(val);
+      if (strVal.length > SNAPSHOT_MAX_STRING) {
+        strVal = strVal.slice(0, SNAPSHOT_MAX_STRING) + "... [Truncated " + strVal.length + " chars]";
+      }
+      budget.chars += strVal.length;
+      return strVal;
+    }
+    var specialSummary = summarizeSpecialObject(val);
+    if (specialSummary !== null) {
+      budget.chars += specialSummary.length;
+      return specialSummary;
+    }
     if (depth >= 4) return Array.isArray(val) ? "[Array(" + val.length + ")]" : "{Object}";
+    if (budget.nodes >= budget.maxNodes || budget.chars >= budget.maxChars) {
+      return "[Truncated:SizeLimit]";
+    }
+    budget.nodes += 1;
     seen = seen || [];
     if (seen.indexOf(val) !== -1) return "<Circular>";
     seen.push(val);
@@ -793,17 +908,46 @@
       if (Array.isArray(val)) {
         var arr = [];
         for (var i = 0; i < val.length && i < 150; i++) {
-          if (typeof val[i] !== "function") arr.push(serializeTree(val[i], depth + 1, seen));
+          if (budget.nodes >= budget.maxNodes || budget.chars >= budget.maxChars) {
+            arr.push("[... +" + (val.length - i) + " items]");
+            break;
+          }
+          var elem;
+          try {
+            elem = val[i];
+          } catch (_) {
+            arr.push("[Unreadable]");
+            continue;
+          }
+          if (typeof elem !== "function") arr.push(serializeTree(elem, depth + 1, seen, budget));
         }
         return arr;
       }
       var obj = {};
-      var keys = Object.keys(val);
+      var keys;
+      try {
+        keys = Object.keys(val);
+      } catch (_) {
+        return "[Unreadable]";
+      }
       var cnt = 0;
       for (var k = 0; k < keys.length; k++) {
+        if (budget.nodes >= budget.maxNodes || budget.chars >= budget.maxChars) {
+          obj.__truncated__ = "[... +" + (keys.length - k) + " keys]";
+          break;
+        }
         var key = keys[k];
-        if (key.indexOf("__OKM_") === 0 || typeof val[key] === "function") continue;
-        obj[key] = serializeTree(val[key], depth + 1, seen);
+        if (key.indexOf("__OKM_") === 0) continue;
+        var propVal;
+        try {
+          propVal = val[key];
+        } catch (_) {
+          obj[key] = "[Unreadable]";
+          continue;
+        }
+        if (typeof propVal === "function") continue;
+        budget.chars += key.length + 4;
+        obj[key] = serializeTree(propVal, depth + 1, seen, budget);
         cnt++;
         if (cnt >= 150) break;
       }
@@ -816,17 +960,21 @@
   function getSnapshot() {
     var snap = {};
     var fBox = getScopeContainer("f");
-    if (fBox) snap.f = serializeTree(fBox, 0, []);
+    if (fBox) snap.f = serializeTree(fBox, 0, [], { nodes: 0, maxNodes: 2500, chars: 0, maxChars: 300000 });
     var sfBox = getScopeContainer("sf");
-    if (sfBox) snap.sf = serializeTree(sfBox, 0, []);
+    if (sfBox) snap.sf = serializeTree(sfBox, 0, [], { nodes: 0, maxNodes: 2500, chars: 0, maxChars: 300000 });
     var tfBox = getScopeContainer("tf");
-    if (tfBox) snap.tf = serializeTree(tfBox, 0, []);
+    if (tfBox) snap.tf = serializeTree(tfBox, 0, [], { nodes: 0, maxNodes: 2500, chars: 0, maxChars: 300000 });
     var lsBox = getScopeContainer("localStorage");
     if (lsBox && typeof lsBox.length === "number" && typeof lsBox.key === "function") {
       var lsObj = {};
       for (var i = 0; i < lsBox.length && i < 150; i++) {
         var k = String(lsBox.key(i));
-        lsObj[k] = lsBox.getItem(k);
+        var lv = lsBox.getItem(k);
+        if (typeof lv === "string" && lv.length > SNAPSHOT_MAX_STRING) {
+          lv = lv.slice(0, SNAPSHOT_MAX_STRING) + "... [Truncated " + lv.length + " chars]";
+        }
+        lsObj[k] = lv;
       }
       snap.localStorage = lsObj;
     }
@@ -834,6 +982,9 @@
   }
 
   function applySnapshotPatch(path, value) {
+    if (isSnapshotPlaceholder(value)) {
+      throw new Error("cannot patch read-only truncated/summary placeholder");
+    }
     var s = String(path || "");
     var dot = s.indexOf(".");
     if (dot <= 0) throw new Error("invalid patch path: " + s);
@@ -1146,7 +1297,10 @@
     });
     return {
       send: function (obj) {
-        if (ws.readyState === 1) ws.send(JSON.stringify(obj));
+        if (ws.readyState === 1) {
+          var framed = encodeSafeFrame(obj);
+          if (framed) ws.send(framed.jsonStr);
+        }
       },
     };
   }
@@ -1179,7 +1333,9 @@
       });
       return {
         send: function (obj) {
-          var jsonBuf = bufFromUtf8(JSON.stringify(obj));
+          var framed = encodeSafeFrame(obj);
+          if (!framed) return;
+          var jsonBuf = bufFromUtf8(framed.jsonStr);
           var hdr = bufAlloc(4);
           hdr.writeUInt32LE(jsonBuf.length, 0);
           sock.write(Buffer.concat([hdr, jsonBuf]));

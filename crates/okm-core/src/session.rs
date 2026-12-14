@@ -32,6 +32,8 @@ pub enum SessionEvent {
     },
     Closed {
         session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 }
 
@@ -84,20 +86,33 @@ impl SessionManager {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (inbound_tx, inbound_rx) = mpsc::channel::<Vec<u8>>(64);
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Vec<u8>>(64);
+        let close_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
+        let writer_reason = Arc::clone(&close_reason);
         let writer_handle = tokio::spawn(async move {
             while let Some(payload) = outbound_rx.recv().await {
-                if write_frame(&mut writer, &payload).await.is_err() {
+                if let Err(e) = write_frame(&mut writer, &payload).await {
+                    let mut guard = writer_reason.lock().await;
+                    if guard.is_none() {
+                        *guard = Some(format!("write_frame failed: {e}"));
+                    }
                     break;
                 }
             }
         });
 
+        let reader_reason = Arc::clone(&close_reason);
         let reader_handle = tokio::spawn(async move {
             loop {
                 let bytes = match read_frame(&mut reader).await {
                     Ok(b) => b,
-                    Err(_) => break,
+                    Err(e) => {
+                        let mut guard = reader_reason.lock().await;
+                        if guard.is_none() {
+                            *guard = Some(format!("read_frame failed: {e}"));
+                        }
+                        break;
+                    }
                 };
                 if inbound_tx.send(bytes).await.is_err() {
                     break;
@@ -105,11 +120,12 @@ impl SessionManager {
             }
         });
 
-        self.register_channels_with_handles(
+        self.register_channels_with_reason(
             "named-pipe",
             outbound_tx,
             inbound_rx,
             vec![writer_handle.abort_handle(), reader_handle.abort_handle()],
+            close_reason,
         )
         .await
     }
@@ -128,8 +144,26 @@ impl SessionManager {
         &self,
         transport: &str,
         outbound_tx: mpsc::Sender<Vec<u8>>,
+        inbound_rx: mpsc::Receiver<Vec<u8>>,
+        extra_handles: Vec<tokio::task::AbortHandle>,
+    ) -> String {
+        self.register_channels_with_reason(
+            transport,
+            outbound_tx,
+            inbound_rx,
+            extra_handles,
+            Arc::new(Mutex::new(None)),
+        )
+        .await
+    }
+
+    async fn register_channels_with_reason(
+        &self,
+        transport: &str,
+        outbound_tx: mpsc::Sender<Vec<u8>>,
         mut inbound_rx: mpsc::Receiver<Vec<u8>>,
         extra_handles: Vec<tokio::task::AbortHandle>,
+        close_reason: Arc<Mutex<Option<String>>>,
     ) -> String {
         let session_id = Uuid::new_v4().to_string();
         let pending: Arc<Mutex<HashMap<i64, oneshot::Sender<JsonRpcResponse>>>> =
@@ -200,7 +234,11 @@ impl SessionManager {
             let removed = sessions_ref.lock().await.remove(&sid);
             pending.lock().await.clear();
             if removed.is_some() {
-                let _ = events_tx.send(SessionEvent::Closed { session_id: sid });
+                let reason = close_reason.lock().await.clone();
+                let _ = events_tx.send(SessionEvent::Closed {
+                    session_id: sid,
+                    reason,
+                });
             }
         });
         abort_handles
@@ -241,6 +279,7 @@ impl SessionManager {
             }
             let _ = self.events_tx.send(SessionEvent::Closed {
                 session_id: session_id.to_string(),
+                reason: Some("manual disconnect".to_string()),
             });
             true
         } else {
@@ -941,7 +980,7 @@ mod tests {
             .expect("Closed event expected")
             .expect("broadcast open");
         match ev {
-            SessionEvent::Closed { session_id } => assert_eq!(session_id, sid),
+            SessionEvent::Closed { session_id, .. } => assert_eq!(session_id, sid),
             other => panic!("unexpected event: {other:?}"),
         }
         assert!(mgr.list_sessions().await.is_empty());
@@ -963,7 +1002,7 @@ mod tests {
             .expect("Closed event expected")
             .expect("broadcast open");
         match ev {
-            SessionEvent::Closed { session_id } => assert_eq!(session_id, sid),
+            SessionEvent::Closed { session_id, .. } => assert_eq!(session_id, sid),
             other => panic!("unexpected event: {other:?}"),
         }
 
@@ -988,5 +1027,34 @@ mod tests {
             .expect("peer read should observe EOF immediately")
             .expect("read ok");
         assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_closes_session_with_reason() {
+        use tokio::io::AsyncWriteExt;
+        let mgr = SessionManager::new();
+        let mut events = mgr.subscribe();
+        let (server_side, mut peer_side) = tokio::io::duplex(1024);
+        let sid = mgr.register_stream(server_side).await;
+
+        let too_big = ((okm_protocol::MAX_FRAME_SIZE + 1) as u32).to_le_bytes();
+        peer_side.write_all(&too_big).await.expect("write header");
+        peer_side.flush().await.expect("flush header");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("Closed event expected")
+            .expect("broadcast open");
+        match ev {
+            SessionEvent::Closed { session_id, reason } => {
+                assert_eq!(session_id, sid);
+                let msg = reason.expect("reason should be present");
+                assert!(
+                    msg.contains("exceeds max size"),
+                    "unexpected close reason: {msg}"
+                );
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

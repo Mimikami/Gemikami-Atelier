@@ -819,12 +819,14 @@ fn save_ai_global_prefs(
     default_target_lang: String,
     prompt_preset: String,
     custom_system_prompt: String,
+    preserve_character_names: Option<bool>,
 ) -> Result<okm_core::ai_providers::AiProviderSettingsPublic, String> {
     state.translation.save_ai_global_prefs(
         default_source_lang,
         default_target_lang,
         prompt_preset,
         custom_system_prompt,
+        preserve_character_names,
     )
 }
 
@@ -1625,7 +1627,7 @@ pub fn run() {
                                 });
                             }
                         }
-                        Ok(SessionEvent::Closed { session_id }) => {
+                        Ok(SessionEvent::Closed { session_id, .. }) => {
                             translation_rt.stop_session(&session_id).await;
                             let _ = app_handle.emit(
                                 "okm:session-event",
