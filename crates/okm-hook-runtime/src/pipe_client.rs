@@ -17,7 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
@@ -111,6 +111,7 @@ unsafe fn read_exact_overlapped(
             return Err(RuntimeError::Closed);
         }
 
+        ResetEvent(read_event);
         let mut overlapped: OVERLAPPED = std::mem::zeroed();
         overlapped.hEvent = read_event;
         let mut bytes_read: u32 = 0;
@@ -134,12 +135,18 @@ unsafe fn read_exact_overlapped(
             let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
             if wait == WAIT_OBJECT_0 + 1 {
                 CancelIoEx(handle, &overlapped);
+                let mut ignored: u32 = 0;
+                let _ = GetOverlappedResult(handle, &overlapped, &mut ignored, 1);
                 return Err(RuntimeError::Closed);
             }
             if wait != WAIT_OBJECT_0 {
-                return Err(RuntimeError::Win32(std::io::Error::last_os_error()));
+                let wait_err = std::io::Error::last_os_error();
+                CancelIoEx(handle, &overlapped);
+                let mut ignored: u32 = 0;
+                let _ = GetOverlappedResult(handle, &overlapped, &mut ignored, 1);
+                return Err(RuntimeError::Win32(wait_err));
             }
-            if GetOverlappedResult(handle, &overlapped, &mut bytes_read, 0) == 0 {
+            if GetOverlappedResult(handle, &overlapped, &mut bytes_read, 1) == 0 {
                 return Err(RuntimeError::Win32(std::io::Error::last_os_error()));
             }
         }
@@ -155,10 +162,16 @@ unsafe fn read_exact_overlapped(
 unsafe fn write_all_overlapped(
     handle: HANDLE,
     write_event: HANDLE,
+    stop_event: HANDLE,
+    stop_flag: &AtomicBool,
     buf: &[u8],
 ) -> Result<(), RuntimeError> {
     let mut offset = 0usize;
     while offset < buf.len() {
+        if stop_flag.load(Ordering::Acquire) {
+            return Err(RuntimeError::Closed);
+        }
+        ResetEvent(write_event);
         let mut overlapped: OVERLAPPED = std::mem::zeroed();
         overlapped.hEvent = write_event;
         let mut bytes_written: u32 = 0;
@@ -177,12 +190,27 @@ unsafe fn write_all_overlapped(
                     err as i32,
                 )));
             }
-            if WaitForSingleObject(write_event, INFINITE) != WAIT_OBJECT_0 {
+            let handles = [write_event, stop_event];
+            let wait = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+            if wait == WAIT_OBJECT_0 + 1 {
+                CancelIoEx(handle, &overlapped);
+                let mut ignored: u32 = 0;
+                let _ = GetOverlappedResult(handle, &overlapped, &mut ignored, 1);
+                return Err(RuntimeError::Closed);
+            }
+            if wait != WAIT_OBJECT_0 {
+                let wait_err = std::io::Error::last_os_error();
+                CancelIoEx(handle, &overlapped);
+                let mut ignored: u32 = 0;
+                let _ = GetOverlappedResult(handle, &overlapped, &mut ignored, 1);
+                return Err(RuntimeError::Win32(wait_err));
+            }
+            if GetOverlappedResult(handle, &overlapped, &mut bytes_written, 1) == 0 {
                 return Err(RuntimeError::Win32(std::io::Error::last_os_error()));
             }
-            if GetOverlappedResult(handle, &overlapped, &mut bytes_written, 0) == 0 {
-                return Err(RuntimeError::Win32(std::io::Error::last_os_error()));
-            }
+        }
+        if bytes_written == 0 {
+            return Err(RuntimeError::Closed);
         }
         offset += bytes_written as usize;
     }
@@ -278,7 +306,13 @@ impl HookRuntime {
                 return Err(RuntimeError::Win32(std::io::Error::last_os_error()));
             }
             let _ev_guard = EventHandle(write_ev);
-            write_all_overlapped(self.handle.0, write_ev, &frame)
+            write_all_overlapped(
+                self.handle.0,
+                write_ev,
+                self.stop_event.0,
+                &self.stop_flag,
+                &frame,
+            )
         }
     }
 

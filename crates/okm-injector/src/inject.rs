@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateProcessW, CreateRemoteThread, GetExitCodeThread, IsWow64Process, OpenProcess,
-    ResumeThread, WaitForSingleObject, CREATE_SUSPENDED, PROCESS_CREATE_THREAD,
+    ResumeThread, TerminateProcess, WaitForSingleObject, CREATE_SUSPENDED, PROCESS_CREATE_THREAD,
     PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
     PROCESS_VM_WRITE, STARTUPINFOW,
 };
@@ -92,7 +92,9 @@ pub fn inject_dll_into_handle(process: HANDLE, dll_path: &Path) -> Result<(), In
         let mut exit_code: u32 = 0;
         let got_code = GetExitCodeThread(thread, &mut exit_code) != 0;
         CloseHandle(thread);
-        VirtualFreeEx(process, remote_mem, 0, MEM_RELEASE);
+        if wait == WAIT_OBJECT_0 {
+            VirtualFreeEx(process, remote_mem, 0, MEM_RELEASE);
+        }
 
         if wait != WAIT_OBJECT_0 || !got_code || exit_code == 0 {
             return Err(InjectorError::RemoteLoadFailed);
@@ -147,6 +149,7 @@ pub fn launch_oep_suspended(
         let mapping = match BootConfigMapping::create(pid, boot_config) {
             Ok(m) => m,
             Err(e) => {
+                TerminateProcess(pi.hProcess, 1);
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
                 return Err(e.into());
@@ -155,6 +158,7 @@ pub fn launch_oep_suspended(
 
         if let Some(dll) = hook_dll {
             if let Err(e) = inject_dll_into_handle(pi.hProcess, dll) {
+                TerminateProcess(pi.hProcess, 1);
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
                 return Err(e);
