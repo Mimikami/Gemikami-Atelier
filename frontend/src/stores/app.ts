@@ -192,12 +192,11 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function bootstrap() {
-    const [info, eng, lib, sess, lan, aiSet, aiPre, prmPre, trProjs] = await Promise.all([
+    const [info, eng, lib, sess, aiSet, aiPre, prmPre, trProjs] = await Promise.all([
       getAppInfo(),
       listEngines(),
       listLibrary(),
       listSessions(),
-      getLanWebUiStatus(),
       getAiProviderSettings(),
       listAiProviderPresets(),
       listPromptPresets(),
@@ -207,7 +206,6 @@ export const useAppStore = defineStore("app", () => {
     engines.value = eng;
     library.value = lib;
     sessions.value = sess;
-    lanStatus.value = lan;
     aiSettings.value = aiSet;
     aiPresets.value = aiPre;
     promptPresets.value = prmPre;

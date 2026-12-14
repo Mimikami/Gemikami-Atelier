@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Wifi, WifiOff, Unplug, Terminal, ChevronDown, ChevronRight, Gamepad2, FolderOpen, FileArchive } from "lucide-vue-next";
+import { Unplug, Terminal, ChevronDown, ChevronRight, Gamepad2, FolderOpen, FileArchive } from "lucide-vue-next";
 import { exportDebugLogs, isTranslationSupportedEngine, openLogsDir } from "../api/tauri";
 import { useAppStore } from "../stores/app";
 import OverviewBattleTab from "../components/session/OverviewBattleTab.vue";
@@ -117,38 +117,13 @@ const formatName = (raw: string) => store.formatWithGlossary(raw);
 
 <template>
   <div class="space-y-6">
-    <!-- Header + LAN WebUI -->
+    <!-- Header -->
     <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <div>
         <h1 class="text-xl font-semibold text-white">{{ t("session.title") }}</h1>
         <p class="mt-1 text-xs text-slate-400">
           {{ currentSession?.ready ? `${currentSession.ready.gameTitle} · ${currentSession.ready.engineVersion} (${currentSession.transport})` : t("session.noSession") }}
         </p>
-      </div>
-
-      <div class="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          class="flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs transition"
-          :class="store.lanStatus?.running ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300' : 'border-slate-700 text-slate-300 hover:bg-slate-800'"
-          @click="store.toggleLanWebUi()"
-        >
-          <Wifi v-if="store.lanStatus?.running" class="h-3.5 w-3.5" />
-          <WifiOff v-else class="h-3.5 w-3.5" />
-          {{ store.lanStatus?.running ? t("workspace.lanOn") : t("workspace.lanOff") }}
-        </button>
-      </div>
-    </div>
-
-    <!-- LAN WebUI Info Banner -->
-    <div v-if="store.lanStatus?.running" class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
-      <div>
-        <span class="font-semibold">LAN WebUI:</span>
-        <span class="ml-2 font-mono">{{ store.lanStatus.url }}</span>
-      </div>
-      <div>
-        <span class="font-semibold">PIN:</span>
-        <span class="ml-1.5 rounded bg-emerald-950/80 px-2 py-0.5 font-mono text-sm font-bold text-emerald-300">{{ store.lanStatus.pin }}</span>
       </div>
     </div>
 

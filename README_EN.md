@@ -32,7 +32,7 @@
 
 ## Core Features
 
-- **Game Modification**: Currency, God Mode (HP/MP/TP), No Encounter, Noclip, move/game speed multiplier, inventory/equipment editing, switches & variables, party/actor stats, map events & teleport, JSON data inspector with multi-mode value freeze (`exact` / `min` / `max`), portable save backups, and optional LAN WebUI remote control.
+- **Game Modification**: Currency, God Mode (HP/MP/TP), No Encounter, Noclip, move/game speed multiplier, inventory/equipment editing, switches & variables, party/actor stats, map events & teleport, JSON data inspector with multi-mode value freeze (`exact` / `min` / `max`), and portable save backups.
 - **AI Translation Workbench & Live AI**: Supports OpenAI-compatible, Google Gemini, Anthropic Claude, and custom endpoints (API keys encrypted locally via Windows DPAPI); includes offline extraction, glossary, character-name preservation toggle, batch pre-translation, multi-format import/export, and in-game **Local Dict / Local + Live AI** switching.
 - **Built-in Japanese Locale**: Automatically detects Japanese Shift-JIS games to prevent mojibake and crashes without external locale emulators.
 - **Themes & Localization**: Icon-inspired Dark, Light, and System themes with a trilingual UI (简体中文 / English / 日本語).

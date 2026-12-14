@@ -2,11 +2,11 @@ use crate::session::SessionManager;
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::net::{SocketAddr, UdpSocket};
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Mutex};
@@ -35,6 +35,100 @@ struct RpcProxyRequest {
     params: Value,
 }
 
+const TOKEN_TTL: Duration = Duration::from_secs(1800);
+const MAX_TOKENS: usize = 32;
+const MAX_PIN_ATTEMPTS: u32 = 5;
+const PIN_LOCKOUT_DURATION: Duration = Duration::from_secs(60);
+
+struct AuthLimiter {
+    failed_attempts: u32,
+    locked_until: Option<Instant>,
+}
+
+impl Default for AuthLimiter {
+    fn default() -> Self {
+        Self {
+            failed_attempts: 0,
+            locked_until: None,
+        }
+    }
+}
+
+pub fn is_allowed_lan_rpc_method(method: &str) -> bool {
+    matches!(
+        method,
+        "session.ping"
+            | "state.overview"
+            | "currency.set"
+            | "flags.set"
+            | "god.set"
+            | "speed.set"
+            | "party.list"
+            | "party.setStat"
+            | "inventory.list"
+            | "inventory.set"
+            | "switches.list"
+            | "switches.set"
+            | "variables.list"
+            | "variables.set"
+            | "selfSwitches.list"
+            | "selfSwitches.set"
+            | "lock.list"
+            | "lock.set"
+            | "lock.remove"
+            | "battle.enemies.list"
+            | "battle.enemies.setHp"
+    )
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let max_len = ab.len().max(bb.len());
+    let mut diff: u8 = (ab.len() ^ bb.len()) as u8;
+    for i in 0..max_len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn resolve_safe_static_file(dir: &Path, req_path: &str) -> Option<PathBuf> {
+    let clean_path = req_path.split(['?', '#']).next()?;
+    if clean_path.contains('\\')
+        || clean_path.contains(':')
+        || clean_path.contains('\0')
+        || clean_path.contains("..")
+        || clean_path.contains('%')
+    {
+        return None;
+    }
+    let rel = if clean_path == "/" {
+        "index.html"
+    } else {
+        clean_path.trim_start_matches('/')
+    };
+    if rel.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(dir).ok()?;
+    let canon_target = std::fs::canonicalize(canon_dir.join(rel_path)).ok()?;
+    if canon_target.starts_with(&canon_dir) && canon_target.is_file() {
+        Some(canon_target)
+    } else {
+        None
+    }
+}
+
 pub struct LanWebUiServer {
     addr: SocketAddr,
     url: String,
@@ -48,17 +142,18 @@ impl LanWebUiServer {
         dist_dir: Option<PathBuf>,
         port: u16,
     ) -> Result<Self, CoreError> {
-        let bind_addr = format!("0.0.0.0:{port}");
+        let bind_addr = format!("127.0.0.1:{port}");
         let listener = match TcpListener::bind(&bind_addr).await {
             Ok(l) => l,
-            Err(_) => TcpListener::bind("0.0.0.0:0").await?,
+            Err(_) => TcpListener::bind("127.0.0.1:0").await?,
         };
         let addr = listener.local_addr()?;
         let pin = generate_pin();
-        let lan_ip = detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
-        let url = format!("http://{lan_ip}:{}", addr.port());
+        let url = format!("http://127.0.0.1:{}", addr.port());
 
-        let valid_tokens: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let valid_tokens: Arc<Mutex<HashMap<String, Instant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let auth_limiter: Arc<Mutex<AuthLimiter>> = Arc::new(Mutex::new(AuthLimiter::default()));
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
 
         let pin_ref = pin.clone();
@@ -71,10 +166,11 @@ impl LanWebUiServer {
                         let Ok((stream, _)) = res else { break; };
                         let mgr = Arc::clone(&sessions);
                         let tokens = Arc::clone(&valid_tokens);
+                        let limiter = Arc::clone(&auth_limiter);
                         let p = pin_ref.clone();
                         let d = dist_ref.clone();
                         tokio::spawn(async move {
-                            let _ = handle_http(stream, mgr, tokens, p, d).await;
+                            let _ = handle_http(stream, mgr, tokens, limiter, p, d).await;
                         });
                     }
                 }
@@ -109,21 +205,19 @@ fn generate_pin() -> String {
     format!("{num:06}")
 }
 
-fn detect_lan_ip() -> Option<String> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("8.8.8.8:80").ok()?;
-    Some(sock.local_addr().ok()?.ip().to_string())
-}
-
 async fn handle_http(
     mut stream: TcpStream,
     sessions: Arc<SessionManager>,
-    valid_tokens: Arc<Mutex<HashSet<String>>>,
+    valid_tokens: Arc<Mutex<HashMap<String, Instant>>>,
+    auth_limiter: Arc<Mutex<AuthLimiter>>,
     pin: String,
     dist_dir: Option<PathBuf>,
 ) -> Result<(), CoreError> {
     let mut buf = vec![0u8; 64 * 1024];
-    let n = stream.read(&mut buf).await?;
+    let n = match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {
+        Ok(Ok(n)) => n,
+        _ => return Ok(()),
+    };
     if n == 0 {
         return Ok(());
     }
@@ -161,23 +255,79 @@ async fn handle_http(
     }
 
     if method == "POST" && path == "/api/auth" {
+        let now = Instant::now();
+        {
+            let mut limiter = auth_limiter.lock().await;
+            if let Some(until) = limiter.locked_until {
+                if now < until {
+                    write_json(
+                        &mut stream,
+                        "429 Too Many Requests",
+                        &json!({ "error": "too many failed PIN attempts, try again later" }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                limiter.locked_until = None;
+                limiter.failed_attempts = 0;
+            }
+        }
         let Ok(req) = serde_json::from_str::<AuthRequest>(body.trim()) else {
             write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid body" })).await?;
             return Ok(());
         };
-        if req.pin != pin {
+        if !constant_time_eq(req.pin.trim(), &pin) {
+            let mut limiter = auth_limiter.lock().await;
+            limiter.failed_attempts = limiter.failed_attempts.saturating_add(1);
+            if limiter.failed_attempts >= MAX_PIN_ATTEMPTS {
+                limiter.locked_until = Some(Instant::now() + PIN_LOCKOUT_DURATION);
+                limiter.failed_attempts = 0;
+                write_json(
+                    &mut stream,
+                    "429 Too Many Requests",
+                    &json!({ "error": "too many failed PIN attempts, try again later" }),
+                )
+                .await?;
+                return Ok(());
+            }
             write_json(&mut stream, "401 Unauthorized", &json!({ "error": "invalid PIN" })).await?;
             return Ok(());
         }
+        {
+            let mut limiter = auth_limiter.lock().await;
+            limiter.failed_attempts = 0;
+            limiter.locked_until = None;
+        }
         let token = Uuid::new_v4().simple().to_string();
-        valid_tokens.lock().await.insert(token.clone());
+        {
+            let mut tokens = valid_tokens.lock().await;
+            let now = Instant::now();
+            tokens.retain(|_, exp| *exp > now);
+            while tokens.len() >= MAX_TOKENS {
+                if let Some(oldest_key) = tokens
+                    .iter()
+                    .min_by_key(|(_, exp)| **exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    tokens.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+            tokens.insert(token.clone(), now + TOKEN_TTL);
+        }
         write_json(&mut stream, "200 OK", &json!({ "token": token })).await?;
         return Ok(());
     }
 
     if path.starts_with("/api/") {
         let authorized = match auth_token {
-            Some(ref t) => valid_tokens.lock().await.contains(t),
+            Some(ref t) => {
+                let mut tokens = valid_tokens.lock().await;
+                let now = Instant::now();
+                tokens.retain(|_, exp| *exp > now);
+                tokens.get(t).is_some_and(|exp| *exp > now)
+            }
             None => false,
         };
         if !authorized {
@@ -196,6 +346,15 @@ async fn handle_http(
                 write_json(&mut stream, "400 Bad Request", &json!({ "error": "invalid rpc body" })).await?;
                 return Ok(());
             };
+            if !is_allowed_lan_rpc_method(&rpc_req.method) {
+                write_json(
+                    &mut stream,
+                    "403 Forbidden",
+                    &json!({ "error": "RPC method not permitted over WebUI" }),
+                )
+                .await?;
+                return Ok(());
+            }
             match sessions
                 .call(
                     &rpc_req.session_id,
@@ -226,15 +385,11 @@ async fn handle_http(
 
     // Serve static frontend/dist if available, else built-in mobile remote HTML
     if let Some(ref dir) = dist_dir {
-        let rel = if path == "/" { "index.html" } else { path.trim_start_matches('/') };
-        if !rel.contains("..") {
-            let target = dir.join(rel);
-            if target.is_file() {
-                if let Ok(bytes) = std::fs::read(&target) {
-                    let mime = guess_mime(rel);
-                    write_http_response(&mut stream, "200 OK", mime, &bytes).await?;
-                    return Ok(());
-                }
+        if let Some(target) = resolve_safe_static_file(dir, path) {
+            if let Ok(bytes) = std::fs::read(&target) {
+                let mime = guess_mime(target.to_string_lossy().as_ref());
+                write_http_response(&mut stream, "200 OK", mime, &bytes).await?;
+                return Ok(());
             }
         }
     }
@@ -278,8 +433,6 @@ async fn write_http_response(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization\r\n\
          Connection: close\r\n\r\n",
         body.len()
     );

@@ -346,14 +346,9 @@ async fn start_lan_webui(state: State<'_, AppState>) -> Result<LanWebUiStatus, S
     if let Some(ref srv) = *guard {
         return Ok(srv.status());
     }
-    let dist_dir = PathBuf::from("../frontend/dist");
-    let srv = LanWebUiServer::start(
-        Arc::clone(&state.sessions),
-        dist_dir.exists().then_some(dist_dir),
-        17890,
-    )
-    .await
-    .map_err(|e| e.to_string())?;
+    let srv = LanWebUiServer::start(Arc::clone(&state.sessions), None, 17890)
+        .await
+        .map_err(|e| e.to_string())?;
     let st = srv.status();
     *guard = Some(srv);
     Ok(st)
