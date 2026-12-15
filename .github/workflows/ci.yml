@@ -30,6 +30,7 @@ jobs:
           node agents/mvmz/mvmz-agent.test.mjs
           node agents/tyrano/tyrano-agent.test.mjs
           node agents/srpg/srpg-agent.test.mjs
+          node agents/krkr/krkr-agent.test.mjs
           python agents/renpy/renpy_agent.test.py
 
       - name: Setup MSVC x64 environment
@@ -56,9 +57,37 @@ jobs:
           cargo build -p okm-hook-runtime --release
           cmake -S native -B native/build-x64 -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release
           cmake --build native/build-x64
+          ctest --test-dir native/build-x64 --output-on-failure
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
+
+      - name: Verify x64 artifacts & build script syntax
+        shell: pwsh
+        run: |
+          $required = @(
+            "target/release/okm_hook_runtime.dll",
+            "native/build-x64/hook-mvmz/okm_mvmz_hook.dll",
+            "native/build-x64/hook-wolf/okm_wolf_hook.dll",
+            "native/build-x64/hook-renpy/okm_renpy_hook.dll",
+            "native/build-x64/hook-krkr/okm_krkr_hook.dll",
+            "native/build-x64/hook-srpg/okm_srpg_hook.dll",
+            "agents/mvmz/mvmz-agent.js",
+            "agents/tyrano/tyrano-agent.js",
+            "agents/renpy/renpy_agent.py",
+            "agents/krkr/krkr-agent.tjs",
+            "agents/srpg/srpg-agent.js",
+            "signatures/wolf/schema.json"
+          )
+          foreach ($item in $required) {
+            if (-not (Test-Path $item)) { throw "Missing required CI artifact: $item" }
+          }
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/build-phase1.ps1"), [ref]$null, [ref]$errors) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
 
   windows-x86-build:
     runs-on: windows-latest
@@ -90,6 +119,7 @@ jobs:
           cargo build -p okm-hook-runtime -p okm-injector -p okm-proxy-dll -p okm-hook-rgss --release --target i686-pc-windows-msvc
           cmake -S native -B native/build-x86 -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DOKM_ARCH=x86
           cmake --build native/build-x86
+          ctest --test-dir native/build-x86 --output-on-failure
 
       - name: Verify x86 PE machine (0x014C) and version.dll proxy exports
         shell: pwsh
