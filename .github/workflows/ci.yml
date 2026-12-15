@@ -59,3 +59,70 @@ jobs:
 
       - name: Run Rust workspace tests
         run: cargo test --workspace
+
+  windows-x86-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x86 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64_x86
+
+      - name: Setup Rust i686 toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
+
+      - name: Cache Cargo registry & target (x86)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-x86-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build x86 Rust artifacts & native hooks
+        run: |
+          cargo build -p okm-hook-runtime -p okm-injector -p okm-proxy-dll -p okm-hook-rgss --release --target i686-pc-windows-msvc
+          cmake -S native -B native/build-x86 -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DOKM_ARCH=x86
+          cmake --build native/build-x86
+
+      - name: Verify x86 PE machine (0x014C) and version.dll proxy exports
+        shell: pwsh
+        run: |
+          $x86Files = @(
+            "target/i686-pc-windows-msvc/release/okm-injector.exe",
+            "target/i686-pc-windows-msvc/release/okm_proxy_dll.dll",
+            "target/i686-pc-windows-msvc/release/okm_hook_rgss.dll",
+            "native/build-x86/hook-mvmz/okm_mvmz_hook.dll",
+            "native/build-x86/hook-wolf/okm_wolf_hook.dll",
+            "native/build-x86/hook-renpy/okm_renpy_hook.dll",
+            "native/build-x86/hook-krkr/okm_krkr_hook.dll",
+            "native/build-x86/hook-srpg/okm_srpg_hook.dll"
+          )
+          foreach ($f in $x86Files) {
+            if (-not (Test-Path $f)) { throw "Missing x86 binary: $f" }
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $f))
+            $peOffset = [System.BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [System.BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            if ($machine -ne 0x014C) {
+              throw "$f has PE machine 0x$($machine.ToString('X4')), expected 0x014C (x86)"
+            }
+          }
+          $exports = dumpbin /EXPORTS target/i686-pc-windows-msvc/release/okm_proxy_dll.dll | Out-String
+          $requiredExports = @(
+            "GetFileVersionInfoA", "GetFileVersionInfoByHandle", "GetFileVersionInfoExA",
+            "GetFileVersionInfoExW", "GetFileVersionInfoSizeA", "GetFileVersionInfoSizeExA",
+            "GetFileVersionInfoSizeExW", "GetFileVersionInfoSizeW", "GetFileVersionInfoW",
+            "VerFindFileA", "VerFindFileW", "VerInstallFileA", "VerInstallFileW",
+            "VerLanguageNameA", "VerLanguageNameW", "VerQueryValueA", "VerQueryValueW"
+          )
+          foreach ($exp in $requiredExports) {
+            if ($exports -notmatch "\b$exp\b") {
+              throw "Missing version.dll export '$exp' in x86 okm_proxy_dll.dll"
+            }
+          }
