@@ -663,6 +663,73 @@ def _run_main_thread_only(fn, *args, **kwargs):
     return False
 
 
+_MAIN_RPC_LOCK = threading.Lock()
+_MAIN_RPC_QUEUE = []
+
+
+def _drain_main_rpc_queue():
+    while True:
+        with _MAIN_RPC_LOCK:
+            if not _MAIN_RPC_QUEUE:
+                return
+            task = _MAIN_RPC_QUEUE.pop(0)
+            if task["cancelled"]:
+                continue
+            task["running"] = True
+        try:
+            task["res"] = task["fn"]()
+        except Exception as exc:
+            task["err"] = exc
+        finally:
+            with _MAIN_RPC_LOCK:
+                task["done"] = True
+                task["ev"].set()
+
+
+def _call_on_renpy_main_thread(fn, timeout=3.0):
+    if _is_main_thread():
+        return fn()
+    r = _get_renpy()
+    pump_ok = _install_periodic_pump(r)
+    iface = _get_renpy_interface(r)
+    invoker = getattr(r, "invoke_in_main_thread", None) if r is not None else None
+    if not (pump_ok or (callable(invoker) and iface is not None)):
+        return fn()
+
+    task = {
+        "fn": fn,
+        "ev": threading.Event(),
+        "done": False,
+        "running": False,
+        "cancelled": False,
+        "res": None,
+        "err": None,
+    }
+    with _MAIN_RPC_LOCK:
+        _MAIN_RPC_QUEUE.append(task)
+    try:
+        _run_main_thread_only(_drain_main_rpc_queue)
+    except Exception:
+        pass
+    task["ev"].wait(timeout)
+    with _MAIN_RPC_LOCK:
+        if not task["done"]:
+            if not task["running"]:
+                task["cancelled"] = True
+                raise RuntimeError("Ren'Py main thread timed out")
+            need_extra_wait = True
+        else:
+            need_extra_wait = False
+    if need_extra_wait:
+        task["ev"].wait(2.0)
+        with _MAIN_RPC_LOCK:
+            if not task["done"]:
+                raise RuntimeError("Ren'Py main thread timed out")
+    if task["err"] is not None:
+        raise task["err"]
+    return task["res"]
+
+
 def _install_periodic_pump(r):
     if r is None:
         return False
@@ -1119,7 +1186,13 @@ def _apply_title_on_main_thread(r, desired):
 
 
 def _okm_periodic_pump():
+    _drain_main_rpc_queue()
     _TRANS["periodic_ticks"] += 1
+    if _LOCKS and (_TRANS["periodic_ticks"] % 5 == 0):
+        try:
+            __okm_renpy_tick_locks()
+        except Exception:
+            pass
     r = _get_renpy()
     if r is None:
         return
@@ -2117,23 +2190,23 @@ def __okm_renpy_dispatch(method, params_json):
         elif method == "store.list":
             res = _store_list(params)
         elif method == "store.set":
-            res = _store_set(params)
+            res = _call_on_renpy_main_thread(lambda: _store_set(params))
         elif method == "store.delete":
-            res = _store_delete(params)
+            res = _call_on_renpy_main_thread(lambda: _store_delete(params))
         elif method == "adv.labels":
             res = _adv_labels(params)
         elif method == "adv.control":
-            res = _adv_control(params)
+            res = _call_on_renpy_main_thread(lambda: _adv_control(params))
         elif method == "script.eval":
-            res = _script_eval(params)
+            res = _call_on_renpy_main_thread(lambda: _script_eval(params))
         elif method == "data.snapshot":
             res = _data_snapshot()
         elif method == "data.applyPatch":
-            res = _data_apply_patch(params)
+            res = _call_on_renpy_main_thread(lambda: _data_apply_patch(params))
         elif method == "data.inspect":
             res = _data_inspect(params)
         elif method == "data.set":
-            res = _data_set(params)
+            res = _call_on_renpy_main_thread(lambda: _data_set(params))
         elif method == "lock.list":
             res = list(_LOCKS)
         elif method == "lock.set":
@@ -2148,7 +2221,7 @@ def __okm_renpy_dispatch(method, params_json):
                     break
             if not replaced:
                 _LOCKS.append(rule)
-            __okm_renpy_tick_locks()
+            _call_on_renpy_main_thread(__okm_renpy_tick_locks)
             res = rule
         elif method == "lock.remove":
             rid = params.get("id")

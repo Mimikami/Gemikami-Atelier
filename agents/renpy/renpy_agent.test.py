@@ -689,4 +689,38 @@ bf_originals = set(it["original"] for it in bf_poll["items"])
 assert "如果Guinevere在里面，我就死定了。" not in bf_originals, bf_originals
 assert "敬硬汉！" not in bf_originals, bf_originals
 
+# Main-thread RPC dispatch: store.set from worker thread executes on periodic_callbacks pump thread
+import time
+renpy_mod.config.periodic_callbacks = []
+pump_stop = threading.Event()
+rpc_holder = {}
+
+def worker_store_set():
+    rpc_holder["worker_tid"] = threading.get_ident()
+    rpc_holder["res"] = call_rpc("store.set", {"key": "gold", "value": 9876})
+
+orig_store_set = renpy_agent._store_set
+def wrapped_store_set(p):
+    rpc_holder["exec_tid"] = threading.get_ident()
+    return orig_store_set(p)
+
+renpy_agent._store_set = wrapped_store_set
+try:
+    t_rpc = threading.Thread(target=worker_store_set)
+    t_rpc.start()
+    deadline = time.time() + 2.0
+    while t_rpc.is_alive() and time.time() < deadline:
+        for cb in list(renpy_mod.config.periodic_callbacks):
+            cb()
+        time.sleep(0.01)
+    t_rpc.join(timeout=1.0)
+finally:
+    renpy_agent._store_set = orig_store_set
+
+assert not t_rpc.is_alive()
+assert rpc_holder["res"]["ok"] is True
+assert renpy_mod.store.gold == 9876
+assert rpc_holder["exec_tid"] == threading.get_ident()
+assert rpc_holder["exec_tid"] != rpc_holder["worker_tid"]
+
 print("renpy_agent.test.py: ALL TESTS PASSED")
