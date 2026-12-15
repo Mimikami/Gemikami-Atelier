@@ -114,12 +114,20 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-x86-${{ hashFiles('**/Cargo.lock') }}
 
-      - name: Build x86 Rust artifacts & native hooks
+      - name: Build x86 okm-hook-runtime
+        run: cargo build -p okm-hook-runtime --release --target i686-pc-windows-msvc
+
+      - name: Build & test native x86 hooks
+        shell: cmd
         run: |
-          cargo build -p okm-hook-runtime -p okm-injector -p okm-proxy-dll -p okm-hook-rgss --release --target i686-pc-windows-msvc
           cmake -S native -B native/build-x86 -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DOKM_ARCH=x86
+          if errorlevel 1 exit /b 1
           cmake --build native/build-x86
+          if errorlevel 1 exit /b 1
           ctest --test-dir native/build-x86 --output-on-failure
+
+      - name: Build x86 injector, proxy DLL, and RGSS hook
+        run: cargo build -p okm-injector -p okm-proxy-dll -p okm-hook-rgss --release --target i686-pc-windows-msvc
 
       - name: Verify x86 PE machine (0x014C) and version.dll proxy exports
         shell: pwsh
