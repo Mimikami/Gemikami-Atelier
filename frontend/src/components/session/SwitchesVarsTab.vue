@@ -243,7 +243,7 @@ async function saveLocksToPreset() {
   presetNotice.value = null;
   const locks = await rpcCall<LockRule[]>(props.sessionId, "lock.list", {});
   await saveLockPreset(resolveGameId(), locks);
-  presetNotice.value = `已保存 ${locks.length} 条锁定规则至便携数据目录`;
+  presetNotice.value = t("workspace.locksSavedPortableMsg", { count: locks.length });
 }
 
 async function loadLocksFromPreset() {
@@ -253,7 +253,7 @@ async function loadLocksFromPreset() {
     await rpcCall(props.sessionId, "lock.set", { rule });
   }
   await refreshLocks();
-  presetNotice.value = `已读取并应用 ${loaded.length} 条锁定规则`;
+  presetNotice.value = t("workspace.locksLoadedMsg", { count: loaded.length });
 }
 </script>
 
@@ -268,15 +268,15 @@ async function loadLocksFromPreset() {
           {{ t("workspace.variables") }}
         </button>
         <button v-if="capabilities.includes('selfSwitches')" type="button" class="rounded-lg px-3 py-1.5 text-xs font-medium" :class="tab === 'selfSwitches' ? 'bg-indigo-600 text-white' : 'border border-slate-800 bg-slate-900 text-slate-300'" @click="tab = 'selfSwitches'">
-          独立开关
+          {{ t("workspace.selfSwitches") }}
         </button>
       </div>
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <button type="button" class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200 hover:bg-slate-800" @click="saveLocksToPreset">
-          <Save class="h-3 w-3" /> 保存锁定状态
+          <Save class="h-3 w-3" /> {{ t("workspace.saveLockPreset") }}
         </button>
         <button type="button" class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200 hover:bg-slate-800" @click="loadLocksFromPreset">
-          <FolderDown class="h-3 w-3" /> 读取锁定状态
+          <FolderDown class="h-3 w-3" /> {{ t("workspace.loadLockPreset") }}
         </button>
         <input v-model="query" type="text" :placeholder="t('workspace.searchVarPlaceholder')" class="w-48 rounded-lg border border-slate-800 bg-slate-950 px-3 py-1 text-white outline-none focus:border-indigo-500" />
         <button type="button" class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-300 hover:bg-slate-800" @click="load">

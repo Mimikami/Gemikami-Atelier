@@ -38,7 +38,7 @@ async function removeLock(id: string) {
 
 async function savePreset() {
   await saveLockPreset(resolveGameId(), locks.value);
-  presetMsg.value = `已保存 ${locks.value.length} 条锁定规则`;
+  presetMsg.value = t("workspace.locksSavedMsg", { count: locks.value.length });
 }
 
 async function loadPreset() {
@@ -47,7 +47,7 @@ async function loadPreset() {
     await rpcCall(props.sessionId, "lock.set", { rule: r });
   }
   await load();
-  presetMsg.value = `已读取并应用 ${loaded.length} 条锁定规则`;
+  presetMsg.value = t("workspace.locksLoadedMsg", { count: loaded.length });
 }
 function formatLockTarget(l: LockRule): string {
   const tp = l.targetPath || {};
@@ -62,13 +62,13 @@ function formatLockTarget(l: LockRule): string {
   <div class="space-y-3 text-xs">
     <div class="flex items-center justify-between gap-2">
       <span v-if="presetMsg" class="text-emerald-300">{{ presetMsg }}</span>
-      <span v-else class="text-slate-400">当前锁定 {{ locks.length }} 项</span>
+      <span v-else class="text-slate-400">{{ t("workspace.locksCount", { count: locks.length }) }}</span>
       <div class="flex gap-2">
         <button type="button" class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200 hover:bg-slate-800" @click="savePreset">
-          <Save class="h-3.5 w-3.5" /> 保存锁定状态
+          <Save class="h-3.5 w-3.5" /> {{ t("workspace.saveLockPreset") }}
         </button>
         <button type="button" class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-slate-200 hover:bg-slate-800" @click="loadPreset">
-          <FolderDown class="h-3.5 w-3.5" /> 读取锁定状态
+          <FolderDown class="h-3.5 w-3.5" /> {{ t("workspace.loadLockPreset") }}
         </button>
       </div>
     </div>

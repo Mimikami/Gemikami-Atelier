@@ -134,7 +134,7 @@ async function toggleLockItem(it: InventoryEntry) {
               type="checkbox"
               :checked="activeLockIds.has(`lock-${kind}-${it.id}`)"
               class="accent-amber-500"
-              title="锁定数量"
+              :title="t('workspace.inventory.lockCountTitle')"
               @click.stop="toggleLockItem(it)"
             />
             <span class="font-mono text-slate-400">{{ it.id }}:</span>
@@ -147,17 +147,17 @@ async function toggleLockItem(it: InventoryEntry) {
       <!-- Right Detail Pane -->
       <div v-if="selected" class="rounded-xl border border-slate-800 bg-slate-900/50 p-4 space-y-4">
         <div>
-          <div class="text-slate-400">名称</div>
+          <div class="text-slate-400">{{ t("workspace.name") }}</div>
           <div class="mt-0.5 text-sm font-semibold text-white">{{ selected.id }}: {{ formatName(selected.name) }}</div>
         </div>
         <div>
-          <div class="text-slate-400">描述</div>
+          <div class="text-slate-400">{{ t("workspace.inventory.description") }}</div>
           <div class="mt-0.5 whitespace-pre-wrap rounded-lg border border-slate-800 bg-slate-950/60 p-2.5 text-slate-300">
-            {{ selected.description || "（无描述）" }}
+            {{ selected.description || t("workspace.inventory.noDescription") }}
           </div>
         </div>
         <div class="space-y-2">
-          <div class="text-slate-400">数量</div>
+          <div class="text-slate-400">{{ t("workspace.count") }}</div>
           <div class="flex flex-wrap items-center gap-1.5">
             <input
               v-model.number="draftCount"
@@ -166,7 +166,7 @@ async function toggleLockItem(it: InventoryEntry) {
               @keydown.enter="setCount(selected.id, draftCount)"
             />
             <button type="button" class="rounded bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500" @click="setCount(selected.id, draftCount)">
-              应用
+              {{ t("workspace.apply") }}
             </button>
             <button type="button" class="rounded bg-slate-800 px-2 py-1.5 text-slate-200 hover:bg-slate-700" @click="setCount(selected.id, selected.count - 100)">-100</button>
             <button type="button" class="rounded bg-slate-800 px-2 py-1.5 text-slate-200 hover:bg-slate-700" @click="setCount(selected.id, selected.count - 1)">-1</button>

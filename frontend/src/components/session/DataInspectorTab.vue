@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
+import { useI18n } from "vue-i18n";
 import { RefreshCw, Check } from "lucide-vue-next";
 import { rpcCall } from "../../api/tauri";
 import JsonTreeNode from "./JsonTreeNode.vue";
 
 const props = defineProps<{ sessionId: string }>();
+const { t } = useI18n();
 
 const snapshot = ref<Record<string, unknown> | null>(null);
 const pendingPatches = ref<Record<string, unknown>>({});
@@ -18,7 +20,7 @@ async function refreshData() {
   try {
     snapshot.value = await rpcCall<Record<string, unknown>>(props.sessionId, "data.snapshot", {});
     pendingPatches.value = {};
-    statusMsg.value = "数据已更新";
+    statusMsg.value = t("workspace.dataInspector.refreshed");
   } catch (err) {
     actionError.value = err instanceof Error ? err.message : String(err);
   }
@@ -44,7 +46,7 @@ function handlePatch(path: string, val: unknown) {
     setNested(snapshot.value, path, val);
   }
   pendingPatches.value[path] = val;
-  statusMsg.value = `待应用更改: ${Object.keys(pendingPatches.value).length} 项`;
+  statusMsg.value = t("workspace.dataInspector.pendingPatches", { count: Object.keys(pendingPatches.value).length });
 }
 
 async function applyToGame() {
@@ -56,7 +58,7 @@ async function applyToGame() {
       await rpcCall(props.sessionId, "data.applyPatch", { path, value });
     }
     pendingPatches.value = {};
-    statusMsg.value = `已成功应用 ${entries.length} 项修改到游戏`;
+    statusMsg.value = t("workspace.dataInspector.appliedPatches", { count: entries.length });
   } catch (err) {
     actionError.value = err instanceof Error ? err.message : String(err);
   }
@@ -73,13 +75,13 @@ async function applyToGame() {
       <input
         v-model="search"
         type="text"
-        placeholder="搜索节点键名或值..."
+        :placeholder="t('workspace.dataInspector.searchPlaceholder')"
         class="w-64 rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 text-white outline-none focus:border-indigo-500"
       />
       <div class="flex items-center gap-2">
         <span v-if="statusMsg" class="text-emerald-300">{{ statusMsg }}</span>
         <button type="button" class="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-slate-200 hover:bg-slate-700" @click="refreshData">
-          <RefreshCw class="h-3.5 w-3.5" /> 更新数据
+          <RefreshCw class="h-3.5 w-3.5" /> {{ t("workspace.dataInspector.refreshBtn") }}
         </button>
         <button
           type="button"
@@ -87,7 +89,7 @@ async function applyToGame() {
           class="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1.5 font-medium text-white hover:bg-indigo-500 disabled:opacity-40"
           @click="applyToGame"
         >
-          <Check class="h-3.5 w-3.5" /> 应用至游戏
+          <Check class="h-3.5 w-3.5" /> {{ t("workspace.dataInspector.applyBtn") }}
         </button>
       </div>
     </div>

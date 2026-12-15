@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
+import { useI18n } from "vue-i18n";
 import { ChevronRight, ChevronDown } from "lucide-vue-next";
 
 defineOptions({ name: "JsonTreeNode" });
+const { t } = useI18n();
 
 const props = defineProps<{
   label: string;
@@ -107,7 +109,7 @@ function commitEdit() {
         <span
           v-else-if="isReadOnlyPlaceholder"
           class="cursor-default rounded px-1 italic text-slate-500"
-          title="截断或只读摘要，不可直接编辑"
+          :title="t('workspace.dataInspector.readOnlySummaryTitle')"
         >
           {{ String(value) }}
         </span>
@@ -115,7 +117,7 @@ function commitEdit() {
           v-else
           class="cursor-pointer rounded px-1 hover:bg-slate-800"
           :class="typeof value === 'number' ? 'text-rose-400' : typeof value === 'boolean' ? 'text-amber-300' : 'text-emerald-400'"
-          title="点击修改值"
+          :title="t('workspace.dataInspector.clickToEditTitle')"
           @click="startEdit"
         >
           {{ String(value) }}

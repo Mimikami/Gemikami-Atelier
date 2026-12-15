@@ -406,7 +406,7 @@ async function runCrossSearch() {
     if (crossSearchMode.value === "number") {
       const n = Number(raw);
       if (!Number.isFinite(n)) {
-        actionError.value = "请输入有效的整数值";
+        actionError.value = t("workspace.wolf.invalidInteger");
         return;
       }
       params.valueFilter = Math.trunc(n);
@@ -845,7 +845,7 @@ onUnmounted(() => {
                 "
                 @click="commitCell(cell)"
               >
-                {{ savedFieldIndex === cell.fieldIndex ? "✓" : "保存" }}
+                {{ savedFieldIndex === cell.fieldIndex ? "✓" : t("workspace.wolf.saveCell") }}
               </button>
             </div>
           </div>

@@ -247,12 +247,12 @@ async function triggerBackupNow() {
   actionError.value = null;
   const { gameId, gameDir } = resolveGameIdAndDir();
   if (!gameDir) {
-    backupStatus.value = "未关联游戏目录，请从游戏库启动后再备份";
+    backupStatus.value = t("workspace.backupNeedLibrary");
     return;
   }
   try {
     const rep = await backupGameSaves(gameId, gameDir);
-    backupStatus.value = `已备份 ${rep.fileCount} 个存档文件 -> ${rep.backupDir}`;
+    backupStatus.value = t("workspace.backupDone", { count: rep.fileCount, dir: rep.backupDir });
   } catch (err) {
     actionError.value = err instanceof Error ? err.message : String(err);
   }
@@ -276,43 +276,43 @@ function toggleAutoBackup() {
   }
 }
 
-const toggleDefs: { key: keyof RmFlagsState; label: string }[] = [
-  { key: "through", label: "穿墙" },
-  { key: "clickTeleport", label: "点击传送" },
-  { key: "noEncounter", label: "无遇敌" },
-  { key: "menuEnabled", label: "菜单" },
-  { key: "saveEnabled", label: "保存" },
-  { key: "formationEnabled", label: "整队" },
-  { key: "showFollowers", label: "显示跟随者" },
-  { key: "alwaysDash", label: "总是冲刺" },
-  { key: "unlockEquip", label: "解锁装备槽" },
-  { key: "unlockChoices", label: "解锁选项" },
-  { key: "touchMove", label: "点击移动" },
-  { key: "fixResourceError", label: "修复资源报错" },
+const toggleDefs: { key: keyof RmFlagsState; labelKey: string }[] = [
+  { key: "through", labelKey: "workspace.flags.through" },
+  { key: "clickTeleport", labelKey: "workspace.flags.clickTeleport" },
+  { key: "noEncounter", labelKey: "workspace.flags.noEncounter" },
+  { key: "menuEnabled", labelKey: "workspace.flags.menuEnabled" },
+  { key: "saveEnabled", labelKey: "workspace.flags.saveEnabled" },
+  { key: "formationEnabled", labelKey: "workspace.flags.formationEnabled" },
+  { key: "showFollowers", labelKey: "workspace.flags.showFollowers" },
+  { key: "alwaysDash", labelKey: "workspace.flags.alwaysDash" },
+  { key: "unlockEquip", labelKey: "workspace.flags.unlockEquip" },
+  { key: "unlockChoices", labelKey: "workspace.flags.unlockChoices" },
+  { key: "touchMove", labelKey: "workspace.flags.touchMove" },
+  { key: "fixResourceError", labelKey: "workspace.flags.fixResourceError" },
 ];
 
 const sceneButtons = [
-  { id: "status", label: "状态" },
-  { id: "equip", label: "装备" },
-  { id: "skill", label: "技能" },
-  { id: "item", label: "物品" },
-  { id: "menu", label: "菜单" },
-  { id: "load", label: "读取" },
-  { id: "save", label: "保存" },
-  { id: "options", label: "设置" },
-  { id: "debug", label: "调试" },
-  { id: "pop", label: "弹出场景" },
+  { id: "status", labelKey: "workspace.scenes.status" },
+  { id: "equip", labelKey: "workspace.scenes.equip" },
+  { id: "skill", labelKey: "workspace.scenes.skill" },
+  { id: "item", labelKey: "workspace.scenes.item" },
+  { id: "menu", labelKey: "workspace.scenes.menu" },
+  { id: "load", labelKey: "workspace.scenes.load" },
+  { id: "save", labelKey: "workspace.scenes.save" },
+  { id: "options", labelKey: "workspace.scenes.options" },
+  { id: "debug", labelKey: "workspace.scenes.debug" },
+  { id: "pop", labelKey: "workspace.scenes.pop" },
 ];
 
 const recoveryButtons = [
-  { id: "clearPictures", label: "清除所有图片" },
-  { id: "clearEvent", label: "清除当前事件" },
-  { id: "clearMoveRoute", label: "清除移动路由" },
-  { id: "closeWindows", label: "关闭所有窗口" },
-  { id: "gotoTitle", label: "转至标题" },
-  { id: "gotoMap", label: "转至地图" },
-  { id: "fadeIn", label: "淡入屏幕" },
-  { id: "fixFreeze", label: "修复报错后卡死" },
+  { id: "clearPictures", labelKey: "workspace.recovery.clearPictures" },
+  { id: "clearEvent", labelKey: "workspace.recovery.clearEvent" },
+  { id: "clearMoveRoute", labelKey: "workspace.recovery.clearMoveRoute" },
+  { id: "closeWindows", labelKey: "workspace.recovery.closeWindows" },
+  { id: "gotoTitle", labelKey: "workspace.recovery.gotoTitle" },
+  { id: "gotoMap", labelKey: "workspace.recovery.gotoMap" },
+  { id: "fadeIn", labelKey: "workspace.recovery.fadeIn" },
+  { id: "fixFreeze", labelKey: "workspace.recovery.fixFreeze" },
 ];
 </script>
 
@@ -362,7 +362,7 @@ const recoveryButtons = [
             class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1.5 text-slate-200 hover:bg-slate-700"
             @click="loadCurrentEvent"
           >
-            查看当前事件
+            {{ t("workspace.viewCurrentEvent") }}
           </button>
         </div>
 
@@ -370,15 +370,15 @@ const recoveryButtons = [
         <div v-if="hasCap('save.backup')" class="flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
           <label class="flex items-center gap-1.5 text-slate-300">
             <input v-model="autoBackupEnabled" type="checkbox" class="accent-indigo-500" @change="toggleAutoBackup" />
-            自动保存备份 每
+            {{ t("workspace.autoBackupEvery") }}
           </label>
           <input v-model.number="autoBackupMinutes" type="number" min="1" max="60" class="w-12 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-center font-mono text-white" @change="toggleAutoBackup" />
-          <span class="text-slate-400">分钟</span>
+          <span class="text-slate-400">{{ t("workspace.minutesUnit") }}</span>
           <button type="button" class="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-slate-200 hover:bg-slate-800" @click="openBackupFolder">
-            <FolderOpen class="h-3.5 w-3.5" /> 打开存档备份库
+            <FolderOpen class="h-3.5 w-3.5" /> {{ t("workspace.openBackupDir") }}
           </button>
           <button type="button" class="inline-flex items-center gap-1 rounded bg-emerald-700/80 px-2.5 py-1 text-white hover:bg-emerald-600" @click="triggerBackupNow">
-            <Save class="h-3.5 w-3.5" /> 立即备份存档
+            <Save class="h-3.5 w-3.5" /> {{ t("workspace.backupNow") }}
           </button>
         </div>
         <p v-if="backupStatus" class="text-[11px] text-emerald-300">{{ backupStatus }}</p>
@@ -387,7 +387,7 @@ const recoveryButtons = [
       <!-- Behavior Flags & SceneManager.push -->
       <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
         <div class="flex items-center justify-between">
-          <span class="text-sm font-semibold text-white">启用特性与场景跳转</span>
+          <span class="text-sm font-semibold text-white">{{ t("workspace.featuresAndScenes") }}</span>
           <span class="rounded px-2 py-0.5 text-[11px] font-medium" :class="overview.inBattle ? 'bg-rose-500/20 text-rose-300' : 'bg-slate-800 text-slate-400'">
             {{ overview.inBattle ? t("workspace.inBattle") : t("workspace.exploring") }}
           </span>
@@ -400,12 +400,12 @@ const recoveryButtons = [
             :class="flagsState[tg.key] ? 'border-indigo-500/50 bg-indigo-500/15 text-indigo-200' : 'border-slate-800 bg-slate-950/60 text-slate-400'"
           >
             <input type="checkbox" :checked="flagsState[tg.key]" class="accent-indigo-500" @change="toggleRmFlag(tg.key)" />
-            {{ tg.label }}
+            {{ t(tg.labelKey) }}
           </label>
         </div>
 
         <div v-if="hasCap('scene.control')" class="space-y-1.5 border-t border-slate-800/80 pt-2.5">
-          <div class="text-[11px] text-slate-400">场景管理器 (SceneManager.push)</div>
+          <div class="text-[11px] text-slate-400">{{ t("workspace.sceneManagerTitle") }}</div>
           <div class="flex flex-wrap gap-1.5">
             <button
               v-for="sc in sceneButtons"
@@ -414,7 +414,7 @@ const recoveryButtons = [
               class="rounded border border-slate-700 bg-slate-800/70 px-2 py-1 text-slate-200 hover:bg-slate-700"
               @click="pushScene(sc.id)"
             >
-              {{ sc.label }}
+              {{ t(sc.labelKey) }}
             </button>
           </div>
         </div>
@@ -425,11 +425,11 @@ const recoveryButtons = [
     <div v-if="currentEventInfo" class="rounded-xl border border-indigo-500/30 bg-slate-900/80 p-3 space-y-2">
       <div class="flex items-center justify-between">
         <span class="font-semibold text-indigo-200">
-          当前事件 (Event #{{ currentEventInfo.eventId }}, active={{ currentEventInfo.active }})
+          {{ t("workspace.currentEventTitle", { id: currentEventInfo.eventId, active: currentEventInfo.active }) }}
         </span>
-        <button type="button" class="text-slate-400 hover:text-white" @click="currentEventInfo = null">关闭</button>
+        <button type="button" class="text-slate-400 hover:text-white" @click="currentEventInfo = null">{{ t("workspace.close") }}</button>
       </div>
-      <div v-if="currentEventInfo.commands.length === 0" class="text-slate-400">当前无正在执行的地图事件指令</div>
+      <div v-if="currentEventInfo.commands.length === 0" class="text-slate-400">{{ t("workspace.noActiveEventCommands") }}</div>
       <div v-else class="max-h-40 overflow-auto rounded bg-slate-950 p-2 font-mono text-[11px] space-y-0.5 text-slate-300">
         <div v-for="c in currentEventInfo.commands" :key="c.index">[{{ c.index }}] {{ c.summary }}</div>
       </div>
@@ -438,7 +438,7 @@ const recoveryButtons = [
     <!-- Recovery + Granular God Mode -->
     <div v-if="overview" class="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
-        <div class="text-sm font-semibold text-white">修复错误与卡死解除</div>
+        <div class="text-sm font-semibold text-white">{{ t("workspace.recoveryTitle") }}</div>
         <div class="flex flex-wrap gap-1.5">
           <button
             v-for="rb in recoveryButtons"
@@ -447,16 +447,16 @@ const recoveryButtons = [
             class="rounded-lg border border-slate-700 bg-slate-800/80 px-2.5 py-1 text-slate-200 hover:bg-slate-700"
             @click="runRecovery(rb.id)"
           >
-            {{ rb.label }}
+            {{ t(rb.labelKey) }}
           </button>
         </div>
 
         <div class="flex flex-wrap gap-2 border-t border-slate-800/80 pt-3">
           <button type="button" class="rounded border border-slate-700 px-2.5 py-1 text-slate-200 hover:bg-slate-800" @click="runRecovery('resetBgm')">
-            初始化 BGM 播放器
+            {{ t("workspace.resetBgm") }}
           </button>
           <button type="button" class="rounded border border-slate-700 px-2.5 py-1 text-slate-200 hover:bg-slate-800" @click="runRecovery('fixGlobalInfo')">
-            修复 GlobalInfo
+            {{ t("workspace.fixGlobalInfo") }}
           </button>
           <button
             v-if="hasCap('debug.devtools')"
@@ -464,7 +464,7 @@ const recoveryButtons = [
             class="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-1 text-indigo-200 hover:bg-indigo-500/20"
             @click="runRecovery('openDevTools')"
           >
-            <Terminal class="h-3.5 w-3.5" /> 开发者控制台
+            <Terminal class="h-3.5 w-3.5" /> {{ t("workspace.openDevTools") }}
           </button>
         </div>
       </div>
@@ -473,7 +473,7 @@ const recoveryButtons = [
       <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
         <div class="flex items-center justify-between">
           <span class="flex items-center gap-1.5 text-sm font-semibold text-white">
-            <Shield class="h-4 w-4 text-emerald-400" /> 上帝模式设置
+            <Shield class="h-4 w-4 text-emerald-400" /> {{ t("workspace.godModeSettings") }}
           </span>
           <button
             type="button"
@@ -481,7 +481,7 @@ const recoveryButtons = [
             :class="flagsState.godMode ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300' : 'border-slate-700 text-slate-300'"
             @click="toggleRmFlag('godMode')"
           >
-            {{ flagsState.godMode ? "全局无敌：已开启" : "全局无敌：关闭" }}
+            {{ flagsState.godMode ? t("workspace.globalGodOn") : t("workspace.globalGodOff") }}
           </button>
         </div>
 
@@ -489,31 +489,31 @@ const recoveryButtons = [
           <div class="flex flex-wrap items-center gap-2">
             <span class="w-16 font-semibold text-slate-300">HP / HP</span>
             <label class="flex items-center gap-1 text-slate-300">
-              <input v-model="godState.hpLock" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> 锁定
+              <input v-model="godState.hpLock" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> {{ t("workspace.lock") }}
             </label>
             <input v-model.number="godState.hpValue" type="number" class="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-white" @change="syncGodSettings" />
             <label class="flex items-center gap-1 text-slate-300">
-              <input v-model="godState.hpMax" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> 最大
+              <input v-model="godState.hpMax" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> {{ t("workspace.maxFlag") }}
             </label>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <span class="w-16 font-semibold text-slate-300">MP / MP</span>
             <label class="flex items-center gap-1 text-slate-300">
-              <input v-model="godState.mpLock" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> 锁定
+              <input v-model="godState.mpLock" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> {{ t("workspace.lock") }}
             </label>
             <input v-model.number="godState.mpValue" type="number" class="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-white" @change="syncGodSettings" />
             <label class="flex items-center gap-1 text-slate-300">
-              <input v-model="godState.mpMax" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> 最大
+              <input v-model="godState.mpMax" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> {{ t("workspace.maxFlag") }}
             </label>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <span class="w-16 font-semibold text-slate-300">TP / TP</span>
             <label class="flex items-center gap-1 text-slate-300">
-              <input v-model="godState.tpLock" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> 锁定
+              <input v-model="godState.tpLock" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> {{ t("workspace.lock") }}
             </label>
             <input v-model.number="godState.tpValue" type="number" class="w-24 rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-white" @change="syncGodSettings" />
             <label class="flex items-center gap-1 text-slate-300">
-              <input v-model="godState.tpMax" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> 最大
+              <input v-model="godState.tpMax" type="checkbox" class="accent-indigo-500" @change="syncGodSettings" /> {{ t("workspace.maxFlag") }}
             </label>
           </div>
         </div>
@@ -531,16 +531,16 @@ const recoveryButtons = [
           <button type="button" class="inline-flex items-center gap-1 rounded bg-slate-700 px-2.5 py-1 text-white hover:bg-slate-600" @click="doBattleAction('escape')">
             <Flag class="h-3.5 w-3.5" /> {{ t("workspace.escape") }}
           </button>
-          <button type="button" class="rounded bg-amber-600/80 px-2.5 py-1 text-white hover:bg-amber-500" @click="doBattleAction('enemiesHp1')">敌人 Hp: 1</button>
-          <button type="button" class="rounded bg-amber-700/80 px-2.5 py-1 text-white hover:bg-amber-600" @click="doBattleAction('enemiesHpMax')">敌人 Hp: Max</button>
+          <button type="button" class="rounded bg-amber-600/80 px-2.5 py-1 text-white hover:bg-amber-500" @click="doBattleAction('enemiesHp1')">{{ t("workspace.enemiesHp1") }}</button>
+          <button type="button" class="rounded bg-amber-700/80 px-2.5 py-1 text-white hover:bg-amber-600" @click="doBattleAction('enemiesHpMax')">{{ t("workspace.enemiesHpMax") }}</button>
           <button type="button" class="inline-flex items-center gap-1 rounded bg-indigo-600/80 px-2.5 py-1 text-white hover:bg-indigo-500" @click="doBattleAction('recoverParty')">
-            <HeartPulse class="h-3.5 w-3.5" /> 恢复队伍
+            <HeartPulse class="h-3.5 w-3.5" /> {{ t("workspace.recoverParty") }}
           </button>
-          <button type="button" class="rounded bg-slate-700 px-2.5 py-1 text-white hover:bg-slate-600" @click="doBattleAction('partyHp1')">队伍 Hp: 1</button>
+          <button type="button" class="rounded bg-slate-700 px-2.5 py-1 text-white hover:bg-slate-600" @click="doBattleAction('partyHp1')">{{ t("workspace.partyHp1") }}</button>
           <button type="button" class="inline-flex items-center gap-1 rounded bg-rose-700/80 px-2.5 py-1 text-white hover:bg-rose-600" @click="doBattleAction('lose')">
             <Skull class="h-3.5 w-3.5" /> {{ t("workspace.lose") }}
           </button>
-          <button type="button" class="rounded bg-rose-800/80 px-2.5 py-1 text-white hover:bg-rose-700" @click="doBattleAction('partyHp0')">队伍 Hp: 0</button>
+          <button type="button" class="rounded bg-rose-800/80 px-2.5 py-1 text-white hover:bg-rose-700" @click="doBattleAction('partyHp0')">{{ t("workspace.partyHp0") }}</button>
           <button
             v-if="hasCap('battle.noEncounter')"
             type="button"
@@ -555,22 +555,22 @@ const recoveryButtons = [
 
       <!-- Speed / Move Speed / EXP / Font Size -->
       <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
-        <div class="text-sm font-semibold text-white">倍率与字体微调</div>
+        <div class="text-sm font-semibold text-white">{{ t("workspace.multipliersAndFont") }}</div>
         <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
           <label class="space-y-1">
-            <span class="block text-slate-400">加速倍率 (1-10)</span>
+            <span class="block text-slate-400">{{ t("workspace.speedRateLabel") }}</span>
             <input v-model.number="speedRate" type="number" min="1" max="10" class="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-white" @change="syncMultipliers" />
           </label>
           <label class="space-y-1">
-            <span class="block text-slate-400">移动速度增加</span>
+            <span class="block text-slate-400">{{ t("workspace.moveSpeedBonusLabel") }}</span>
             <input v-model.number="moveSpeedBonus" type="number" min="-3" max="5" class="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-white" @change="syncMultipliers" />
           </label>
           <label class="space-y-1">
-            <span class="block text-slate-400">经验倍率</span>
+            <span class="block text-slate-400">{{ t("workspace.expRateLabel") }}</span>
             <input v-model.number="expRate" type="number" min="0.1" max="100" step="0.5" class="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-white" @change="syncMultipliers" />
           </label>
           <label class="space-y-1">
-            <span class="block text-slate-400">字体大小微调</span>
+            <span class="block text-slate-400">{{ t("workspace.fontSizeOffsetLabel") }}</span>
             <input v-model.number="fontSizeOffset" type="number" min="-12" max="12" class="w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-white" @change="syncMultipliers" />
           </label>
         </div>

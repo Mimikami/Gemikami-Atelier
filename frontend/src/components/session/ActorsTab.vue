@@ -5,7 +5,7 @@ import { Lock } from "lucide-vue-next";
 import { rpcCall, type ActorSummary, type LockRule } from "../../api/tauri";
 
 const props = defineProps<{ sessionId: string; capabilities: string[] }>();
-const { t } = useI18n();
+const { t, tm } = useI18n();
 
 interface ActorsMeta {
   classes: { id: number; name: string }[];
@@ -33,7 +33,7 @@ const draftParamPlus = ref<number[]>([0, 0, 0, 0, 0, 0, 0, 0]);
 const activeLockIds = ref<Set<string>>(new Set());
 const actionError = ref<string | null>(null);
 
-const statNames = ["最大HP", "最大MP", "攻击力", "防御力", "魔法力", "魔法防御", "敏捷性", "幸运"];
+const statNames = computed(() => tm("workspace.actors.stats") as string[]);
 
 const filteredActors = computed(() => {
   const q = query.value.toLowerCase();
@@ -186,7 +186,7 @@ async function toggleLockStat(stat: "hp" | "mp" | "tp", val: number) {
     <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
       <!-- Left Actor List -->
       <div class="space-y-2 rounded-xl border border-slate-800 bg-slate-900/50 p-3">
-        <input v-model="query" type="text" placeholder="搜索角色..." class="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-white outline-none focus:border-indigo-500" />
+        <input v-model="query" type="text" :placeholder="t('workspace.actors.searchPlaceholder')" class="w-full rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1 text-white outline-none focus:border-indigo-500" />
         <div class="max-h-[440px] space-y-1 overflow-auto">
           <div
             v-for="a in filteredActors"
@@ -196,7 +196,7 @@ async function toggleLockStat(stat: "hp" | "mp" | "tp", val: number) {
             @click="selectActor(a)"
           >
             <div class="flex items-center gap-2 min-w-0">
-              <input type="checkbox" :checked="a.inParty" title="在队伍中" class="accent-indigo-500" @click.stop="toggleInParty(a)" />
+              <input type="checkbox" :checked="a.inParty" :title="t('workspace.actors.inPartyTitle')" class="accent-indigo-500" @click.stop="toggleInParty(a)" />
               <span class="truncate font-medium">{{ a.id }}: {{ a.name }}</span>
             </div>
             <span class="font-mono text-slate-400">Lv.{{ a.level }}</span>
@@ -208,10 +208,10 @@ async function toggleLockStat(stat: "hp" | "mp" | "tp", val: number) {
       <div v-if="selected" class="space-y-4 rounded-xl border border-slate-800 bg-slate-900/50 p-4 md:col-span-2">
         <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
           <div class="flex gap-1.5">
-            <button type="button" class="rounded-lg px-2.5 py-1 font-medium" :class="subView === 'base' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'" @click="subView = 'base'">属性</button>
-            <button v-if="capabilities.includes('actors.states')" type="button" class="rounded-lg px-2.5 py-1 font-medium" :class="subView === 'states' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'" @click="subView = 'states'">状态</button>
-            <button v-if="capabilities.includes('actors.skills')" type="button" class="rounded-lg px-2.5 py-1 font-medium" :class="subView === 'skills' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'" @click="subView = 'skills'">技能</button>
-            <button v-if="capabilities.includes('actors.equip')" type="button" class="rounded-lg px-2.5 py-1 font-medium" :class="subView === 'equips' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'" @click="subView = 'equips'">装备</button>
+            <button type="button" class="rounded-lg px-2.5 py-1 font-medium" :class="subView === 'base' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'" @click="subView = 'base'">{{ t("workspace.actors.tabBase") }}</button>
+            <button v-if="capabilities.includes('actors.states')" type="button" class="rounded-lg px-2.5 py-1 font-medium" :class="subView === 'states' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'" @click="subView = 'states'">{{ t("workspace.actors.tabStates") }}</button>
+            <button v-if="capabilities.includes('actors.skills')" type="button" class="rounded-lg px-2.5 py-1 font-medium" :class="subView === 'skills' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'" @click="subView = 'skills'">{{ t("workspace.actors.tabSkills") }}</button>
+            <button v-if="capabilities.includes('actors.equip')" type="button" class="rounded-lg px-2.5 py-1 font-medium" :class="subView === 'equips' ? 'bg-indigo-600 text-white' : 'bg-slate-800 text-slate-300'" @click="subView = 'equips'">{{ t("workspace.actors.tabEquips") }}</button>
           </div>
           <button type="button" class="rounded-lg bg-indigo-600 px-3.5 py-1.5 font-medium text-white hover:bg-indigo-500" @click="saveActor">
             {{ t("workspace.apply") }}
@@ -221,18 +221,18 @@ async function toggleLockStat(stat: "hp" | "mp" | "tp", val: number) {
         <!-- Base Stats -->
         <div v-if="subView === 'base'" class="space-y-4">
           <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            <label class="space-y-1"><span class="text-slate-400">名称</span><input v-model="draftName" type="text" class="w-full rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-white" /></label>
-            <label class="space-y-1"><span class="text-slate-400">昵称</span><input v-model="draftNickname" type="text" class="w-full rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-white" /></label>
-            <label class="space-y-1 sm:col-span-2"><span class="text-slate-400">描述</span><input v-model="draftProfile" type="text" class="w-full rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-white" /></label>
+            <label class="space-y-1"><span class="text-slate-400">{{ t("workspace.name") }}</span><input v-model="draftName" type="text" class="w-full rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-white" /></label>
+            <label class="space-y-1"><span class="text-slate-400">{{ t("workspace.actors.nickname") }}</span><input v-model="draftNickname" type="text" class="w-full rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-white" /></label>
+            <label class="space-y-1 sm:col-span-2"><span class="text-slate-400">{{ t("workspace.actors.description") }}</span><input v-model="draftProfile" type="text" class="w-full rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-white" /></label>
             <label v-if="meta.classes.length > 0" class="space-y-1">
-              <span class="text-slate-400">职业</span>
+              <span class="text-slate-400">{{ t("workspace.actors.classLabel") }}</span>
               <select v-model.number="draftClassId" class="w-full rounded border border-slate-800 bg-slate-950 px-2.5 py-1 text-white">
                 <option v-for="c in meta.classes" :key="c.id" :value="c.id">{{ c.id }}: {{ c.name }}</option>
               </select>
             </label>
             <div class="grid grid-cols-2 gap-2">
-              <label class="space-y-1"><span class="text-slate-400">等级 / {{ selected.maxLevel ?? 99 }}</span><input v-model.number="draftLv" type="number" class="w-full rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-white" /></label>
-              <label class="space-y-1"><span class="text-slate-400">经验</span><input v-model.number="draftExp" type="number" class="w-full rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-white" /></label>
+              <label class="space-y-1"><span class="text-slate-400">{{ t("workspace.actors.levelWithMax", { max: selected.maxLevel ?? 99 }) }}</span><input v-model.number="draftLv" type="number" class="w-full rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-white" /></label>
+              <label class="space-y-1"><span class="text-slate-400">{{ t("workspace.actors.exp") }}</span><input v-model.number="draftExp" type="number" class="w-full rounded border border-slate-800 bg-slate-950 px-2 py-1 font-mono text-white" /></label>
             </div>
           </div>
 
@@ -263,10 +263,10 @@ async function toggleLockStat(stat: "hp" | "mp" | "tp", val: number) {
           <!-- 8 Params + paramPlus -->
           <div class="space-y-1.5 border-t border-slate-800 pt-3">
             <div class="grid grid-cols-12 text-slate-400 px-1">
-              <span class="col-span-3">名称</span>
-              <span class="col-span-2">值</span>
-              <span class="col-span-2">加值</span>
-              <span class="col-span-5 text-right">快捷调整</span>
+              <span class="col-span-3">{{ t("workspace.name") }}</span>
+              <span class="col-span-2">{{ t("workspace.value") }}</span>
+              <span class="col-span-2">{{ t("workspace.actors.bonus") }}</span>
+              <span class="col-span-5 text-right">{{ t("workspace.actors.quickAdjust") }}</span>
             </div>
             <div v-for="(sname, idx) in statNames" :key="sname" class="grid grid-cols-12 items-center gap-1 rounded bg-slate-950/60 px-2 py-1">
               <span class="col-span-3 text-slate-200">{{ sname }}</span>
@@ -292,7 +292,7 @@ async function toggleLockStat(stat: "hp" | "mp" | "tp", val: number) {
               :class="selected.states?.some((s) => s.id === st.id) ? 'bg-emerald-600/30 text-emerald-300' : 'bg-slate-800 text-slate-400'"
               @click="toggleState(st.id, !selected.states?.some((s) => s.id === st.id))"
             >
-              {{ selected.states?.some((s) => s.id === st.id) ? "已附加 (点击移除)" : "附加" }}
+              {{ selected.states?.some((s) => s.id === st.id) ? t("workspace.actors.stateAttached") : t("workspace.actors.stateAttach") }}
             </button>
           </div>
         </div>
@@ -307,7 +307,7 @@ async function toggleLockStat(stat: "hp" | "mp" | "tp", val: number) {
               :class="selected.skills?.some((s) => s.id === sk.id) ? 'bg-indigo-600/30 text-indigo-300' : 'bg-slate-800 text-slate-400'"
               @click="toggleSkill(sk.id, !selected.skills?.some((s) => s.id === sk.id))"
             >
-              {{ selected.skills?.some((s) => s.id === sk.id) ? "已习得 (点击遗忘)" : "习得" }}
+              {{ selected.skills?.some((s) => s.id === sk.id) ? t("workspace.actors.skillLearned") : t("workspace.actors.skillLearn") }}
             </button>
           </div>
         </div>
@@ -315,13 +315,13 @@ async function toggleLockStat(stat: "hp" | "mp" | "tp", val: number) {
         <!-- Equips -->
         <div v-else class="space-y-2">
           <div v-for="eq in (selected.equips ?? [])" :key="eq.slotId" class="flex items-center justify-between gap-2 rounded bg-slate-950/60 px-3 py-2">
-            <span class="text-slate-300">槽位 #{{ eq.slotId }} ({{ eq.kind === 'weapon' ? '武器' : '防具' }})</span>
+            <span class="text-slate-300">{{ t("workspace.actors.slotLabel", { id: eq.slotId, kind: eq.kind === "weapon" ? t("workspace.invKinds.weapon") : t("workspace.invKinds.armor") }) }}</span>
             <select
               :value="eq.id"
               class="w-64 rounded border border-slate-800 bg-slate-900 px-2 py-1 text-white"
               @change="setEquip(eq.slotId, Number(($event.target as HTMLSelectElement).value))"
             >
-              <option :value="0">（空）</option>
+              <option :value="0">{{ t("workspace.actors.emptyOption") }}</option>
               <option v-for="opt in (eq.kind === 'weapon' ? meta.weapons : meta.armors)" :key="opt.id" :value="opt.id">
                 {{ opt.id }}: {{ opt.name }}
               </option>

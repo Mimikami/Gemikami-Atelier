@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { onMounted, ref, watch } from "vue";
+import { useI18n } from "vue-i18n";
 import { Play, Code } from "lucide-vue-next";
 import { rpcCall } from "../../api/tauri";
 
 const props = defineProps<{ sessionId: string; formatName: (raw: string) => string }>();
+const { t } = useI18n();
 
 interface CommonEventSummary {
   id: number;
@@ -58,16 +60,16 @@ async function runEvent(id: number) {
       <input
         v-model="query"
         type="text"
-        placeholder="搜索公共事件 ID 或名称..."
+        :placeholder="t('workspace.commonEvents.searchPlaceholder')"
         class="w-72 rounded-lg border border-slate-800 bg-slate-950 px-3 py-1.5 text-white outline-none focus:border-indigo-500"
       />
-      <span class="text-slate-400">共 {{ entries.length }} 个公共事件</span>
+      <span class="text-slate-400">{{ t("workspace.commonEvents.totalCount", { count: entries.length }) }}</span>
     </div>
 
     <div v-if="inspecting" class="rounded-xl border border-indigo-500/30 bg-slate-900/70 p-3 space-y-2">
       <div class="flex items-center justify-between">
-        <span class="font-semibold text-indigo-200">事件解释器 · #{{ inspecting.id }} {{ inspecting.name }}</span>
-        <button type="button" class="text-slate-400 hover:text-white" @click="inspecting = null">关闭</button>
+        <span class="font-semibold text-indigo-200">{{ t("workspace.commonEvents.interpreterTitle", { id: inspecting.id, name: inspecting.name }) }}</span>
+        <button type="button" class="text-slate-400 hover:text-white" @click="inspecting = null">{{ t("workspace.close") }}</button>
       </div>
       <div class="max-h-52 overflow-auto rounded bg-slate-950 p-2.5 font-mono text-[11px] space-y-0.5 text-slate-300">
         <div v-for="c in inspecting.commands" :key="c.index">[{{ c.index }}] {{ c.summary }}</div>
@@ -78,14 +80,14 @@ async function runEvent(id: number) {
       <div v-for="ce in entries" :key="ce.id" class="flex items-center justify-between px-3 py-2 hover:bg-slate-800/40">
         <div class="flex items-center gap-2 min-w-0">
           <button type="button" class="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-slate-200 hover:bg-slate-700" @click="inspectEvent(ce.id)">
-            <Code class="h-3 w-3" /> 事件解释器
+            <Code class="h-3 w-3" /> {{ t("workspace.commonEvents.interpreterBtn") }}
           </button>
           <span class="truncate text-slate-100">{{ ce.id }}: {{ formatName(ce.name) || "-" }}</span>
         </div>
         <div class="flex items-center gap-3 shrink-0">
-          <span class="font-mono text-slate-400">长度: {{ String(ce.commandCount).padStart(4, "0") }}</span>
+          <span class="font-mono text-slate-400">{{ t("workspace.commonEvents.lengthLabel", { len: String(ce.commandCount).padStart(4, "0") }) }}</span>
           <button type="button" class="inline-flex items-center gap-1 rounded bg-emerald-700/80 px-2 py-0.5 text-white hover:bg-emerald-600" @click="runEvent(ce.id)">
-            <Play class="h-3 w-3" /> 执行
+            <Play class="h-3 w-3" /> {{ t("workspace.commonEvents.executeBtn") }}
           </button>
         </div>
       </div>

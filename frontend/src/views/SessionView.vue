@@ -132,7 +132,7 @@ const formatName = (raw: string) => store.formatWithGlossary(raw);
       v-if="nativeHookConnected"
       class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-200"
     >
-      <span>Native Hook 已连接，正在等待游戏 JS/引擎代理就绪...</span>
+      <span>{{ t("workspace.waitingHookAgent") }}</span>
       <button
         type="button"
         class="flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/15"
