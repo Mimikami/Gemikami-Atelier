@@ -1,6 +1,6 @@
 # 通信协议与 JSON-RPC 2.0 规范
 
-> **文档状态**：已同步至 `v0.2.6`（`fix/audit-hardening`）`okm-protocol` 与 `okm-hook-runtime` 实际实现。
+> **文档状态**：已同步至 `v0.2.7``okm-protocol` 与 `okm-hook-runtime` 实际实现。
 
 ---
 

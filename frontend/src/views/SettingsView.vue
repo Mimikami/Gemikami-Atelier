@@ -256,7 +256,7 @@ async function handleCopyRepo() {
                 {{ t("settings.aboutTitle") }} · {{ t("app.name") }}
               </h2>
               <span class="rounded-full border border-indigo-500/30 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
-                v{{ store.appInfo?.version ?? "0.2.6" }}
+                v{{ store.appInfo?.version ?? "0.2.7" }}
               </span>
               <span class="rounded-full border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[11px] font-medium text-amber-300">
                 GPL-3.0

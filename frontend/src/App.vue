@@ -71,7 +71,7 @@ const themeOptions: { id: ThemeMode; labelKey: string; icon: unknown }[] = [
             {{ t("app.name") }}
           </div>
           <div class="text-[11px] text-slate-400">
-            v{{ store.appInfo?.version ?? "0.2.6" }} · GPL-3.0
+            v{{ store.appInfo?.version ?? "0.2.7" }} · GPL-3.0
           </div>
         </div>
       </div>

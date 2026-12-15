@@ -4,11 +4,11 @@
   const THEME_KEY = "gemikami.docs.theme";
   const LANG_KEY = "gemikami.docs.lang";
   const REPO_API_LATEST = "https://api.github.com/repos/Mimikami/Gemikami-Atelier/releases/latest";
-  const FALLBACK_VERSION = "v0.2.6";
+  const FALLBACK_VERSION = "v0.2.7";
   const FALLBACK_ZIP_URL =
-    "https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.2.6/Gemikami-Atelier-v0.2.6-windows-x64.zip";
-  const FALLBACK_ASSET_NAME = "Gemikami-Atelier-v0.2.6-windows-x64.zip";
-  const FALLBACK_DATE = "2026-12-07";
+    "https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.2.7/Gemikami-Atelier-v0.2.7-windows-x64.zip";
+  const FALLBACK_ASSET_NAME = "Gemikami-Atelier-v0.2.7-windows-x64.zip";
+  const FALLBACK_DATE = "2026-12-15";
 
   const I18N = {
     "zh-CN": {
@@ -31,7 +31,7 @@
       "theme.dark": "深色模式",
       "lang.aria": "切换界面语言",
 
-      "hero.badgeVersion": "最新版本 v0.2.6",
+      "hero.badgeVersion": "最新版本 v0.2.7",
       "hero.badgeClean": "免费开源 · GPL-3.0",
       "hero.titleLine1": "基米神工坊",
       "hero.titleAccent": "多引擎游戏修改 × 实时 AI 翻译",
@@ -166,7 +166,7 @@
       "theme.dark": "Dark",
       "lang.aria": "Switch language",
 
-      "hero.badgeVersion": "Latest Release v0.2.6",
+      "hero.badgeVersion": "Latest Release v0.2.7",
       "hero.badgeClean": "Free & Open Source · GPL-3.0",
       "hero.titleLine1": "Gemikami Atelier",
       "hero.titleAccent": "Multi-Engine Game Modding & Live AI Translation",
@@ -301,7 +301,7 @@
       "theme.dark": "ダーク",
       "lang.aria": "言語を切り替え",
 
-      "hero.badgeVersion": "最新リリース v0.2.6",
+      "hero.badgeVersion": "最新リリース v0.2.7",
       "hero.badgeClean": "無料オープンソース · GPL-3.0",
       "hero.titleLine1": "基米神工坊",
       "hero.titleAccent": "マルチエンジン改造 × リアルタイムAI翻訳",
@@ -613,7 +613,7 @@
       window.__GEMIKAMI_RELEASE__ = release;
       renderReleaseInfo(release, document.documentElement.lang || "zh-CN");
     } catch {
-      // Keep static v0.2.6 fallback gracefully
+      // Keep static v0.2.7 fallback gracefully
     } finally {
       if (timer) window.clearTimeout(timer);
     }
