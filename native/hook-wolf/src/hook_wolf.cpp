@@ -26,6 +26,7 @@
 #include "aob_scanner.hpp"
 #include "okm_early_log.hpp"
 #include "okm_jp_locale.hpp"
+#include "wolf_save_path.hpp"
 
 namespace {
 
@@ -108,13 +109,7 @@ std::vector<WolfLockRule> g_locks;
 
 // Save redirection state (only active when saveRedirectDir is set in BootConfig)
 bool g_save_hooks_installed = false;
-std::wstring g_save_game_dir_lower;
-std::wstring g_save_game_dir_w;
-std::wstring g_save_orig_dir_w;
-std::wstring g_save_redirect_dir_w;
-std::wstring g_save_redirect_dir_lower;
-std::wstring g_save_redirect_vol_rel_lower;
-std::wstring g_save_orig_vol_rel_w;
+okm::wolf_path::SaveRedirectConfig g_save_cfg;
 std::string g_save_redirect_dir_utf8;
 
 // Translation state (DB replacement + WOLF Parse/StrDraw hooks + GDI font + window title)
@@ -1190,103 +1185,12 @@ GetFinalPathNameByHandleW_t g_orig_GetFinalPathNameByHandleW = nullptr;
 GetFinalPathNameByHandleA_t g_orig_GetFinalPathNameByHandleA = nullptr;
 GetFileInformationByHandleEx_t g_orig_GetFileInformationByHandleEx = nullptr;
 
-std::wstring normalize_lower_w(std::wstring s) {
-    for (auto& ch : s) {
-        if (ch == L'/') ch = L'\\';
-        else ch = static_cast<wchar_t>(std::towlower(ch));
-    }
-    return s;
+inline bool rewrite_save_path_w(LPCWSTR input, std::wstring& out, bool* matched_save_dir_root = nullptr) {
+    return okm::wolf_path::rewrite_save_path_w(g_save_cfg, input, out, matched_save_dir_root);
 }
 
-bool rewrite_save_path_w(LPCWSTR input, std::wstring& out, bool* matched_save_dir_root = nullptr) {
-    if (matched_save_dir_root) *matched_save_dir_root = false;
-    if (!input || !*input || g_save_redirect_dir_w.empty()) return false;
-    // Ultra-fast pre-filter: skip paths that cannot possibly contain "save"
-    bool has_save = false;
-    for (const wchar_t* p = input; p[0] && p[1] && p[2] && p[3]; ++p) {
-        if ((p[0] == L's' || p[0] == L'S') &&
-            (p[1] == L'a' || p[1] == L'A') &&
-            (p[2] == L'v' || p[2] == L'V') &&
-            (p[3] == L'e' || p[3] == L'E')) {
-            has_save = true;
-            break;
-        }
-    }
-    if (!has_save) return false;
-    std::wstring orig(input);
-    std::wstring low = normalize_lower_w(orig);
-
-    // Strip Win32 extended-length prefix if present
-    if (low.rfind(L"\\\\?\\", 0) == 0) {
-        low = low.substr(4);
-        orig = orig.substr(4);
-    }
-
-    std::wstring tail;
-    bool matched = false;
-    bool is_root = false;
-    if (low == L"save" || low == L".\\save" || low == L"save\\" || low == L".\\save\\") {
-        matched = true;
-        is_root = true;
-    } else if (low.rfind(L"save\\", 0) == 0) {
-        matched = true;
-        tail = orig.substr(4); // starts with '\' or '/'
-    } else if (low.rfind(L".\\save\\", 0) == 0) {
-        matched = true;
-        tail = orig.substr(6);
-    } else if (!g_save_game_dir_lower.empty()) {
-        std::wstring prefix = g_save_game_dir_lower + L"\\save";
-        if (low == prefix || low == prefix + L"\\") {
-            matched = true;
-            is_root = true;
-        } else if (low.rfind(prefix + L"\\", 0) == 0) {
-            matched = true;
-            tail = orig.substr(prefix.size());
-        }
-    }
-    if (!matched) return false;
-
-    for (auto& ch : tail) {
-        if (ch == L'/') ch = L'\\';
-    }
-    if (matched_save_dir_root) *matched_save_dir_root = is_root;
-    out = g_save_redirect_dir_w + tail;
-    return true;
-}
-
-bool unrewrite_save_path_w(const std::wstring& input, std::wstring& out) {
-    if (input.empty() || g_save_redirect_dir_lower.empty() || g_save_orig_dir_w.empty()) return false;
-
-    std::wstring prefix_orig;
-    std::wstring body_orig = input;
-    if (body_orig.rfind(L"\\\\?\\UNC\\", 0) == 0 || body_orig.rfind(L"\\\\?\\unc\\", 0) == 0) {
-        prefix_orig = body_orig.substr(0, 8);
-        body_orig = body_orig.substr(8);
-    } else if (body_orig.rfind(L"\\\\?\\", 0) == 0) {
-        prefix_orig = body_orig.substr(0, 4);
-        body_orig = body_orig.substr(4);
-    }
-
-    std::wstring body_low = normalize_lower_w(body_orig);
-    if (body_low == g_save_redirect_dir_lower) {
-        out = prefix_orig + g_save_orig_dir_w;
-        return true;
-    }
-    if (body_low.rfind(g_save_redirect_dir_lower + L"\\", 0) == 0) {
-        out = prefix_orig + g_save_orig_dir_w + body_orig.substr(g_save_redirect_dir_lower.size());
-        return true;
-    }
-    if (!g_save_redirect_vol_rel_lower.empty() && !g_save_orig_vol_rel_w.empty()) {
-        if (body_low == g_save_redirect_vol_rel_lower) {
-            out = prefix_orig + g_save_orig_vol_rel_w;
-            return true;
-        }
-        if (body_low.rfind(g_save_redirect_vol_rel_lower + L"\\", 0) == 0) {
-            out = prefix_orig + g_save_orig_vol_rel_w + body_orig.substr(g_save_redirect_vol_rel_lower.size());
-            return true;
-        }
-    }
-    return false;
+inline bool unrewrite_save_path_w(const std::wstring& input, std::wstring& out) {
+    return okm::wolf_path::unrewrite_save_path_w(g_save_cfg, input, out);
 }
 
 HANDLE WINAPI hook_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
@@ -1645,36 +1549,14 @@ BOOL WINAPI hook_GetFileInformationByHandleEx(HANDLE hFile, FILE_INFO_BY_HANDLE_
 bool install_save_redirect_hooks(const std::string& game_dir_utf8, const std::string& redirect_dir_utf8) {
     if (redirect_dir_utf8.empty()) return false;
     g_save_redirect_dir_utf8 = redirect_dir_utf8;
-    g_save_redirect_dir_w = utf8_to_wide(redirect_dir_utf8);
-    for (auto& ch : g_save_redirect_dir_w) {
-        if (ch == L'/') ch = L'\\';
-    }
-    while (!g_save_redirect_dir_w.empty() && g_save_redirect_dir_w.back() == L'\\') {
-        g_save_redirect_dir_w.pop_back();
-    }
-    g_save_redirect_dir_lower = normalize_lower_w(g_save_redirect_dir_w);
-
-    g_save_game_dir_w = utf8_to_wide(game_dir_utf8);
-    for (auto& ch : g_save_game_dir_w) {
-        if (ch == L'/') ch = L'\\';
-    }
-    while (!g_save_game_dir_w.empty() && g_save_game_dir_w.back() == L'\\') {
-        g_save_game_dir_w.pop_back();
-    }
-    g_save_game_dir_lower = normalize_lower_w(g_save_game_dir_w);
-    g_save_orig_dir_w = g_save_game_dir_w.empty() ? L"" : (g_save_game_dir_w + L"\\Save");
-
-    g_save_redirect_vol_rel_lower.clear();
-    if (g_save_redirect_dir_lower.size() >= 3 && g_save_redirect_dir_lower[1] == L':') {
-        g_save_redirect_vol_rel_lower = g_save_redirect_dir_lower.substr(2);
-    }
-    g_save_orig_vol_rel_w.clear();
-    if (g_save_orig_dir_w.size() >= 3 && g_save_orig_dir_w[1] == L':') {
-        g_save_orig_vol_rel_w = g_save_orig_dir_w.substr(2);
-    }
+    okm::wolf_path::init_save_redirect_config(
+        g_save_cfg,
+        utf8_to_wide(game_dir_utf8),
+        utf8_to_wide(redirect_dir_utf8)
+    );
 
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(g_save_redirect_dir_w), ec);
+    std::filesystem::create_directories(std::filesystem::path(g_save_cfg.redirect_dir_w), ec);
 
     MH_STATUS mh_st = MH_Initialize();
     if (mh_st != MH_OK && mh_st != MH_ERROR_ALREADY_INITIALIZED) {

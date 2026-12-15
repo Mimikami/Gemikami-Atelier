@@ -73,3 +73,17 @@ add_subdirectory(hook-wolf)
 add_subdirectory(hook-renpy)
 add_subdirectory(hook-krkr)
 add_subdirectory(hook-srpg)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(okm_native_tests
+        tests/okm_native_tests.cpp
+    )
+    target_include_directories(okm_native_tests PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/common"
+        "${CMAKE_CURRENT_SOURCE_DIR}/hook-wolf/src"
+        "${OKM_RUNTIME_INCLUDE_DIR}"
+    )
+    target_link_libraries(okm_native_tests PRIVATE psapi)
+    add_test(NAME okm_native_tests COMMAND okm_native_tests)
+endif()
