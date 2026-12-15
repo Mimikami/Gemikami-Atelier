@@ -7,9 +7,12 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cwchar>
 #include <cwctype>
 #include <deque>
 #include <filesystem>
@@ -106,7 +109,12 @@ std::vector<WolfLockRule> g_locks;
 // Save redirection state (only active when saveRedirectDir is set in BootConfig)
 bool g_save_hooks_installed = false;
 std::wstring g_save_game_dir_lower;
+std::wstring g_save_game_dir_w;
+std::wstring g_save_orig_dir_w;
 std::wstring g_save_redirect_dir_w;
+std::wstring g_save_redirect_dir_lower;
+std::wstring g_save_redirect_vol_rel_lower;
+std::wstring g_save_orig_vol_rel_w;
 std::string g_save_redirect_dir_utf8;
 
 // Translation state (DB replacement + WOLF Parse/StrDraw hooks + GDI font + window title)
@@ -1155,6 +1163,9 @@ using MoveFileExW_t = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, DWORD);
 using MoveFileExA_t = BOOL(WINAPI*)(LPCSTR, LPCSTR, DWORD);
 using CopyFileW_t = BOOL(WINAPI*)(LPCWSTR, LPCWSTR, BOOL);
 using CopyFileA_t = BOOL(WINAPI*)(LPCSTR, LPCSTR, BOOL);
+using GetFinalPathNameByHandleW_t = DWORD(WINAPI*)(HANDLE, LPWSTR, DWORD, DWORD);
+using GetFinalPathNameByHandleA_t = DWORD(WINAPI*)(HANDLE, LPSTR, DWORD, DWORD);
+using GetFileInformationByHandleEx_t = BOOL(WINAPI*)(HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD);
 
 CreateFileW_t g_orig_CreateFileW = nullptr;
 CreateFileA_t g_orig_CreateFileA = nullptr;
@@ -1175,6 +1186,9 @@ MoveFileExW_t g_orig_MoveFileExW = nullptr;
 MoveFileExA_t g_orig_MoveFileExA = nullptr;
 CopyFileW_t g_orig_CopyFileW = nullptr;
 CopyFileA_t g_orig_CopyFileA = nullptr;
+GetFinalPathNameByHandleW_t g_orig_GetFinalPathNameByHandleW = nullptr;
+GetFinalPathNameByHandleA_t g_orig_GetFinalPathNameByHandleA = nullptr;
+GetFileInformationByHandleEx_t g_orig_GetFileInformationByHandleEx = nullptr;
 
 std::wstring normalize_lower_w(std::wstring s) {
     for (auto& ch : s) {
@@ -1184,7 +1198,8 @@ std::wstring normalize_lower_w(std::wstring s) {
     return s;
 }
 
-bool rewrite_save_path_w(LPCWSTR input, std::wstring& out) {
+bool rewrite_save_path_w(LPCWSTR input, std::wstring& out, bool* matched_save_dir_root = nullptr) {
+    if (matched_save_dir_root) *matched_save_dir_root = false;
     if (!input || !*input || g_save_redirect_dir_w.empty()) return false;
     // Ultra-fast pre-filter: skip paths that cannot possibly contain "save"
     bool has_save = false;
@@ -1209,8 +1224,10 @@ bool rewrite_save_path_w(LPCWSTR input, std::wstring& out) {
 
     std::wstring tail;
     bool matched = false;
-    if (low == L"save" || low == L".\\save") {
+    bool is_root = false;
+    if (low == L"save" || low == L".\\save" || low == L"save\\" || low == L".\\save\\") {
         matched = true;
+        is_root = true;
     } else if (low.rfind(L"save\\", 0) == 0) {
         matched = true;
         tail = orig.substr(4); // starts with '\' or '/'
@@ -1219,8 +1236,9 @@ bool rewrite_save_path_w(LPCWSTR input, std::wstring& out) {
         tail = orig.substr(6);
     } else if (!g_save_game_dir_lower.empty()) {
         std::wstring prefix = g_save_game_dir_lower + L"\\save";
-        if (low == prefix) {
+        if (low == prefix || low == prefix + L"\\") {
             matched = true;
+            is_root = true;
         } else if (low.rfind(prefix + L"\\", 0) == 0) {
             matched = true;
             tail = orig.substr(prefix.size());
@@ -1231,8 +1249,44 @@ bool rewrite_save_path_w(LPCWSTR input, std::wstring& out) {
     for (auto& ch : tail) {
         if (ch == L'/') ch = L'\\';
     }
+    if (matched_save_dir_root) *matched_save_dir_root = is_root;
     out = g_save_redirect_dir_w + tail;
     return true;
+}
+
+bool unrewrite_save_path_w(const std::wstring& input, std::wstring& out) {
+    if (input.empty() || g_save_redirect_dir_lower.empty() || g_save_orig_dir_w.empty()) return false;
+
+    std::wstring prefix_orig;
+    std::wstring body_orig = input;
+    if (body_orig.rfind(L"\\\\?\\UNC\\", 0) == 0 || body_orig.rfind(L"\\\\?\\unc\\", 0) == 0) {
+        prefix_orig = body_orig.substr(0, 8);
+        body_orig = body_orig.substr(8);
+    } else if (body_orig.rfind(L"\\\\?\\", 0) == 0) {
+        prefix_orig = body_orig.substr(0, 4);
+        body_orig = body_orig.substr(4);
+    }
+
+    std::wstring body_low = normalize_lower_w(body_orig);
+    if (body_low == g_save_redirect_dir_lower) {
+        out = prefix_orig + g_save_orig_dir_w;
+        return true;
+    }
+    if (body_low.rfind(g_save_redirect_dir_lower + L"\\", 0) == 0) {
+        out = prefix_orig + g_save_orig_dir_w + body_orig.substr(g_save_redirect_dir_lower.size());
+        return true;
+    }
+    if (!g_save_redirect_vol_rel_lower.empty() && !g_save_orig_vol_rel_w.empty()) {
+        if (body_low == g_save_redirect_vol_rel_lower) {
+            out = prefix_orig + g_save_orig_vol_rel_w;
+            return true;
+        }
+        if (body_low.rfind(g_save_redirect_vol_rel_lower + L"\\", 0) == 0) {
+            out = prefix_orig + g_save_orig_vol_rel_w + body_orig.substr(g_save_redirect_vol_rel_lower.size());
+            return true;
+        }
+    }
+    return false;
 }
 
 HANDLE WINAPI hook_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
@@ -1296,9 +1350,15 @@ BOOL WINAPI hook_CreateDirectoryA(LPCSTR lpPathName, LPSECURITY_ATTRIBUTES lpSec
 HANDLE WINAPI hook_FindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFindFileData) {
     if (!tls_flag_is_set(g_tls_in_save)) {
         std::wstring redir;
-        if (rewrite_save_path_w(lpFileName, redir)) {
+        bool is_dir_root = false;
+        if (rewrite_save_path_w(lpFileName, redir, &is_dir_root)) {
             TlsGuard guard(g_tls_in_save);
-            return g_orig_FindFirstFileW(redir.c_str(), lpFindFileData);
+            HANDLE h = g_orig_FindFirstFileW(redir.c_str(), lpFindFileData);
+            if (is_dir_root && h != INVALID_HANDLE_VALUE && lpFindFileData) {
+                std::wcscpy(lpFindFileData->cFileName, L"Save");
+                lpFindFileData->cAlternateFileName[0] = L'\0';
+            }
+            return h;
         }
     }
     return g_orig_FindFirstFileW(lpFileName, lpFindFileData);
@@ -1308,10 +1368,16 @@ HANDLE WINAPI hook_FindFirstFileA(LPCSTR lpFileName, LPWIN32_FIND_DATAA lpFindFi
     if (!tls_flag_is_set(g_tls_in_save) && lpFileName) {
         std::wstring w = acp_to_wide(lpFileName);
         std::wstring redir;
-        if (rewrite_save_path_w(w.c_str(), redir)) {
+        bool is_dir_root = false;
+        if (rewrite_save_path_w(w.c_str(), redir, &is_dir_root)) {
             std::string redir_a = wide_to_acp(redir);
             TlsGuard guard(g_tls_in_save);
-            return g_orig_FindFirstFileA(redir_a.c_str(), lpFindFileData);
+            HANDLE h = g_orig_FindFirstFileA(redir_a.c_str(), lpFindFileData);
+            if (is_dir_root && h != INVALID_HANDLE_VALUE && lpFindFileData) {
+                std::strcpy(lpFindFileData->cFileName, "Save");
+                lpFindFileData->cAlternateFileName[0] = '\0';
+            }
+            return h;
         }
     }
     return g_orig_FindFirstFileA(lpFileName, lpFindFileData);
@@ -1344,10 +1410,18 @@ HANDLE WINAPI hook_FindFirstFileExW(LPCWSTR lpFileName, FINDEX_INFO_LEVELS fInfo
                                     FINDEX_SEARCH_OPS fSearchOp, LPVOID lpSearchFilter, DWORD dwAdditionalFlags) {
     if (!tls_flag_is_set(g_tls_in_save)) {
         std::wstring redir;
-        if (rewrite_save_path_w(lpFileName, redir)) {
+        bool is_dir_root = false;
+        if (rewrite_save_path_w(lpFileName, redir, &is_dir_root)) {
             TlsGuard guard(g_tls_in_save);
-            return g_orig_FindFirstFileExW(redir.c_str(), fInfoLevelId, lpFindFileData,
-                                           fSearchOp, lpSearchFilter, dwAdditionalFlags);
+            HANDLE h = g_orig_FindFirstFileExW(redir.c_str(), fInfoLevelId, lpFindFileData,
+                                             fSearchOp, lpSearchFilter, dwAdditionalFlags);
+            if (is_dir_root && h != INVALID_HANDLE_VALUE && lpFindFileData &&
+                (fInfoLevelId == FindExInfoStandard || fInfoLevelId == FindExInfoBasic)) {
+                auto* wfd = reinterpret_cast<LPWIN32_FIND_DATAW>(lpFindFileData);
+                std::wcscpy(wfd->cFileName, L"Save");
+                wfd->cAlternateFileName[0] = L'\0';
+            }
+            return h;
         }
     }
     return g_orig_FindFirstFileExW(lpFileName, fInfoLevelId, lpFindFileData,
@@ -1495,6 +1569,79 @@ BOOL WINAPI hook_CopyFileA(LPCSTR lpExistingFileName, LPCSTR lpNewFileName, BOOL
     return g_orig_CopyFileA(lpExistingFileName, lpNewFileName, bFailIfExists);
 }
 
+DWORD WINAPI hook_GetFinalPathNameByHandleW(HANDLE hFile, LPWSTR lpszFilePath, DWORD cchFilePath, DWORD dwFlags) {
+    if (!tls_flag_is_set(g_tls_in_save) && g_orig_GetFinalPathNameByHandleW) {
+        TlsGuard guard(g_tls_in_save);
+        std::wstring buf(512, L'\0');
+        DWORD n = g_orig_GetFinalPathNameByHandleW(hFile, buf.data(), static_cast<DWORD>(buf.size()), dwFlags);
+        if (n >= buf.size()) {
+            buf.resize(n + 1, L'\0');
+            n = g_orig_GetFinalPathNameByHandleW(hFile, buf.data(), static_cast<DWORD>(buf.size()), dwFlags);
+        }
+        if (n == 0) return 0;
+        buf.resize(n);
+        std::wstring mapped;
+        const std::wstring& result = unrewrite_save_path_w(buf, mapped) ? mapped : buf;
+        if (!lpszFilePath || cchFilePath < result.size() + 1) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return static_cast<DWORD>(result.size() + 1);
+        }
+        std::wmemcpy(lpszFilePath, result.data(), result.size());
+        lpszFilePath[result.size()] = L'\0';
+        return static_cast<DWORD>(result.size());
+    }
+    return g_orig_GetFinalPathNameByHandleW(hFile, lpszFilePath, cchFilePath, dwFlags);
+}
+
+DWORD WINAPI hook_GetFinalPathNameByHandleA(HANDLE hFile, LPSTR lpszFilePath, DWORD cchFilePath, DWORD dwFlags) {
+    if (!tls_flag_is_set(g_tls_in_save) && g_orig_GetFinalPathNameByHandleW) {
+        TlsGuard guard(g_tls_in_save);
+        std::wstring buf(512, L'\0');
+        DWORD n = g_orig_GetFinalPathNameByHandleW(hFile, buf.data(), static_cast<DWORD>(buf.size()), dwFlags);
+        if (n >= buf.size()) {
+            buf.resize(n + 1, L'\0');
+            n = g_orig_GetFinalPathNameByHandleW(hFile, buf.data(), static_cast<DWORD>(buf.size()), dwFlags);
+        }
+        if (n == 0) return 0;
+        buf.resize(n);
+        std::wstring mapped;
+        const std::wstring& wide_res = unrewrite_save_path_w(buf, mapped) ? mapped : buf;
+        std::string acp_res = wide_to_acp(wide_res);
+        if (!lpszFilePath || cchFilePath < acp_res.size() + 1) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return static_cast<DWORD>(acp_res.size() + 1);
+        }
+        std::memcpy(lpszFilePath, acp_res.data(), acp_res.size());
+        lpszFilePath[acp_res.size()] = '\0';
+        return static_cast<DWORD>(acp_res.size());
+    }
+    return g_orig_GetFinalPathNameByHandleA(hFile, lpszFilePath, cchFilePath, dwFlags);
+}
+
+BOOL WINAPI hook_GetFileInformationByHandleEx(HANDLE hFile, FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
+                                              LPVOID lpFileInformation, DWORD dwBufferSize) {
+    BOOL ok = g_orig_GetFileInformationByHandleEx(hFile, FileInformationClass, lpFileInformation, dwBufferSize);
+    if (ok && !tls_flag_is_set(g_tls_in_save) && FileInformationClass == FileNameInfo &&
+        lpFileInformation && dwBufferSize >= sizeof(FILE_NAME_INFO)) {
+        TlsGuard guard(g_tls_in_save);
+        auto* info = reinterpret_cast<FILE_NAME_INFO*>(lpFileInformation);
+        size_t max_chars = (dwBufferSize - offsetof(FILE_NAME_INFO, FileName)) / sizeof(wchar_t);
+        size_t actual_chars = info->FileNameLength / sizeof(wchar_t);
+        if (actual_chars > 0 && actual_chars <= max_chars) {
+            std::wstring actual(info->FileName, actual_chars);
+            std::wstring mapped;
+            if (unrewrite_save_path_w(actual, mapped) && mapped.size() <= max_chars) {
+                std::wmemcpy(info->FileName, mapped.data(), mapped.size());
+                info->FileNameLength = static_cast<DWORD>(mapped.size() * sizeof(wchar_t));
+                if (mapped.size() < max_chars) {
+                    info->FileName[mapped.size()] = L'\0';
+                }
+            }
+        }
+    }
+    return ok;
+}
+
 bool install_save_redirect_hooks(const std::string& game_dir_utf8, const std::string& redirect_dir_utf8) {
     if (redirect_dir_utf8.empty()) return false;
     g_save_redirect_dir_utf8 = redirect_dir_utf8;
@@ -1505,10 +1652,25 @@ bool install_save_redirect_hooks(const std::string& game_dir_utf8, const std::st
     while (!g_save_redirect_dir_w.empty() && g_save_redirect_dir_w.back() == L'\\') {
         g_save_redirect_dir_w.pop_back();
     }
+    g_save_redirect_dir_lower = normalize_lower_w(g_save_redirect_dir_w);
 
-    g_save_game_dir_lower = normalize_lower_w(utf8_to_wide(game_dir_utf8));
-    while (!g_save_game_dir_lower.empty() && g_save_game_dir_lower.back() == L'\\') {
-        g_save_game_dir_lower.pop_back();
+    g_save_game_dir_w = utf8_to_wide(game_dir_utf8);
+    for (auto& ch : g_save_game_dir_w) {
+        if (ch == L'/') ch = L'\\';
+    }
+    while (!g_save_game_dir_w.empty() && g_save_game_dir_w.back() == L'\\') {
+        g_save_game_dir_w.pop_back();
+    }
+    g_save_game_dir_lower = normalize_lower_w(g_save_game_dir_w);
+    g_save_orig_dir_w = g_save_game_dir_w.empty() ? L"" : (g_save_game_dir_w + L"\\Save");
+
+    g_save_redirect_vol_rel_lower.clear();
+    if (g_save_redirect_dir_lower.size() >= 3 && g_save_redirect_dir_lower[1] == L':') {
+        g_save_redirect_vol_rel_lower = g_save_redirect_dir_lower.substr(2);
+    }
+    g_save_orig_vol_rel_w.clear();
+    if (g_save_orig_dir_w.size() >= 3 && g_save_orig_dir_w[1] == L':') {
+        g_save_orig_vol_rel_w = g_save_orig_dir_w.substr(2);
     }
 
     std::error_code ec;
@@ -1518,14 +1680,18 @@ bool install_save_redirect_hooks(const std::string& game_dir_utf8, const std::st
     if (mh_st != MH_OK && mh_st != MH_ERROR_ALREADY_INITIALIZED) {
         return false;
     }
+    HMODULE kbase = GetModuleHandleW(L"KernelBase.dll");
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    if (!k32) return false;
+    if (!kbase && !k32) return false;
 
+    int hook_count = 0;
     auto hook_api = [&](const char* name, LPVOID detour, LPVOID* orig) {
-        FARPROC p = GetProcAddress(k32, name);
+        FARPROC p = kbase ? GetProcAddress(kbase, name) : nullptr;
+        if (!p && k32) p = GetProcAddress(k32, name);
         if (!p) return;
-        if (MH_CreateHook(reinterpret_cast<LPVOID>(p), detour, orig) == MH_OK) {
-            MH_EnableHook(reinterpret_cast<LPVOID>(p));
+        if (MH_CreateHook(reinterpret_cast<LPVOID>(p), detour, orig) == MH_OK &&
+            MH_EnableHook(reinterpret_cast<LPVOID>(p)) == MH_OK) {
+            ++hook_count;
         }
     };
 
@@ -1548,8 +1714,12 @@ bool install_save_redirect_hooks(const std::string& game_dir_utf8, const std::st
     hook_api("MoveFileExA", reinterpret_cast<LPVOID>(hook_MoveFileExA), reinterpret_cast<LPVOID*>(&g_orig_MoveFileExA));
     hook_api("CopyFileW", reinterpret_cast<LPVOID>(hook_CopyFileW), reinterpret_cast<LPVOID*>(&g_orig_CopyFileW));
     hook_api("CopyFileA", reinterpret_cast<LPVOID>(hook_CopyFileA), reinterpret_cast<LPVOID*>(&g_orig_CopyFileA));
-    g_save_hooks_installed = true;
-    return true;
+    hook_api("GetFinalPathNameByHandleW", reinterpret_cast<LPVOID>(hook_GetFinalPathNameByHandleW), reinterpret_cast<LPVOID*>(&g_orig_GetFinalPathNameByHandleW));
+    hook_api("GetFinalPathNameByHandleA", reinterpret_cast<LPVOID>(hook_GetFinalPathNameByHandleA), reinterpret_cast<LPVOID*>(&g_orig_GetFinalPathNameByHandleA));
+    hook_api("GetFileInformationByHandleEx", reinterpret_cast<LPVOID>(hook_GetFileInformationByHandleEx), reinterpret_cast<LPVOID*>(&g_orig_GetFileInformationByHandleEx));
+    okm::write_early_hook_log("wolf", "save redirect API hooks installed: " + std::to_string(hook_count) + "/22");
+    g_save_hooks_installed = (hook_count > 0);
+    return g_save_hooks_installed;
 }
 
 // ============================================================================
