@@ -102,6 +102,6 @@ cargo build -p okm-injector -p okm-proxy-dll -p okm-hook-rgss --release --target
 
 ## Icon Attribution & License
 
-- **App Icon Attribution**: Adapted from the dynamic Gemini character created by **ZipZipPipe** ([bilibili.com/opus/1233069202138464289](https://www.bilibili.com/opus/1233069202138464289)), used solely as the non-commercial open-source identifier of this project; all rights to the original artwork belong to **ZipZipPipe**.
+- **App Icon Attribution (Non-GPL Visual Asset)**: Adapted from the dynamic Gemini character created by **ZipZipPipe** ([bilibili.com/opus/1233069202138464289](https://www.bilibili.com/opus/1233069202138464289)), used solely as the non-commercial open-source identifier of this project. All rights to the original artwork belong to **ZipZipPipe**, and the icon asset is **excluded from the GPL-3.0 license grant**—please replace the application icon and character artwork if redistributing commercially or under GPL-only terms.
 - **Open-Source Dependencies**: [MinHook](https://github.com/TsudaKageyu/minhook) (BSD-2-Clause), [Tauri v2](https://tauri.app/) (MIT / Apache-2.0), [Vue 3](https://vuejs.org/) (MIT), [Lucide Icons](https://lucide.dev/) (ISC).
-- **License**: Released under **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** with a strictly **clean-room** implementation. See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute!
+- **License**: Source code is released under **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** as a clean-room implementation; any modified or derivative distributions must remain open-source under GPL-3.0. See [CONTRIBUTING.md](CONTRIBUTING.md) to contribute!

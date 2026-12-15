@@ -102,6 +102,6 @@ cargo build -p okm-injector -p okm-proxy-dll -p okm-hook-rgss --release --target
 
 ## 图标署名与开源协议
 
-- **应用图标声明**：应用图标形象改编自 **ZipZipPipe** 创作的动态 Gemini 形象（原出处：[bilibili.com/opus/1233069202138464289](https://www.bilibili.com/opus/1233069202138464289)），仅用于本开源项目的非商业软件标识，原形象版权归原作者所有。
+- **应用图标声明（非 GPL 视觉资产）**：应用图标形象改编自 **ZipZipPipe** 创作的动态 Gemini 形象（原出处：[bilibili.com/opus/1233069202138464289](https://www.bilibili.com/opus/1233069202138464289)），仅用于本开源项目的非商业软件标识，原形象版权归原作者所有，**不包含在 GPL-3.0 授权范围内**。若您基于本项目代码进行商业分发或以纯 GPL-3.0 协议重新分发，请自行替换应用图标及相关角色视觉素材。
 - **开源依赖**：[MinHook](https://github.com/TsudaKageyu/minhook)（BSD-2-Clause）、[Tauri v2](https://tauri.app/)（MIT / Apache-2.0）、[Vue 3](https://vuejs.org/)（MIT）、[Lucide Icons](https://lucide.dev/)（ISC）。
-- **开源协议**：本项目以 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 净室开源，严禁闭源二次分发或商业倒卖。欢迎阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 参与贡献！
+- **开源协议**：本项目源代码以 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)** 净室开源；任何基于本项目的修改或衍生分发均须遵循 GPL-3.0 协议并开放对应源代码。欢迎阅读 [CONTRIBUTING.md](CONTRIBUTING.md) 参与贡献！
