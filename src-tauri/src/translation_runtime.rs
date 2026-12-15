@@ -1439,3 +1439,54 @@ fn win_file_dialog(
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     Ok(Some(String::from_utf16_lossy(&buf[..end])))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_generation_increments_independently() {
+        let rt = TranslationRuntime::new();
+        assert_eq!(rt.current_project_generation("proj_a"), 0);
+        assert_eq!(rt.bump_project_generation("proj_a"), 1);
+        assert_eq!(rt.bump_project_generation("proj_a"), 2);
+        assert_eq!(rt.current_project_generation("proj_b"), 0);
+        assert_eq!(rt.bump_project_generation("proj_b"), 1);
+        assert_eq!(rt.current_project_generation("proj_a"), 2);
+    }
+
+    #[tokio::test]
+    async fn build_merged_dictionary_combines_extra_file_and_runtime_glossary() {
+        let rt = TranslationRuntime::new();
+        let mut global_map = HashMap::new();
+        global_map.insert("HP".to_string(), "生命值".to_string());
+        global_map.insert("Gold".to_string(), "金币(全局)".to_string());
+        rt.set_external_glossary(global_map);
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let glossary_path = std::env::temp_dir().join(format!(
+            "okm_test_glossary_{}_{}.json",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::write(&glossary_path, r#"{"Gold":"金币(游戏)","Potion":"药水"}"#).unwrap();
+
+        let merged = rt
+            .build_merged_dictionary(
+                "__nonexistent_unit_test_proj__",
+                "UnitTest",
+                glossary_path.to_str(),
+            )
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(&glossary_path);
+
+        assert_eq!(merged.get("HP").map(String::as_str), Some("生命值"));
+        assert_eq!(merged.get("Potion").map(String::as_str), Some("药水"));
+        // Runtime external_glossary overrides extra_glossary_path on key collision
+        assert_eq!(merged.get("Gold").map(String::as_str), Some("金币(全局)"));
+    }
+}

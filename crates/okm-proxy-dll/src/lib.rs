@@ -380,3 +380,29 @@ pub unsafe extern "system" fn VerInstallFileW(
     }
     0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_wide_null_encodes_utf16_with_nul() {
+        let wide = to_wide_null("C:\\Games\\藍華\\version.dll");
+        assert_eq!(wide.last().copied(), Some(0));
+        let decoded = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+        assert_eq!(decoded, "C:\\Games\\藍華\\version.dll");
+    }
+
+    #[test]
+    fn proxy_manifest_lite_parses_camel_case() {
+        let parsed: ProxyManifestLite =
+            serde_json::from_str(r#"{"hookDllPath":"C:\\hooks\\okm_mvmz_hook.dll"}"#).unwrap();
+        assert_eq!(parsed.hook_dll_path, "C:\\hooks\\okm_mvmz_hook.dll");
+        assert!(serde_json::from_str::<ProxyManifestLite>("{}").is_err());
+    }
+
+    #[test]
+    fn okm_proxy_marker_returns_expected_magic() {
+        assert_eq!(okm_proxy_marker(), 0x4F4B_4D50);
+    }
+}

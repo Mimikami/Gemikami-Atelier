@@ -1076,3 +1076,72 @@ pub async fn attach_running_process(
         message: format!("Attached to PID {pid}"),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_assets() -> AssetPaths {
+        AssetPaths {
+            injector_x86: Some(PathBuf::from("okm-injector-x86.exe")),
+            proxy_dll_x64: Some(PathBuf::from("okm_proxy_dll.dll")),
+            proxy_dll_x86: Some(PathBuf::from("okm_proxy_dll_x86.dll")),
+            mvmz_hook_x64: Some(PathBuf::from("okm_mvmz_hook.dll")),
+            mvmz_hook_x86: Some(PathBuf::from("okm_mvmz_hook_x86.dll")),
+            rgss_hook_x64: Some(PathBuf::from("okm_hook_rgss.dll")),
+            rgss_hook_x86: Some(PathBuf::from("okm_hook_rgss_x86.dll")),
+            wolf_hook_x64: Some(PathBuf::from("okm_wolf_hook.dll")),
+            wolf_hook_x86: Some(PathBuf::from("okm_wolf_hook_x86.dll")),
+            renpy_hook_x64: Some(PathBuf::from("okm_renpy_hook.dll")),
+            renpy_hook_x86: Some(PathBuf::from("okm_renpy_hook_x86.dll")),
+            krkr_hook_x64: Some(PathBuf::from("okm_krkr_hook.dll")),
+            krkr_hook_x86: Some(PathBuf::from("okm_krkr_hook_x86.dll")),
+            srpg_hook_x64: Some(PathBuf::from("okm_srpg_hook.dll")),
+            srpg_hook_x86: Some(PathBuf::from("okm_srpg_hook_x86.dll")),
+            mvmz_agent_js: None,
+            tyrano_agent_js: None,
+            renpy_agent_py: None,
+            krkr_agent_tjs: None,
+            srpg_agent_js: None,
+            wolf_signatures_dir: None,
+        }
+    }
+
+    #[test]
+    fn asset_paths_select_correct_arch_hooks_and_proxy() {
+        let a = sample_assets();
+        assert_eq!(a.hook_for_engine(EngineId::RmMvmz, true), Some(&PathBuf::from("okm_mvmz_hook.dll")));
+        assert_eq!(a.hook_for_engine(EngineId::TyranoWebshell, false), Some(&PathBuf::from("okm_mvmz_hook_x86.dll")));
+        assert_eq!(a.hook_for_engine(EngineId::RmRgss, true), Some(&PathBuf::from("okm_hook_rgss.dll")));
+        assert_eq!(a.hook_for_engine(EngineId::WolfRpg, false), Some(&PathBuf::from("okm_wolf_hook_x86.dll")));
+        assert_eq!(a.hook_for_engine(EngineId::Renpy, true), Some(&PathBuf::from("okm_renpy_hook.dll")));
+        assert_eq!(a.hook_for_engine(EngineId::Krkr, false), Some(&PathBuf::from("okm_krkr_hook_x86.dll")));
+        assert_eq!(a.hook_for_engine(EngineId::SrpgStudio, true), Some(&PathBuf::from("okm_srpg_hook.dll")));
+        assert_eq!(a.hook_for_engine(EngineId::Unity, true), None);
+
+        assert_eq!(a.proxy_dll(true), Some(&PathBuf::from("okm_proxy_dll.dll")));
+        assert_eq!(a.proxy_dll(false), Some(&PathBuf::from("okm_proxy_dll_x86.dll")));
+    }
+
+    #[test]
+    fn write_temp_boot_file_roundtrips_boot_config() {
+        let cfg = BootConfig {
+            pipe_name: r"\\.\pipe\okm.test.123".to_string(),
+            ws_url: Some("ws://127.0.0.1:9000?token=abc".to_string()),
+            auth_nonce: "nonce123".to_string(),
+            engine_id: EngineId::WolfRpg,
+            game_dir: Some(r"D:\Games\Test".to_string()),
+            runtime_dir: None,
+            cdp_port: Some(9222),
+            save_redirect_dir: Some(r"D:\Games\Test\Save_Gemikami".to_string()),
+            jp_locale: true,
+        };
+        let path = write_temp_boot_file(&cfg).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let decoded: BootConfig = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.pipe_name, cfg.pipe_name);
+        assert_eq!(decoded.save_redirect_dir, cfg.save_redirect_dir);
+        assert!(decoded.jp_locale);
+    }
+}
