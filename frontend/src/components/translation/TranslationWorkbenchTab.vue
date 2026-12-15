@@ -886,7 +886,7 @@ async function handlePushToRunningGame() {
             <option value="auto">{{ t("translation.formatAuto") }}</option>
             <option value="manual-trans-json">ManualTransFile.json (MTool)</option>
             <option value="csv">CSV (UTF-8)</option>
-            <option value="txt-lines">TXT (逐行 / TSV)</option>
+            <option value="txt-lines">{{ t("translation.formatTxtLinesTsv") }}</option>
             <option value="txt-bilingual">TXT (===ORIG===/===TRANS===)</option>
             <option value="project-json">Project JSON</option>
           </select>
@@ -942,9 +942,9 @@ async function handlePushToRunningGame() {
         <select v-model="exportFormat" class="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-white">
           <option value="manual-trans-json">ManualTransFile.json (MTool)</option>
           <option value="csv">CSV (UTF-8 BOM, Excel)</option>
-          <option value="txt-lines">TXT (逐行文本)</option>
-          <option value="txt-bilingual">TXT (===ORIG===/===TRANS=== 对照)</option>
-          <option value="project-json">Project JSON (完整工程)</option>
+          <option value="txt-lines">{{ t("translation.formatTxtLines") }}</option>
+          <option value="txt-bilingual">{{ t("translation.formatTxtBilingual") }}</option>
+          <option value="project-json">{{ t("translation.formatProjectJsonFull") }}</option>
         </select>
         <label class="inline-flex items-center gap-2 text-slate-300">
           <input v-model="exportOnlyTranslated" type="checkbox" class="accent-indigo-500" />

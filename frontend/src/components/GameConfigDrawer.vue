@@ -178,29 +178,29 @@ async function handleSave() {
         <!-- Japanese Locale Compatibility -->
         <div>
           <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
-            日区语言 / Shift-JIS 兼容模式
+            {{ t("library.localeModeLabel") }}
           </label>
           <select
             v-model="draft.localeMode"
             class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-indigo-500"
           >
-            <option value="auto">智能自动识别（检测到日文游戏自动启用 CP932 / ja-JP，推荐）</option>
-            <option value="force_ja">强制日区兼容（内置 CP932 转区 + --lang=ja）</option>
-            <option value="off">关闭日区兼容</option>
+            <option value="auto">{{ t("library.localeModeAuto") }}</option>
+            <option value="force_ja">{{ t("library.localeModeForceJa") }}</option>
+            <option value="off">{{ t("library.localeModeOff") }}</option>
           </select>
         </div>
 
-        <!-- Official WOLF Runtime Mode -->
+        <!-- WOLF RPG Launch Mode -->
         <div v-if="game.detectedEngine === 'wolf-rpg' || draft.engineOverride === 'wolf-rpg'">
           <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
-            WOLF RPG 运行模式
+            {{ t("library.wolfModeLabel") }}
           </label>
           <select
             v-model="draft.wolfRuntimeVersion"
             class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-indigo-500"
           >
-            <option :value="null">默认：直连原版 exe（使用游戏原版 Save/ 存档，零兼容性问题，推荐）</option>
-            <option value="isolated_save">可选：存档隔离至 Save_Gemikami（首次自动从 Save/ 复制初始存档）</option>
+            <option :value="null">{{ t("library.wolfModeDefault") }}</option>
+            <option value="isolated_save">{{ t("library.wolfModeIsolatedSave") }}</option>
           </select>
         </div>
 
