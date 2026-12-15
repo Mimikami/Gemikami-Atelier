@@ -484,9 +484,8 @@ pub async fn launch_game_entry(
         }
     }
 
-    let mut launch_exe_path = PathBuf::from(&game.exe_path);
-    let mut launch_is_64_bit = game.is_64_bit;
-    let mut cleanup_temp_exe: Option<PathBuf> = None;
+    let launch_exe_path = PathBuf::from(&game.exe_path);
+    let launch_is_64_bit = game.is_64_bit;
 
     if engine_id == EngineId::WolfRpg {
         let use_isolated_save =
@@ -614,9 +613,6 @@ pub async fn launch_game_entry(
                 let pid = child.id();
                 std::thread::spawn(move || {
                     let _ = child.wait();
-                    if let Some(p) = cleanup_temp_exe {
-                        let _ = std::fs::remove_file(p);
-                    }
                 });
                 let wait_ticks = 5;
                 let wait_secs = "2.5s";
