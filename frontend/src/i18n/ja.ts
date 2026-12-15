@@ -252,6 +252,10 @@ export default {
     startDemoMz: "MZ デモ開始",
     startDemoWolf: "WOLF デモ開始",
     disconnect: "切断",
+    prevPage: "前へ",
+    nextPage: "次へ",
+    perPage: "件/頁",
+    pageInfo: "{page} / {totalPages} ページ · 全 {total} 件",
   },
   settings: {
     title: "設定・IPC セルフテスト",

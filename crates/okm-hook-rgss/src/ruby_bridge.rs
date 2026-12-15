@@ -1323,7 +1323,9 @@ module OkmRgss
         end
         entries << {{ 'id' => i, 'name' => nm, 'value' => sv }}
       end
-      return to_json({{ 'total' => entries.length, 'entries' => entries[0, 200] }})
+      off = [(p['offset'] || 1).to_i - 1, 0].max
+      lim = [(p['limit'] || 200).to_i, 1].max
+      return to_json({{ 'total' => entries.length, 'entries' => entries[off, lim] || [] }})
     when 'switches.set'
       $game_switches[p['id'].to_i] = !!p['value'] if $game_switches
       return to_json({{ 'ok' => true }})
@@ -1344,7 +1346,9 @@ module OkmRgss
         next if !q.empty? && !nm.downcase.include?(q) && !i.to_s.include?(q) && !vv_norm.to_s.downcase.include?(q)
         entries << {{ 'id' => i, 'name' => nm, 'value' => vv_norm }}
       end
-      return to_json({{ 'total' => entries.length, 'entries' => entries[0, 200] }})
+      off = [(p['offset'] || 1).to_i - 1, 0].max
+      lim = [(p['limit'] || 200).to_i, 1].max
+      return to_json({{ 'total' => entries.length, 'entries' => entries[off, lim] || [] }})
     when 'variables.set'
       if $game_variables
         raw_v = p['value']

@@ -2028,7 +2028,7 @@
           pushSwitch(si);
         }
       }
-      var swStart = swIds ? 0 : Math.max(0, swOff - 1);
+      var swStart = Math.max(0, swOff - 1);
       return { total: swEntries.length, entries: swEntries.slice(swStart, swStart + swLim) };
     }
     if (method === "switches.set") {
@@ -2079,7 +2079,7 @@
           pushVar(vi);
         }
       }
-      var vStart = vIds ? 0 : Math.max(0, vOff - 1);
+      var vStart = Math.max(0, vOff - 1);
       return { total: vEntries.length, entries: vEntries.slice(vStart, vStart + vLim) };
     }
     if (method === "variables.set") {

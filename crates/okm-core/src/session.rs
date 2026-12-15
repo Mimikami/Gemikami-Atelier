@@ -634,7 +634,11 @@ impl SessionManager {
                             })
                             .map(|(id, name, v)| json!({ "id": id, "name": name, "value": v }))
                             .collect();
-                        JsonRpcResponse::ok(req.id, json!({ "total": entries.len(), "entries": entries }))
+                        let total = entries.len();
+                        let off = (req.params["offset"].as_u64().unwrap_or(1).max(1) - 1) as usize;
+                        let lim = req.params["limit"].as_u64().unwrap_or(200).max(1) as usize;
+                        let page: Vec<Value> = entries.into_iter().skip(off).take(lim).collect();
+                        JsonRpcResponse::ok(req.id, json!({ "total": total, "entries": page }))
                     }
                     "switches.set" => {
                         let id = req.params["id"].as_u64().unwrap_or(0) as u32;
@@ -680,7 +684,11 @@ impl SessionManager {
                             })
                             .map(|(id, name, v)| json!({ "id": id, "name": name, "value": v }))
                             .collect();
-                        JsonRpcResponse::ok(req.id, json!({ "total": entries.len(), "entries": entries }))
+                        let total = entries.len();
+                        let off = (req.params["offset"].as_u64().unwrap_or(1).max(1) - 1) as usize;
+                        let lim = req.params["limit"].as_u64().unwrap_or(200).max(1) as usize;
+                        let page: Vec<Value> = entries.into_iter().skip(off).take(lim).collect();
+                        JsonRpcResponse::ok(req.id, json!({ "total": total, "entries": page }))
                     }
                     "variables.set" => {
                         let id = req.params["id"].as_u64().unwrap_or(0) as u32;

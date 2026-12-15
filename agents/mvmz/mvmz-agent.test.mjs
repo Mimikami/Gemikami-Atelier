@@ -242,6 +242,16 @@ async function runTest() {
       assert.equal(varByQuery.result.entries.length, 1);
       assert.equal(varByQuery.result.entries[0].id, 1);
 
+      const varPage2 = await rpc(63, "variables.list", { offset: 2, limit: 1 });
+      assert.equal(varPage2.result.total, 2);
+      assert.equal(varPage2.result.entries.length, 1);
+      assert.equal(varPage2.result.entries[0].id, 2);
+
+      const swPage2 = await rpc(64, "switches.list", { offset: 2, limit: 1 });
+      assert.equal(swPage2.result.total, 2);
+      assert.equal(swPage2.result.entries.length, 1);
+      assert.equal(swPage2.result.entries[0].id, 2);
+
       await rpc(7, "lock.set", {
         rule: { id: "lock-hp", targetKind: "actorStat", targetPath: { actorId: 1, stat: "hp" }, mode: "min", value: 500, enabled: true },
       });

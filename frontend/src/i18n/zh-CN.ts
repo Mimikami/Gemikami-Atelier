@@ -252,6 +252,10 @@ export default {
     startDemoMz: "启动 MZ 演示会话",
     startDemoWolf: "启动 WOLF 演示会话",
     disconnect: "断开会话",
+    prevPage: "上一页",
+    nextPage: "下一页",
+    perPage: "页",
+    pageInfo: "第 {page} / {totalPages} 页 · 共 {total} 项",
   },
   settings: {
     title: "设置与 IPC 自检",

@@ -252,6 +252,10 @@ export default {
     startDemoMz: "Start MZ Demo",
     startDemoWolf: "Start WOLF Demo",
     disconnect: "Disconnect",
+    prevPage: "Prev",
+    nextPage: "Next",
+    perPage: "page",
+    pageInfo: "Page {page} / {totalPages} · {total} items",
   },
   settings: {
     title: "Settings & IPC Self-Test",

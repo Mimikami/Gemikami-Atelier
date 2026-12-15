@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { Lock, RefreshCw, RotateCcw, Search, Save, FolderDown } from "lucide-vue-next";
 import { loadLockPreset, rpcCall, saveLockPreset, type LockRule } from "../../api/tauri";
@@ -21,6 +21,9 @@ const prevValues = ref<Record<number, number>>({});
 const rows = ref<RowEntry[]>([]);
 const selfRows = ref<SelfSwitchEntry[]>([]);
 const totalMatched = ref(0);
+const page = ref(1);
+const pageSize = ref(200);
+const totalPages = computed(() => Math.max(1, Math.ceil(totalMatched.value / pageSize.value)));
 const activeLockIds = ref<Set<string>>(new Set());
 const actionError = ref<string | null>(null);
 const presetNotice = ref<string | null>(null);
@@ -38,19 +41,30 @@ async function refreshLocks() {
 async function load() {
   actionError.value = null;
   try {
+    const offset = (page.value - 1) * pageSize.value + 1;
     if (tab.value === "switches") {
-      const params: Record<string, unknown> = { offset: 1, limit: 200, query: query.value };
+      const params: Record<string, unknown> = { offset, limit: pageSize.value, query: query.value };
       if (switchFilter.value === "on") params.valueFilter = true;
       else if (switchFilter.value === "off") params.valueFilter = false;
       const res = await rpcCall<{ total: number; entries: RowEntry[] }>(props.sessionId, "switches.list", params);
-      rows.value = res.entries;
       totalMatched.value = res.total;
+      const maxPage = Math.max(1, Math.ceil(res.total / pageSize.value));
+      if (page.value > maxPage) {
+        page.value = maxPage;
+        return await load();
+      }
+      rows.value = res.entries;
     } else if (tab.value === "variables") {
-      const params: Record<string, unknown> = { offset: 1, limit: 200, query: query.value };
+      const params: Record<string, unknown> = { offset, limit: pageSize.value, query: query.value };
       if (scanCandidates.value !== null) params.ids = scanCandidates.value;
       const res = await rpcCall<{ total: number; entries: RowEntry[] }>(props.sessionId, "variables.list", params);
-      rows.value = res.entries;
       totalMatched.value = res.total;
+      const maxPage = Math.max(1, Math.ceil(res.total / pageSize.value));
+      if (page.value > maxPage) {
+        page.value = maxPage;
+        return await load();
+      }
+      rows.value = res.entries;
     } else {
       const res = await rpcCall<{ mapId: number; entries: SelfSwitchEntry[] }>(props.sessionId, "selfSwitches.list", { mapId: 0 });
       const q = query.value.toLowerCase();
@@ -68,9 +82,17 @@ async function load() {
 onMounted(() => {
   void load();
 });
-watch([tab, query, switchFilter], () => {
+watch([tab, query, switchFilter, pageSize], () => {
+  page.value = 1;
   void load();
 });
+
+function changePage(next: number) {
+  const clamped = Math.min(totalPages.value, Math.max(1, next));
+  if (clamped === page.value) return;
+  page.value = clamped;
+  void load();
+}
 
 async function firstScan() {
   const vq = valueQuery.value.trim();
@@ -347,6 +369,41 @@ async function loadLocksFromPreset() {
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <div
+      v-if="tab !== 'selfSwitches' && totalMatched > 0"
+      class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400"
+    >
+      <div class="flex items-center gap-2">
+        <span>{{ t("workspace.pageInfo", { page, totalPages, total: totalMatched }) }}</span>
+        <select
+          v-model.number="pageSize"
+          class="rounded border border-slate-800 bg-slate-950 px-2 py-0.5 text-slate-200 outline-none focus:border-indigo-500"
+        >
+          <option :value="100">100 / {{ t("workspace.perPage") }}</option>
+          <option :value="200">200 / {{ t("workspace.perPage") }}</option>
+          <option :value="500">500 / {{ t("workspace.perPage") }}</option>
+        </select>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <button
+          type="button"
+          :disabled="page <= 1"
+          class="rounded border border-slate-800 bg-slate-900 px-2.5 py-1 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+          @click="changePage(page - 1)"
+        >
+          {{ t("workspace.prevPage") }}
+        </button>
+        <button
+          type="button"
+          :disabled="page >= totalPages"
+          class="rounded border border-slate-800 bg-slate-900 px-2.5 py-1 text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+          @click="changePage(page + 1)"
+        >
+          {{ t("workspace.nextPage") }}
+        </button>
+      </div>
     </div>
   </div>
 </template>
