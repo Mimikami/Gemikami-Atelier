@@ -337,6 +337,7 @@ export default {
       lockCountTitle: "锁定数量",
       description: "描述",
       noDescription: "（无描述）",
+      clampedNotice: "游戏限制了本次修改：请求设为 {requested}，实际生效 {actual}。",
     },
     commonEvents: {
       searchPlaceholder: "搜索公共事件 ID 或名称...",

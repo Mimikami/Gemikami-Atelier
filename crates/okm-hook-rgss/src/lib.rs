@@ -856,4 +856,19 @@ mod tests {
             "为了国家而与国王"
         );
     }
+
+    #[test]
+    fn ruby_bridge_renders_set_item_count_for_all_variants() {
+        for variant in [
+            RgssVariant::Xp,
+            RgssVariant::Vx,
+            RgssVariant::VxAce,
+            RgssVariant::MkxpZ,
+        ] {
+            let script = ruby_bridge::build_bootstrap_script(variant, "C:\\okm_hook_rgss.dll");
+            assert!(script.contains("def self.set_item_count"));
+            assert!(script.contains("item_container"));
+            assert!(script.contains("fallbackUsed"));
+        }
+    }
 }

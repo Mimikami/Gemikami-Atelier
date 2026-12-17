@@ -395,6 +395,87 @@
     return globalScope.$dataItems || [];
   }
 
+  function setItemCountExact(kind, itemObj, targetCount) {
+    var party = globalScope.$gameParty;
+    var target = Math.max(0, Math.round(Number(targetCount) || 0));
+    if (!party || !itemObj || typeof party.numItems !== "function") {
+      return { count: 0, requested: target, clamped: target !== 0, fallbackUsed: false };
+    }
+    var cur = party.numItems(itemObj);
+    if (cur === target) {
+      return { count: cur, requested: target, clamped: false, fallbackUsed: false };
+    }
+    var fallbackUsed = false;
+    // Tier 1: standard gainItem (preserves plugin hooks & independent items)
+    if (typeof party.gainItem === "function") {
+      try {
+        party.gainItem(itemObj, target - cur, false);
+      } catch (_) {}
+    }
+    var after = party.numItems(itemObj);
+
+    // Tier 2: direct container write fallback when gainItem rejects bulk deltas or clamps at maxItems
+    if (after !== target) {
+      var isIndependent = Boolean(
+        globalScope.DataManager &&
+          typeof globalScope.DataManager.isIndependent === "function" &&
+          globalScope.DataManager.isIndependent(itemObj)
+      );
+      if (!isIndependent) {
+        var container = null;
+        if (typeof party.itemContainer === "function") {
+          try {
+            container = party.itemContainer(itemObj);
+          } catch (_) {
+            container = null;
+          }
+        }
+        if (!container || typeof container !== "object") {
+          container = kind === "weapon" ? party._weapons : (kind === "armor" ? party._armors : party._items);
+        }
+        if (container && typeof container === "object") {
+          if (target <= 0) {
+            delete container[itemObj.id];
+          } else {
+            container[itemObj.id] = target;
+          }
+          if (globalScope.$gameMap && typeof globalScope.$gameMap.requestRefresh === "function") {
+            try {
+              globalScope.$gameMap.requestRefresh();
+            } catch (_) {}
+          }
+          fallbackUsed = true;
+          after = party.numItems(itemObj);
+        }
+      }
+    }
+
+    // Tier 3: step-by-step +/-1 fallback for custom storage or independent items rejecting bulk deltas
+    if (after !== target && typeof party.gainItem === "function") {
+      var step = target > after ? 1 : -1;
+      var maxSteps = Math.min(Math.abs(target - after), 200);
+      for (var s = 0; s < maxSteps; s++) {
+        var prev = after;
+        try {
+          party.gainItem(itemObj, step, false);
+        } catch (_) {
+          break;
+        }
+        after = party.numItems(itemObj);
+        if (after === prev) break;
+        fallbackUsed = true;
+        if (after === target) break;
+      }
+    }
+
+    return {
+      count: after,
+      requested: target,
+      clamped: after !== target,
+      fallbackUsed: fallbackUsed,
+    };
+  }
+
   function applyFrameLocks() {
     if (globalScope.$gameParty) {
       for (var i = 0; i < locks.length; i++) {
@@ -429,8 +510,7 @@
           }
         } else if (
           (rule.targetKind === "item" || rule.targetKind === "weapon" || rule.targetKind === "armor") &&
-          globalScope.$gameParty.numItems &&
-          globalScope.$gameParty.gainItem
+          globalScope.$gameParty.numItems
         ) {
           var pool = getDataPool(rule.targetKind);
           var itemObj = pool[Number(p.id)];
@@ -438,7 +518,7 @@
             var curCnt = globalScope.$gameParty.numItems(itemObj);
             var nxtCnt = Math.max(0, Math.round(clampValue(curCnt, rule)));
             if (nxtCnt !== curCnt) {
-              globalScope.$gameParty.gainItem(itemObj, nxtCnt - curCnt, false);
+              setItemCountExact(rule.targetKind, itemObj, nxtCnt);
             }
           }
         }
@@ -1887,23 +1967,30 @@
     }
     if (method === "inventory.set") {
       if (!globalScope.$gameParty) throw { code: -32002, message: "Game save not loaded yet (on title screen)" };
-      var poolS = getDataPool(params.kind || "item");
+      var kindS = params.kind || "item";
+      var poolS = getDataPool(kindS);
       var itemS = poolS[Number(params.id)];
       if (!itemS) throw { code: -32004, message: "invalid item id" };
-      var curCount = globalScope.$gameParty.numItems(itemS);
-      var targetCount = Math.max(0, Number(params.count) || 0);
-      globalScope.$gameParty.gainItem(itemS, targetCount - curCount, false);
-      return { ok: true };
+      var targetCount = Math.max(0, Math.round(Number(params.count) || 0));
+      var setRes = setItemCountExact(kindS, itemS, targetCount);
+      return {
+        ok: true,
+        count: setRes.count,
+        requested: setRes.requested,
+        clamped: setRes.clamped,
+        fallbackUsed: setRes.fallbackUsed,
+      };
     }
     if (method === "inventory.unlockAll") {
       if (!globalScope.$gameParty) throw { code: -32002, message: "Game save not loaded yet (on title screen)" };
-      var poolU = getDataPool(params.kind || "item");
+      var kindU = params.kind || "item";
+      var poolU = getDataPool(kindU);
       var cU = Math.max(1, Number(params.count) || 99);
       for (var j = 1; j < poolU.length; j++) {
         var itU = poolU[j];
         if (!itU || !itU.name) continue;
         var curU = globalScope.$gameParty.numItems(itU);
-        if (curU < cU) globalScope.$gameParty.gainItem(itU, cU - curU, false);
+        if (curU < cU) setItemCountExact(kindU, itU, cU);
       }
       return { ok: true };
     }

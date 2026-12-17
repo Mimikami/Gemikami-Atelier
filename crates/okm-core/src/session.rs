@@ -564,11 +564,18 @@ impl SessionManager {
                     }
                     "inventory.set" => {
                         let id = req.params["id"].as_u64().unwrap_or(0) as u32;
-                        let count = req.params["count"].as_i64().unwrap_or(0) as i32;
+                        let count = req.params["count"].as_i64().unwrap_or(0).max(0) as i32;
+                        let mut actual = 0;
                         if let Some(it) = items.iter_mut().find(|x| x.0 == id) {
                             it.3 = count;
+                            actual = it.3;
                         }
-                        JsonRpcResponse::ok(req.id, json!({ "ok": true }))
+                        JsonRpcResponse::ok(req.id, json!({
+                            "ok": true,
+                            "count": actual,
+                            "requested": count,
+                            "clamped": actual != count
+                        }))
                     }
                     "inventory.unlockAll" => {
                         let count = req.params["count"].as_i64().unwrap_or(99) as i32;

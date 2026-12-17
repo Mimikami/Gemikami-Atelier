@@ -14,6 +14,7 @@ const entries = ref<InventoryEntry[]>([]);
 const selectedId = ref<number | null>(null);
 const draftCount = ref(0);
 const activeLockIds = ref<Set<string>>(new Set());
+const notice = ref<string | null>(null);
 
 const selected = computed(() => entries.value.find((e) => e.id === selectedId.value) ?? null);
 
@@ -45,6 +46,7 @@ async function load() {
 function selectEntry(it: InventoryEntry) {
   selectedId.value = it.id;
   draftCount.value = it.count;
+  notice.value = null;
 }
 
 onMounted(() => {
@@ -52,13 +54,24 @@ onMounted(() => {
 });
 watch([kind, ownedOnly, query], () => {
   selectedId.value = null;
+  notice.value = null;
   void load();
 });
 
 async function setCount(id: number, count: number) {
   const safe = Math.max(0, Math.round(Number(count) || 0));
-  await rpcCall(props.sessionId, "inventory.set", { kind: kind.value, id, count: safe });
+  const res = await rpcCall<{ ok?: boolean; count?: number; requested?: number; clamped?: boolean }>(
+    props.sessionId,
+    "inventory.set",
+    { kind: kind.value, id, count: safe }
+  );
   await load();
+  const actual = typeof res?.count === "number" ? res.count : selected.value?.count;
+  if (res?.clamped || (typeof actual === "number" && actual !== safe)) {
+    notice.value = t("workspace.inventory.clampedNotice", { requested: safe, actual: actual ?? 0 });
+  } else {
+    notice.value = null;
+  }
 }
 
 async function unlockAll() {
@@ -169,8 +182,10 @@ async function toggleLockItem(it: InventoryEntry) {
               {{ t("workspace.apply") }}
             </button>
             <button type="button" class="rounded bg-slate-800 px-2 py-1.5 text-slate-200 hover:bg-slate-700" @click="setCount(selected.id, selected.count - 100)">-100</button>
+            <button type="button" class="rounded bg-slate-800 px-2 py-1.5 text-slate-200 hover:bg-slate-700" @click="setCount(selected.id, selected.count - 10)">-10</button>
             <button type="button" class="rounded bg-slate-800 px-2 py-1.5 text-slate-200 hover:bg-slate-700" @click="setCount(selected.id, selected.count - 1)">-1</button>
             <button type="button" class="rounded bg-slate-800 px-2 py-1.5 text-slate-200 hover:bg-slate-700" @click="setCount(selected.id, selected.count + 1)">+1</button>
+            <button type="button" class="rounded bg-slate-800 px-2 py-1.5 text-slate-200 hover:bg-slate-700" @click="setCount(selected.id, selected.count + 10)">+10</button>
             <button type="button" class="rounded bg-slate-800 px-2 py-1.5 text-slate-200 hover:bg-slate-700" @click="setCount(selected.id, selected.count + 100)">+100</button>
             <button
               type="button"
@@ -181,6 +196,9 @@ async function toggleLockItem(it: InventoryEntry) {
               <Lock class="h-3.5 w-3.5" />
               {{ activeLockIds.has(`lock-${kind}-${selected.id}`) ? t("workspace.locked") : t("workspace.lock") }}
             </button>
+          </div>
+          <div v-if="notice" class="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-200">
+            {{ notice }}
           </div>
         </div>
       </div>

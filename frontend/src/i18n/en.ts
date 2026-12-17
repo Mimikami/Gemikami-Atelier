@@ -337,6 +337,7 @@ export default {
       lockCountTitle: "Lock Count",
       description: "Description",
       noDescription: "(No description)",
+      clampedNotice: "Game restricted this change: requested {requested}, actual {actual}.",
     },
     commonEvents: {
       searchPlaceholder: "Search common event ID or name...",

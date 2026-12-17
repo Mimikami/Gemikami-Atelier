@@ -108,7 +108,9 @@ async function runTest() {
     $gameTemp: { _reservedCe: 0, reserveCommonEvent: (id) => { sandbox.$gameTemp._reservedCe = id; } },
     $gameParty: {
       _gold: 1000,
+      _items: itemCounts,
       gold: () => sandbox.$gameParty._gold,
+      itemContainer: () => itemCounts,
       numItems: (it) => itemCounts[it.id] || 0,
       gainItem: (it, delta) => { itemCounts[it.id] = (itemCounts[it.id] || 0) + delta; },
       members: () => [mockActor],
@@ -120,6 +122,7 @@ async function runTest() {
     $gameSelfSwitches: { _data: selfSwitchStore, value: (k) => !!selfSwitchStore[k.join(",")], setValue: (k, v) => { selfSwitchStore[k.join(",")] = v; } },
     $gameMap: {
       mapId: () => 1,
+      requestRefresh: () => {},
       displayName: () => {
         if (!sandbox.$dataMap) throw new TypeError("Cannot read property 'displayName' of null");
         return sandbox.$dataMap.displayName;
@@ -220,8 +223,57 @@ async function runTest() {
       await rpc(2, "currency.set", { value: 99999 });
       assert.equal(sandbox.$gameParty._gold, 99999);
 
-      await rpc(3, "inventory.set", { kind: "item", id: 2, count: 15 });
+      const invRes1 = await rpc(3, "inventory.set", { kind: "item", id: 2, count: 15 });
       assert.equal(itemCounts[2], 15);
+      assert.deepEqual(invRes1.result, {
+        ok: true,
+        count: 15,
+        requested: 15,
+        clamped: false,
+        fallbackUsed: false,
+      });
+
+      // Tier 2: plugin rejects bulk +100 delta -> falls back to direct container write
+      const origGainItem = sandbox.$gameParty.gainItem;
+      sandbox.$gameParty.gainItem = (it, delta) => {
+        if (Math.abs(delta) > 10) return;
+        origGainItem(it, delta);
+      };
+      const invRes2 = await rpc(301, "inventory.set", { kind: "item", id: 2, count: 115 });
+      assert.equal(itemCounts[2], 115);
+      assert.deepEqual(invRes2.result, {
+        ok: true,
+        count: 115,
+        requested: 115,
+        clamped: false,
+        fallbackUsed: true,
+      });
+
+      // Tier 3: independent item skips direct container write; gainItem only allows +/-1 up to cap 5
+      let customIndepCount = 1;
+      sandbox.DataManager = { isIndependent: () => true };
+      sandbox.$gameParty.numItems = (it) => (it.id === 1 ? customIndepCount : (itemCounts[it.id] || 0));
+      sandbox.$gameParty.gainItem = (it, delta) => {
+        if (it.id === 1) {
+          if (Math.abs(delta) === 1) {
+            customIndepCount = Math.min(5, Math.max(0, customIndepCount + delta));
+          }
+          return;
+        }
+        origGainItem(it, delta);
+      };
+      const invRes3 = await rpc(302, "inventory.set", { kind: "item", id: 1, count: 100 });
+      assert.equal(customIndepCount, 5);
+      assert.deepEqual(invRes3.result, {
+        ok: true,
+        count: 5,
+        requested: 100,
+        clamped: true,
+        fallbackUsed: true,
+      });
+      delete sandbox.DataManager;
+      sandbox.$gameParty.numItems = (it) => itemCounts[it.id] || 0;
+      sandbox.$gameParty.gainItem = origGainItem;
 
       await rpc(4, "actors.patch", { actorId: 1, hp: 444, level: 20 });
       assert.equal(mockActor._hp, 444);

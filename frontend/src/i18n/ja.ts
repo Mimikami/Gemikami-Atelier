@@ -337,6 +337,7 @@ export default {
       lockCountTitle: "所持数ロック",
       description: "説明",
       noDescription: "（説明なし）",
+      clampedNotice: "ゲーム側の制限により変更が抑止されました：要求 {requested}、実際 {actual}。",
     },
     commonEvents: {
       searchPlaceholder: "コモンイベント ID・名前を検索...",

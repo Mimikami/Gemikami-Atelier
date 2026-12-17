@@ -929,6 +929,62 @@ module OkmRgss
     {in_battle_expr}
   end
 
+  def self.set_item_count(kind, id, it, target)
+    target = [0, target.to_i].max
+    return {{ 'count' => 0, 'requested' => target, 'clamped' => (target != 0), 'fallbackUsed' => false }} unless it && $game_party
+    cur = {item_count_expr}
+    return {{ 'count' => cur, 'requested' => target, 'clamped' => false, 'fallbackUsed' => false }} if cur == target
+    fallback_used = false
+    delta = target - cur
+    begin
+      {gain_item_stmt}
+    rescue Exception
+    end
+    after = {item_count_expr}
+    if after != target
+      container = nil
+      if $game_party.respond_to?(:item_container)
+        begin
+          container = $game_party.item_container(it)
+        rescue Exception
+          container = nil
+        end
+      end
+      unless container.is_a?(Hash)
+        ivar = kind == 'weapon' ? :@weapons : (kind == 'armor' ? :@armors : :@items)
+        container = $game_party.instance_variable_get(ivar)
+      end
+      if container.is_a?(Hash)
+        if target <= 0
+          container.delete(id)
+        else
+          container[id] = target
+        end
+        $game_map.need_refresh = true if $game_map && $game_map.respond_to?(:need_refresh=)
+        fallback_used = true
+        after = {item_count_expr}
+      end
+    end
+    if after != target
+      step = target > after ? 1 : -1
+      limit = [(target - after).abs, 200].min
+      limit.times do
+        prev = after
+        delta = step
+        begin
+          {gain_item_stmt}
+        rescue Exception
+          break
+        end
+        after = {item_count_expr}
+        break if after == prev
+        fallback_used = true
+        break if after == target
+      end
+    end
+    {{ 'count' => after, 'requested' => target, 'clamped' => (after != target), 'fallbackUsed' => fallback_used }}
+  end
+
   def self.apply_locks
     if @trans_enabled
       install_translation_hooks
@@ -990,10 +1046,7 @@ module OkmRgss
           cur = {item_count_expr}
           v = val.to_i
           nxt = [0, (mode == 'exact' ? v : (mode == 'min' ? [cur, v].max : [cur, v].min))].max
-          delta = nxt - cur
-          if delta != 0
-            {gain_item_stmt}
-          end
+          set_item_count(kind, id, it, nxt) if nxt != cur
         end
       end
     end
@@ -1139,11 +1192,10 @@ module OkmRgss
       pool = kind == 'weapon' ? $data_weapons : (kind == 'armor' ? $data_armors : $data_items)
       it = pool ? pool[id] : nil
       if it && $game_party
-        cur = {item_count_expr}
-        delta = target - cur
-        {gain_item_stmt}
+        r = set_item_count(kind, id, it, target)
+        return to_json({{ 'ok' => true, 'count' => r['count'], 'requested' => r['requested'], 'clamped' => r['clamped'], 'fallbackUsed' => r['fallbackUsed'] }})
       end
-      return to_json({{ 'ok' => true }})
+      return to_json({{ 'ok' => true, 'count' => 0, 'requested' => target, 'clamped' => (target != 0), 'fallbackUsed' => false }})
     when 'inventory.unlockAll'
       kind = p['kind'] || 'item'
       target = [1, p['count'].to_i].max
@@ -1152,10 +1204,7 @@ module OkmRgss
         it = pool[id]
         next unless it && it.name && !it.name.empty?
         cur = {item_count_expr}
-        delta = target - cur
-        if delta > 0
-          {gain_item_stmt}
-        end
+        set_item_count(kind, id, it, target) if cur < target
       end
       return to_json({{ 'ok' => true }})
     when 'actors.list'
