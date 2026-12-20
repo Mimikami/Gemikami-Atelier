@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import {
   Coins,
@@ -16,7 +16,6 @@ import {
   RefreshCw,
 } from "lucide-vue-next";
 import {
-  backupGameSaves,
   openGameBackupsDir,
   rpcCall,
   type EnemyUnit,
@@ -36,10 +35,7 @@ const currencyInput = ref<number>(0);
 const enemies = ref<EnemyUnit[]>([]);
 const activeLockIds = ref<Set<string>>(new Set());
 const actionError = ref<string | null>(null);
-const backupStatus = ref<string | null>(null);
-const autoBackupEnabled = ref(false);
-const autoBackupMinutes = ref(3);
-let autoBackupTimer: ReturnType<typeof setInterval> | null = null;
+const autoBackupState = computed(() => store.getSessionAutoBackup(props.sessionId));
 
 const flagsState = ref<RmFlagsState>({
   godMode: false,
@@ -120,13 +116,6 @@ async function refresh() {
 
 onMounted(() => {
   void refresh();
-});
-
-onUnmounted(() => {
-  if (autoBackupTimer !== null) {
-    clearInterval(autoBackupTimer);
-    autoBackupTimer = null;
-  }
 });
 
 async function applyCurrency() {
@@ -245,17 +234,7 @@ async function patchEnemyHp(index: number, hp: number) {
 
 async function triggerBackupNow() {
   actionError.value = null;
-  const { gameId, gameDir } = resolveGameIdAndDir();
-  if (!gameDir) {
-    backupStatus.value = t("workspace.backupNeedLibrary");
-    return;
-  }
-  try {
-    const rep = await backupGameSaves(gameId, gameDir);
-    backupStatus.value = t("workspace.backupDone", { count: rep.fileCount, dir: rep.backupDir });
-  } catch (err) {
-    actionError.value = err instanceof Error ? err.message : String(err);
-  }
+  await store.runSessionBackupNow(props.sessionId);
 }
 
 async function openBackupFolder() {
@@ -263,17 +242,8 @@ async function openBackupFolder() {
   await openGameBackupsDir(gameId);
 }
 
-function toggleAutoBackup() {
-  if (autoBackupTimer !== null) {
-    clearInterval(autoBackupTimer);
-    autoBackupTimer = null;
-  }
-  if (autoBackupEnabled.value) {
-    const ms = Math.max(1, Number(autoBackupMinutes.value) || 3) * 60_000;
-    autoBackupTimer = setInterval(() => {
-      void triggerBackupNow();
-    }, ms);
-  }
+function onAutoBackupChange(enabled: boolean, minutes: number) {
+  store.configureSessionAutoBackup(props.sessionId, enabled, minutes);
 }
 
 const toggleDefs: { key: keyof RmFlagsState; labelKey: string }[] = [
@@ -369,10 +339,22 @@ const recoveryButtons = [
         <!-- Portable Auto-Backup Bar -->
         <div v-if="hasCap('save.backup')" class="flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-3">
           <label class="flex items-center gap-1.5 text-slate-300">
-            <input v-model="autoBackupEnabled" type="checkbox" class="accent-indigo-500" @change="toggleAutoBackup" />
+            <input
+              :checked="autoBackupState.enabled"
+              type="checkbox"
+              class="accent-indigo-500"
+              @change="onAutoBackupChange(($event.target as HTMLInputElement).checked, autoBackupState.minutes)"
+            />
             {{ t("workspace.autoBackupEvery") }}
           </label>
-          <input v-model.number="autoBackupMinutes" type="number" min="1" max="60" class="w-12 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-center font-mono text-white" @change="toggleAutoBackup" />
+          <input
+            :value="autoBackupState.minutes"
+            type="number"
+            min="1"
+            max="60"
+            class="w-12 rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 text-center font-mono text-white"
+            @change="onAutoBackupChange(autoBackupState.enabled, Number(($event.target as HTMLInputElement).value))"
+          />
           <span class="text-slate-400">{{ t("workspace.minutesUnit") }}</span>
           <button type="button" class="inline-flex items-center gap-1 rounded border border-slate-700 px-2 py-1 text-slate-200 hover:bg-slate-800" @click="openBackupFolder">
             <FolderOpen class="h-3.5 w-3.5" /> {{ t("workspace.openBackupDir") }}
@@ -381,7 +363,10 @@ const recoveryButtons = [
             <Save class="h-3.5 w-3.5" /> {{ t("workspace.backupNow") }}
           </button>
         </div>
-        <p v-if="backupStatus" class="text-[11px] text-emerald-300">{{ backupStatus }}</p>
+        <p v-if="autoBackupState.error" class="text-[11px] text-rose-400">{{ autoBackupState.error }}</p>
+        <p v-else-if="autoBackupState.statusKey" class="text-[11px] text-emerald-300">
+          {{ t(autoBackupState.statusKey, autoBackupState.statusParams || {}) }}
+        </p>
       </div>
 
       <!-- Behavior Flags & SceneManager.push -->

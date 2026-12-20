@@ -247,6 +247,7 @@ export default {
     locksCount: "{count} active locks",
     backupNeedLibrary: "No game directory linked; launch from Library to enable backups",
     backupDone: "Backed up {count} save files -> {dir}",
+    backupNoSaves: "No save files found in the game directory",
     viewCurrentEvent: "Inspect Event",
     autoBackupEvery: "Auto backup every",
     minutesUnit: "min",

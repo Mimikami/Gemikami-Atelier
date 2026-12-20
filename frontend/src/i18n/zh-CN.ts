@@ -247,6 +247,7 @@ export default {
     locksCount: "当前锁定 {count} 项",
     backupNeedLibrary: "未关联游戏目录，请从游戏库启动后再备份",
     backupDone: "已备份 {count} 个存档文件 -> {dir}",
+    backupNoSaves: "未在游戏目录找到可备份的存档文件",
     viewCurrentEvent: "查看当前事件",
     autoBackupEvery: "自动保存备份 每",
     minutesUnit: "分钟",

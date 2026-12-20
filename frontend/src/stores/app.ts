@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import {
   addGameToLibrary,
   attachProcess,
+  backupGameSaves,
   clearLaunchLogs,
   disconnectAllSessions,
   disconnectSession,
@@ -152,6 +153,19 @@ export const useAppStore = defineStore("app", () => {
   const batchProgressMap = ref<Record<string, BatchJobStatus>>({});
   const realtimeStatusMap = ref<Record<string, RealtimeTranslationStatus>>({});
   const projectRevisionMap = ref<Record<string, number>>({});
+  const autoBackupMap = ref<
+    Record<
+      string,
+      {
+        enabled: boolean;
+        minutes: number;
+        statusKey: string | null;
+        statusParams?: Record<string, unknown>;
+        error: string | null;
+      }
+    >
+  >({});
+  const autoBackupTimers = new Map<string, ReturnType<typeof setInterval>>();
   let refreshMetaTimer: ReturnType<typeof setTimeout> | null = null;
 
   const selectedGame = computed(() =>
@@ -332,6 +346,16 @@ export const useAppStore = defineStore("app", () => {
         manualClosingIds.delete(id);
       }
     }
+    for (const id of Array.from(autoBackupTimers.keys())) {
+      if (!next.some((n) => n.sessionId === id)) {
+        stopSessionAutoBackup(id);
+      }
+    }
+    for (const id of Object.keys(autoBackupMap.value)) {
+      if (!next.some((n) => n.sessionId === id)) {
+        stopSessionAutoBackup(id);
+      }
+    }
 
     const cur = next.find((s) => s.sessionId === activeSessionId.value);
     if (!cur || cur.ready === null) {
@@ -429,6 +453,7 @@ export const useAppStore = defineStore("app", () => {
 
   async function closeSession(sessionId: string) {
     manualClosingIds.add(sessionId);
+    stopSessionAutoBackup(sessionId);
     try {
       const nextRt = { ...realtimeStatusMap.value };
       delete nextRt[sessionId];
@@ -450,6 +475,7 @@ export const useAppStore = defineStore("app", () => {
   async function closeAllSessions() {
     for (const s of sessions.value) {
       manualClosingIds.add(s.sessionId);
+      stopSessionAutoBackup(s.sessionId);
     }
     try {
       realtimeStatusMap.value = {};
@@ -572,6 +598,83 @@ export const useAppStore = defineStore("app", () => {
     };
   }
 
+  function getSessionAutoBackup(sessionId: string) {
+    return (
+      autoBackupMap.value[sessionId] ?? {
+        enabled: false,
+        minutes: 3,
+        statusKey: null,
+        error: null,
+      }
+    );
+  }
+
+  async function runSessionBackupNow(sessionId: string) {
+    const cur = getSessionAutoBackup(sessionId);
+    const { gameId, gameDir } = resolveSessionGame(sessionId);
+    if (!gameDir) {
+      autoBackupMap.value = {
+        ...autoBackupMap.value,
+        [sessionId]: { ...cur, statusKey: "workspace.backupNeedLibrary", statusParams: undefined, error: null },
+      };
+      return;
+    }
+    try {
+      const rep = await backupGameSaves(gameId, gameDir);
+      autoBackupMap.value = {
+        ...autoBackupMap.value,
+        [sessionId]: {
+          ...cur,
+          statusKey: rep.fileCount === 0 ? "workspace.backupNoSaves" : "workspace.backupDone",
+          statusParams:
+            rep.fileCount === 0 ? undefined : { count: rep.fileCount, dir: rep.backupDir },
+          error: null,
+        },
+      };
+    } catch (err) {
+      autoBackupMap.value = {
+        ...autoBackupMap.value,
+        [sessionId]: {
+          ...cur,
+          error: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
+  }
+
+  function configureSessionAutoBackup(sessionId: string, enabled: boolean, minutes: number) {
+    const prevTimer = autoBackupTimers.get(sessionId);
+    if (prevTimer !== undefined) {
+      clearInterval(prevTimer);
+      autoBackupTimers.delete(sessionId);
+    }
+    const clamped = Math.min(60, Math.max(1, Number(minutes) || 3));
+    const cur = getSessionAutoBackup(sessionId);
+    autoBackupMap.value = {
+      ...autoBackupMap.value,
+      [sessionId]: { ...cur, enabled, minutes: clamped },
+    };
+    if (enabled) {
+      const timer = setInterval(() => {
+        void runSessionBackupNow(sessionId);
+      }, clamped * 60_000);
+      autoBackupTimers.set(sessionId, timer);
+    }
+  }
+
+  function stopSessionAutoBackup(sessionId: string) {
+    const timer = autoBackupTimers.get(sessionId);
+    if (timer !== undefined) {
+      clearInterval(timer);
+      autoBackupTimers.delete(sessionId);
+    }
+    if (Object.prototype.hasOwnProperty.call(autoBackupMap.value, sessionId)) {
+      const next = { ...autoBackupMap.value };
+      delete next[sessionId];
+      autoBackupMap.value = next;
+    }
+  }
+
   return {
     activeTab,
     locale,
@@ -616,6 +719,11 @@ export const useAppStore = defineStore("app", () => {
     refreshTranslationMeta,
     applyTranslationProjectToGlossary,
     resolveSessionGame,
+    autoBackupMap,
+    getSessionAutoBackup,
+    runSessionBackupNow,
+    configureSessionAutoBackup,
+    stopSessionAutoBackup,
     bootstrap,
     addGame,
     saveGameConfig,

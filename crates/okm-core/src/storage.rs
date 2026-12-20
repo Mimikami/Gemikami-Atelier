@@ -88,6 +88,28 @@ fn copy_dir_files(src: &Path, dst: &Path, count: &mut usize, bytes: &mut u64) ->
     Ok(())
 }
 
+fn create_unique_snapshot_dir(backups_game_dir: &Path, stamp: &str) -> Result<PathBuf, CoreError> {
+    fs::create_dir_all(backups_game_dir)?;
+    let base = backups_game_dir.join(stamp);
+    match fs::create_dir(&base) {
+        Ok(()) => return Ok(base),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    for n in 1..=999u32 {
+        let candidate = backups_game_dir.join(format!("{stamp}_{n:02}"));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(CoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate unique backup snapshot directory",
+    )))
+}
+
 pub fn backup_game_saves_in(
     base_data_dir: &Path,
     game_id: &str,
@@ -100,11 +122,10 @@ pub fn backup_game_saves_in(
         )));
     }
     let stamp = format_timestamp_compact();
-    let dest_root = base_data_dir
+    let backups_game_dir = base_data_dir
         .join("backups")
-        .join(sanitize_game_id(game_id))
-        .join(&stamp);
-    fs::create_dir_all(&dest_root)?;
+        .join(sanitize_game_id(game_id));
+    let dest_root = create_unique_snapshot_dir(&backups_game_dir, &stamp)?;
 
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
@@ -139,6 +160,15 @@ pub fn backup_game_saves_in(
                 }
             }
         }
+    }
+
+    if file_count == 0 {
+        let _ = fs::remove_dir_all(&dest_root);
+        return Ok(BackupReport {
+            backup_dir: String::new(),
+            file_count: 0,
+            total_bytes: 0,
+        });
     }
 
     Ok(BackupReport {
@@ -233,5 +263,45 @@ mod tests {
         save_lock_preset_in(&data_dir, "game123", &rules).unwrap();
         let loaded = load_lock_preset_in(&data_dir, "game123").unwrap();
         assert_eq!(loaded, rules);
+    }
+
+    #[test]
+    fn same_second_backups_produce_distinct_snapshots() {
+        let dir = TempDir::new("storage_unique");
+        let data_dir = dir.0.join("data");
+        let game_dir = dir.0.join("game");
+        fs::create_dir_all(game_dir.join("save")).unwrap();
+        fs::write(game_dir.join("save/file1.rmmzsave"), b"FIRST").unwrap();
+
+        let rep1 = backup_game_saves_in(&data_dir, "g1", &game_dir).unwrap();
+        fs::write(game_dir.join("save/file1.rmmzsave"), b"SECOND").unwrap();
+        let rep2 = backup_game_saves_in(&data_dir, "g1", &game_dir).unwrap();
+
+        assert_ne!(rep1.backup_dir, rep2.backup_dir);
+        assert_eq!(
+            fs::read(Path::new(&rep1.backup_dir).join("save/file1.rmmzsave")).unwrap(),
+            b"FIRST"
+        );
+        assert_eq!(
+            fs::read(Path::new(&rep2.backup_dir).join("save/file1.rmmzsave")).unwrap(),
+            b"SECOND"
+        );
+    }
+
+    #[test]
+    fn empty_game_dir_leaves_no_empty_backup_dir() {
+        let dir = TempDir::new("storage_empty");
+        let data_dir = dir.0.join("data");
+        let game_dir = dir.0.join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+
+        let rep = backup_game_saves_in(&data_dir, "g_empty", &game_dir).unwrap();
+        assert_eq!(rep.file_count, 0);
+        assert!(rep.backup_dir.is_empty());
+        let backups_game_dir = data_dir.join("backups").join("g_empty");
+        let remaining = fs::read_dir(&backups_game_dir)
+            .map(|rd| rd.count())
+            .unwrap_or(0);
+        assert_eq!(remaining, 0);
     }
 }

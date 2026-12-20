@@ -247,6 +247,7 @@ export default {
     locksCount: "ロック中: {count} 件",
     backupNeedLibrary: "ゲームフォルダ未連携のため、ライブラリから起動してバックアップしてください",
     backupDone: "{count} 個のセーブファイルをバックアップ -> {dir}",
+    backupNoSaves: "ゲームフォルダにバックアップ可能なセーブが見つかりませんでした",
     viewCurrentEvent: "現在のイベント",
     autoBackupEvery: "自動バックアップ間隔",
     minutesUnit: "分",
