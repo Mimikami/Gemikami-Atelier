@@ -36,6 +36,8 @@ pub enum CoreError {
     Runtime(#[from] RuntimeError),
     #[error("invalid config: {0}")]
     InvalidConfig(String),
+    #[error("{0}")]
+    AiFatal(String),
     #[error("session not found: {0}")]
     SessionNotFound(String),
     #[error("session closed: {0}")]

@@ -22,6 +22,7 @@ pub struct HttpRequest {
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+    pub retry_after_secs: Option<u64>,
 }
 
 pub fn parse_http_url(raw_url: &str) -> Result<ParsedUrl, CoreError> {
@@ -133,6 +134,7 @@ mod winhttp_impl {
     const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
     const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_RETRY_AFTER: u32 = 46;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
     const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -399,6 +401,30 @@ mod winhttp_impl {
             return Err(CoreError::Io(std::io::Error::last_os_error()));
         }
 
+        let retry_after_secs = if status_code == 429 || status_code == 503 {
+            let mut ra_buf = [0u16; 64];
+            let mut ra_bytes = (ra_buf.len() * std::mem::size_of::<u16>()) as u32;
+            let ok_ra = unsafe {
+                WinHttpQueryHeaders(
+                    h_request.0,
+                    WINHTTP_QUERY_RETRY_AFTER,
+                    ptr::null(),
+                    ra_buf.as_mut_ptr() as *mut c_void,
+                    &mut ra_bytes,
+                    ptr::null_mut(),
+                )
+            };
+            if ok_ra != 0 && ra_bytes > 0 {
+                let len = (ra_bytes as usize / std::mem::size_of::<u16>()).min(ra_buf.len());
+                let raw = String::from_utf16_lossy(&ra_buf[..len]);
+                raw.trim().parse::<u64>().ok().map(|s| s.clamp(1, 60))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut out_bytes = Vec::new();
         loop {
             let mut avail: u32 = 0;
@@ -437,6 +463,7 @@ mod winhttp_impl {
         Ok(HttpResponse {
             status: status_code as u16,
             body: String::from_utf8_lossy(&out_bytes).into_owned(),
+            retry_after_secs,
         })
     }
 }

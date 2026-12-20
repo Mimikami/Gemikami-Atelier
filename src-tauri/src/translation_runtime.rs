@@ -590,6 +590,7 @@ impl TranslationRuntime {
                 let mut err_msg: Option<String> = None;
                 let mut ok_count = 0usize;
                 let mut fail_count = 0usize;
+                let mut fatal_abort = false;
 
                 match res {
                     Ok(out) => {
@@ -635,6 +636,7 @@ impl TranslationRuntime {
                     }
                     Err(e) => {
                         fail_count = chunk_len;
+                        fatal_abort = matches!(e, okm_core::CoreError::AiFatal(_));
                         let msg = e.to_string();
                         okm_core::logging::append_default_log(
                             "warn",
@@ -690,6 +692,11 @@ impl TranslationRuntime {
                     }
                 };
                 let _ = app_handle.emit("okm:translation-progress", updated_status);
+                if fatal_abort {
+                    join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
+                    break;
+                }
             }
 
             let final_status = {
@@ -897,13 +904,14 @@ impl TranslationRuntime {
                 .unwrap_or_else(tokio::time::Instant::now);
             let mut max_concurrent: usize = 2;
             let mut consecutive_poll_errors = 0u32;
+            let mut ai_paused = false;
             let mut set_entries_batches = 0u32;
             let mut latest_dict_size = dict_size;
             let mut latest_hit_count = 0u64;
             let mut latest_miss_count = 0u64;
 
             while !cancel_flag.load(Ordering::Relaxed) {
-                if mode == RealtimeMode::LocalPlusAi {
+                if mode == RealtimeMode::LocalPlusAi && !ai_paused {
                     while join_set.len() < max_concurrent {
                         let should_dispatch = !pending_dialogue.is_empty()
                             || (!pending_ui.is_empty()
@@ -1140,6 +1148,13 @@ impl TranslationRuntime {
                                     for (orig, _) in &batch_pairs {
                                         in_flight.remove(orig);
                                     }
+                                    if matches!(e, okm_core::CoreError::AiFatal(_)) {
+                                        ai_paused = true;
+                                        join_set.abort_all();
+                                        pending_dialogue.clear();
+                                        pending_ui.clear();
+                                        in_flight.clear();
+                                    }
                                     let err_str = e.to_string();
                                     okm_core::logging::append_default_log(
                                         "warn",
@@ -1300,7 +1315,7 @@ impl TranslationRuntime {
                                                     Value::String(gloss_tr.clone()),
                                                 );
                                             }
-                                        } else if mode == RealtimeMode::LocalPlusAi {
+                                        } else if mode == RealtimeMode::LocalPlusAi && !ai_paused {
                                             if !orig.contains('\n')
                                                 && multiline_sublines.contains(orig)
                                             {

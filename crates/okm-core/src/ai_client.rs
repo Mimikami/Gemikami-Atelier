@@ -1525,13 +1525,38 @@ fn summarize_http_error(status: u16, body: &str, api_key: &str) -> String {
     redact_secret(&msg, api_key)
 }
 
-async fn execute_http_async(req: HttpRequest, api_key: &str) -> Result<(u16, String), CoreError> {
+enum ChunkError {
+    Fatal(CoreError),
+    Transient(CoreError),
+    Splittable(CoreError),
+}
+
+fn is_context_too_large_error(status: u16, body: &str) -> bool {
+    if status == 413 {
+        return true;
+    }
+    if status != 400 {
+        return false;
+    }
+    let low = body.to_ascii_lowercase();
+    low.contains("context_length")
+        || low.contains("maximum context")
+        || low.contains("token limit")
+        || low.contains("too many tokens")
+        || low.contains("too long")
+        || low.contains("payload too large")
+}
+
+async fn execute_http_async(
+    req: HttpRequest,
+    api_key: &str,
+) -> Result<(u16, String, Option<u64>), CoreError> {
     let key_copy = api_key.to_string();
     let res = tokio::task::spawn_blocking(move || send_http_request(&req))
         .await
         .map_err(|e| CoreError::InvalidConfig(format!("HTTP task join error: {e}")))?;
     match res {
-        Ok(r) => Ok((r.status, r.body)),
+        Ok(r) => Ok((r.status, r.body, r.retry_after_secs)),
         Err(e) => Err(CoreError::InvalidConfig(redact_secret(
             &e.to_string(),
             &key_copy,
@@ -1549,6 +1574,37 @@ async fn translate_chunk_with_temp(
     term_glossary: &HashMap<String, String>,
     temp_override: Option<f32>,
 ) -> (Result<HashMap<usize, String>, CoreError>, HashMap<usize, String>, bool) {
+    let (res, partial, truncated) = translate_chunk_with_temp_and_backoffs(
+        provider,
+        api_key,
+        system_template,
+        source_lang,
+        target_lang,
+        items,
+        term_glossary,
+        temp_override,
+        &[600, 1500],
+    )
+    .await;
+    let mapped = res.map_err(|e| match e {
+        ChunkError::Fatal(inner) | ChunkError::Transient(inner) | ChunkError::Splittable(inner) => {
+            inner
+        }
+    });
+    (mapped, partial, truncated)
+}
+
+async fn translate_chunk_with_temp_and_backoffs(
+    provider: &AiProviderConfig,
+    api_key: &str,
+    system_template: &str,
+    source_lang: &str,
+    target_lang: &str,
+    items: &[BatchTranslateItem],
+    term_glossary: &HashMap<String, String>,
+    temp_override: Option<f32>,
+    backoffs_ms: &[u64],
+) -> (Result<HashMap<usize, String>, ChunkError>, HashMap<usize, String>, bool) {
     let mut cfg = provider.clone();
     if let Some(t) = temp_override {
         cfg.temperature = t;
@@ -1561,18 +1617,18 @@ async fn translate_chunk_with_temp(
         term_glossary,
     );
     let expected_indices: Vec<usize> = items.iter().map(|it| it.index).collect();
-    let backoffs_ms = [600u64, 1500u64];
-    let mut last_err = None;
+    let mut last_err: Option<ChunkError> = None;
     let mut best_partial = HashMap::new();
     let mut saw_truncated = false;
 
     for attempt in 0..=backoffs_ms.len() {
         let req = match build_chat_request(&cfg, api_key, &sys, &user, true) {
             Ok(r) => r,
-            Err(e) => return (Err(e), best_partial, saw_truncated),
+            Err(e) => return (Err(ChunkError::Fatal(e)), best_partial, saw_truncated),
         };
+        let mut retry_delay_ms = backoffs_ms.get(attempt).copied();
         match execute_http_async(req, api_key).await {
-            Ok((status, body)) if (200..300).contains(&status) => {
+            Ok((status, body, _ra)) if (200..300).contains(&status) => {
                 let truncated = is_response_truncated(cfg.protocol, &body);
                 if truncated {
                     saw_truncated = true;
@@ -1586,9 +1642,9 @@ async fn translate_chunk_with_temp(
                             for (k, v) in parsed {
                                 best_partial.insert(k, v);
                             }
-                            last_err = Some(CoreError::InvalidConfig(
+                            last_err = Some(ChunkError::Splittable(CoreError::InvalidConfig(
                                 "AI 输出不完整或被截断，正在尝试拆批补全".into(),
-                            ));
+                            )));
                             break;
                         }
                         Err(e) => {
@@ -1596,50 +1652,70 @@ async fn translate_chunk_with_temp(
                             for (k, v) in salvaged {
                                 best_partial.insert(k, v);
                             }
-                            last_err = Some(CoreError::InvalidConfig(redact_secret(
-                                &strip_err_prefix(&e),
-                                api_key,
+                            last_err = Some(ChunkError::Splittable(CoreError::InvalidConfig(
+                                redact_secret(&strip_err_prefix(&e), api_key),
                             )));
                             break;
                         }
                     },
                     Err(e) => {
-                        last_err = Some(CoreError::InvalidConfig(redact_secret(
-                            &strip_err_prefix(&e),
-                            api_key,
+                        last_err = Some(ChunkError::Splittable(CoreError::InvalidConfig(
+                            redact_secret(&strip_err_prefix(&e), api_key),
                         )));
                         break;
                     }
                 }
             }
-            Ok((status, body)) => {
+            Ok((status, body, retry_after_secs)) => {
                 let err_msg = summarize_http_error(status, &body, api_key);
-                let retryable = status == 429 || status >= 500;
-                last_err = Some(CoreError::InvalidConfig(err_msg));
-                if !retryable {
+                if matches!(status, 401 | 402 | 403 | 404) {
+                    return (
+                        Err(ChunkError::Fatal(CoreError::AiFatal(err_msg))),
+                        best_partial,
+                        false,
+                    );
+                }
+                if status == 429 || status >= 500 {
+                    if let (Some(secs), Some(base_ms)) = (retry_after_secs, retry_delay_ms) {
+                        if base_ms >= 100 {
+                            retry_delay_ms = Some((secs.clamp(1, 15) * 1000).min(15_000));
+                        }
+                    }
+                    last_err = Some(ChunkError::Transient(CoreError::InvalidConfig(err_msg)));
+                } else if is_context_too_large_error(status, &body) {
+                    last_err = Some(ChunkError::Splittable(CoreError::InvalidConfig(err_msg)));
                     break;
+                } else {
+                    return (
+                        Err(ChunkError::Fatal(CoreError::AiFatal(err_msg))),
+                        best_partial,
+                        false,
+                    );
                 }
             }
             Err(e) => {
-                last_err = Some(CoreError::InvalidConfig(redact_secret(
-                    &strip_err_prefix(&e),
-                    api_key,
+                last_err = Some(ChunkError::Transient(CoreError::InvalidConfig(
+                    redact_secret(&strip_err_prefix(&e), api_key),
                 )));
             }
         }
         if attempt < backoffs_ms.len() {
-            tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt])).await;
+            if let Some(delay) = retry_delay_ms {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
         }
     }
 
     (
-        Err(last_err.unwrap_or_else(|| CoreError::InvalidConfig("AI 翻译请求失败".into()))),
+        Err(last_err.unwrap_or_else(|| {
+            ChunkError::Transient(CoreError::InvalidConfig("AI 翻译请求失败".into()))
+        })),
         best_partial,
         saw_truncated,
     )
 }
 
-fn translate_batch_recursive<'a>(
+fn translate_batch_recursive_with_backoffs<'a>(
     provider: &'a AiProviderConfig,
     api_key: &'a str,
     system_template: &'a str,
@@ -1647,6 +1723,7 @@ fn translate_batch_recursive<'a>(
     target_lang: &'a str,
     items: &'a [BatchTranslateItem],
     term_glossary: &'a HashMap<String, String>,
+    backoffs_ms: &'a [u64],
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<HashMap<usize, String>, CoreError>> + Send + 'a>,
 > {
@@ -1656,7 +1733,7 @@ fn translate_batch_recursive<'a>(
         }
 
         let mut acc: HashMap<usize, String> = HashMap::new();
-        let (res1, partial1, _trunc1) = translate_chunk_with_temp(
+        let (res1, partial1, _trunc1) = translate_chunk_with_temp_and_backoffs(
             provider,
             api_key,
             system_template,
@@ -1665,12 +1742,24 @@ fn translate_batch_recursive<'a>(
             items,
             term_glossary,
             None,
+            backoffs_ms,
         )
         .await;
 
         match res1 {
-            Ok(full) => return Ok(full),
-            Err(e1) => {
+            Ok(full) => Ok(full),
+            Err(ChunkError::Fatal(e)) => Err(e),
+            Err(ChunkError::Transient(e)) => {
+                for (k, v) in partial1 {
+                    acc.insert(k, v);
+                }
+                if !acc.is_empty() {
+                    Ok(acc)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(ChunkError::Splittable(e1)) => {
                 for (k, v) in partial1 {
                     acc.insert(k, v);
                 }
@@ -1690,7 +1779,7 @@ fn translate_batch_recursive<'a>(
                     let (left, right) = remaining.split_at(mid);
                     let mut last_split_err: Option<CoreError> = None;
 
-                    match translate_batch_recursive(
+                    match translate_batch_recursive_with_backoffs(
                         provider,
                         api_key,
                         system_template,
@@ -1698,13 +1787,15 @@ fn translate_batch_recursive<'a>(
                         target_lang,
                         left,
                         term_glossary,
+                        backoffs_ms,
                     )
                     .await
                     {
                         Ok(m) => acc.extend(m),
+                        Err(e @ CoreError::AiFatal(_)) => return Err(e),
                         Err(e) => last_split_err = Some(e),
                     }
-                    match translate_batch_recursive(
+                    match translate_batch_recursive_with_backoffs(
                         provider,
                         api_key,
                         system_template,
@@ -1712,10 +1803,12 @@ fn translate_batch_recursive<'a>(
                         target_lang,
                         right,
                         term_glossary,
+                        backoffs_ms,
                     )
                     .await
                     {
                         Ok(m) => acc.extend(m),
+                        Err(e @ CoreError::AiFatal(_)) => return Err(e),
                         Err(e) => last_split_err = Some(e),
                     }
 
@@ -1727,7 +1820,7 @@ fn translate_batch_recursive<'a>(
 
                 // Single item fallback: retry once with slightly higher temperature to break repetition
                 let bumped = (provider.temperature + 0.35).clamp(0.45, 0.85);
-                let (res2, partial2, _) = translate_chunk_with_temp(
+                let (res2, partial2, _) = translate_chunk_with_temp_and_backoffs(
                     provider,
                     api_key,
                     system_template,
@@ -1736,6 +1829,7 @@ fn translate_batch_recursive<'a>(
                     &remaining,
                     term_glossary,
                     Some(bumped),
+                    backoffs_ms,
                 )
                 .await;
                 match res2 {
@@ -1743,7 +1837,8 @@ fn translate_batch_recursive<'a>(
                         acc.extend(m);
                         Ok(acc)
                     }
-                    Err(e2) => {
+                    Err(ChunkError::Fatal(e2)) => Err(e2),
+                    Err(ChunkError::Transient(e2)) | Err(ChunkError::Splittable(e2)) => {
                         acc.extend(partial2);
                         if !acc.is_empty() {
                             Ok(acc)
@@ -1755,6 +1850,29 @@ fn translate_batch_recursive<'a>(
             }
         }
     })
+}
+
+fn translate_batch_recursive<'a>(
+    provider: &'a AiProviderConfig,
+    api_key: &'a str,
+    system_template: &'a str,
+    source_lang: &'a str,
+    target_lang: &'a str,
+    items: &'a [BatchTranslateItem],
+    term_glossary: &'a HashMap<String, String>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<HashMap<usize, String>, CoreError>> + Send + 'a>,
+> {
+    translate_batch_recursive_with_backoffs(
+        provider,
+        api_key,
+        system_template,
+        source_lang,
+        target_lang,
+        items,
+        term_glossary,
+        &[600, 1500],
+    )
 }
 
 pub async fn translate_batch(
@@ -1931,7 +2049,7 @@ pub async fn fetch_provider_models(
     api_key: &str,
 ) -> Result<Vec<String>, CoreError> {
     let req = build_models_request(provider, api_key);
-    let (status, body) = execute_http_async(req, api_key).await?;
+    let (status, body, _retry_after) = execute_http_async(req, api_key).await?;
     if !(200..300).contains(&status) {
         return Err(CoreError::InvalidConfig(summarize_http_error(
             status, &body, api_key,
@@ -2244,5 +2362,207 @@ mod tests {
             check_translation_quality_issue("\\N[1]のHP", "\\N[1]的HP", "zh-CN", "Map001.E1", false),
             None
         );
+    }
+
+    async fn spawn_mock_ai_server<F>(handler: F) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>)
+    where
+        F: Fn(usize, &str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cl = Arc::clone(&hits);
+        let handler = Arc::new(handler);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_req = Arc::clone(&hits_cl);
+                let handler_req = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut expected_total = None;
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if expected_total.is_none() {
+                            if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                                let content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            v.trim().parse::<usize>().ok()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .unwrap_or(0);
+                                expected_total = Some(hdr_end + 4 + content_len);
+                            }
+                        }
+                        if let Some(total) = expected_total {
+                            if buf.len() >= total {
+                                break;
+                            }
+                        }
+                    }
+                    let req_text = String::from_utf8_lossy(&buf).into_owned();
+                    let req_idx = hits_req.fetch_add(1, Ordering::SeqCst);
+                    let (status, resp_body) = handler_req(req_idx, &req_text);
+                    let resp = format!(
+                        "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        (format!("http://127.0.0.1:{}", addr.port()), hits)
+    }
+
+    #[tokio::test]
+    async fn batch_401_does_not_split_or_retry() {
+        use std::sync::atomic::Ordering;
+        let (base_url, hits) = spawn_mock_ai_server(|_, _| {
+            (401, r#"{"error":{"message":"invalid api key"}}"#.to_string())
+        })
+        .await;
+        let provider = sample_provider(AiProtocol::OpenAiCompatible, &base_url, "mock-model");
+        let items: Vec<BatchTranslateItem> = (0..15)
+            .map(|i| BatchTranslateItem {
+                index: i,
+                original: format!("Line {i}"),
+                context: "test".into(),
+            })
+            .collect();
+        let res = translate_batch_recursive_with_backoffs(
+            &provider,
+            "sk-bad",
+            "sys",
+            "en",
+            "zh-CN",
+            &items,
+            &HashMap::new(),
+            &[5, 10],
+        )
+        .await;
+        assert!(matches!(res, Err(CoreError::AiFatal(_))));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_429_retries_bounded_without_splitting() {
+        use std::sync::atomic::Ordering;
+        let (base_url, hits) = spawn_mock_ai_server(|_, _| {
+            (429, r#"{"error":{"message":"rate limit"}}"#.to_string())
+        })
+        .await;
+        let provider = sample_provider(AiProtocol::OpenAiCompatible, &base_url, "mock-model");
+        let items: Vec<BatchTranslateItem> = (0..15)
+            .map(|i| BatchTranslateItem {
+                index: i,
+                original: format!("Line {i}"),
+                context: "test".into(),
+            })
+            .collect();
+        let res = translate_batch_recursive_with_backoffs(
+            &provider,
+            "sk-test",
+            "sys",
+            "en",
+            "zh-CN",
+            &items,
+            &HashMap::new(),
+            &[5, 10],
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn batch_truncated_still_splits_and_recovers() {
+        use std::sync::atomic::Ordering;
+        let (base_url, hits) = spawn_mock_ai_server(|_, req_text| {
+            let body_part = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let body_json: Value = serde_json::from_str(body_part).unwrap_or(Value::Null);
+            let user_msg = body_json["messages"][1]["content"].as_str().unwrap_or("{}");
+            let user_obj: Value = serde_json::from_str(user_msg).unwrap_or(Value::Null);
+            let mut indices: Vec<usize> = user_obj
+                .as_object()
+                .map(|m| {
+                    m.keys()
+                        .filter_map(|k| k.parse::<usize>().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            indices.sort_unstable();
+            if indices.len() > 2 {
+                let truncated = json!({
+                    "choices": [{
+                        "finish_reason": "length",
+                        "message": { "content": "{\"0\":\"行0\",\"1\":\"截" }
+                    }]
+                });
+                (200, truncated.to_string())
+            } else {
+                let mut map = Map::new();
+                for i in &indices {
+                    map.insert(i.to_string(), Value::String(format!("译文{i}")));
+                }
+                let full = json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "content": Value::Object(map).to_string() }
+                    }]
+                });
+                (200, full.to_string())
+            }
+        })
+        .await;
+        let provider = sample_provider(AiProtocol::OpenAiCompatible, &base_url, "mock-model");
+        let items: Vec<BatchTranslateItem> = (0..4)
+            .map(|i| BatchTranslateItem {
+                index: i,
+                original: format!("Line {i}"),
+                context: "test".into(),
+            })
+            .collect();
+        let res = translate_batch_recursive_with_backoffs(
+            &provider,
+            "sk-test",
+            "sys",
+            "en",
+            "zh-CN",
+            &items,
+            &HashMap::new(),
+            &[5, 10],
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.len(), 4);
+        assert_eq!(res.get(&0).map(String::as_str), Some("行0"));
+        assert_eq!(res.get(&1).map(String::as_str), Some("译文1"));
+        assert_eq!(res.get(&2).map(String::as_str), Some("译文2"));
+        assert_eq!(res.get(&3).map(String::as_str), Some("译文3"));
+        assert!(hits.load(Ordering::SeqCst) >= 3);
     }
 }
