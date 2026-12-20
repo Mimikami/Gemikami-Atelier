@@ -649,6 +649,7 @@ export interface BatchJobStatus {
   total: number;
   completed: number;
   failed: number;
+  skipped?: number;
   lastError: string | null;
 }
 

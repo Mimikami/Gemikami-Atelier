@@ -41,6 +41,8 @@ pub struct BatchJobStatus {
     pub total: usize,
     pub completed: usize,
     pub failed: usize,
+    #[serde(default)]
+    pub skipped: usize,
     pub last_error: Option<String>,
 }
 
@@ -467,6 +469,7 @@ impl TranslationRuntime {
                     total: 0,
                     completed: 0,
                     failed: 0,
+                    skipped: 0,
                     last_error: None,
                 },
             },
@@ -552,6 +555,7 @@ impl TranslationRuntime {
             total,
             completed: 0,
             failed: 0,
+            skipped: 0,
             last_error: None,
         };
 
@@ -642,6 +646,7 @@ impl TranslationRuntime {
                 let mut err_msg: Option<String> = None;
                 let mut ok_count = 0usize;
                 let fail_count: usize;
+                let mut skipped_count = 0usize;
                 let mut fatal_abort = false;
 
                 match res {
@@ -661,9 +666,10 @@ impl TranslationRuntime {
                             &chunk_vec,
                             &out,
                         ) {
-                            Ok((saved_ok, saved_fail, saved_delta, total_entries)) => {
+                            Ok((saved_ok, saved_fail, saved_skipped, saved_delta, total_entries)) => {
                                 ok_count = saved_ok;
                                 fail_count = saved_fail;
+                                skipped_count = saved_skipped;
                                 delta_entries = saved_delta;
                                 if ok_count > 0 {
                                     runtime.emit_project_updated(
@@ -730,6 +736,7 @@ impl TranslationRuntime {
                     if let Some(h) = guard.get_mut(&project_id).filter(|h| h.job_id == job_id) {
                         h.status.completed += ok_count;
                         h.status.failed += fail_count;
+                        h.status.skipped += skipped_count;
                         if err_msg.is_some() {
                             h.status.last_error = err_msg;
                         }
@@ -1520,23 +1527,35 @@ fn apply_batch_chunk_and_save_in(
     title: &str,
     chunk_vec: &[BatchTranslateItem],
     out: &BatchTranslateOutput,
-) -> Result<(usize, usize, Map<String, Value>, usize), String> {
+) -> Result<(usize, usize, usize, Map<String, Value>, usize), String> {
     let mut proj =
         load_or_create_project_in(base_dir, project_id, title).map_err(|e| format!("读取翻译项目失败: {e}"))?;
     let now = now_unix_secs();
+    let index_map: HashMap<String, usize> = proj
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.original.clone(), i))
+        .collect();
     let mut staged_delta = Map::new();
     let mut staged_ok = 0usize;
     let mut fail_count = 0usize;
+    let mut skipped_count = 0usize;
     for item in chunk_vec {
         if let Some(tr) = out.translations.get(&item.index) {
-            if let Some(entry) = proj.entries.get_mut(item.index) {
-                if entry.original == item.original && !entry.locked {
+            match index_map.get(&item.original) {
+                Some(&ei) if !proj.entries[ei].locked => {
+                    let entry = &mut proj.entries[ei];
                     entry.translated = tr.clone();
                     entry.status = TranslationStatus::Machine;
                     entry.warning = out.warnings.get(&item.index).cloned();
                     entry.updated_at = now;
                     staged_delta.insert(entry.original.clone(), Value::String(tr.clone()));
                     staged_ok += 1;
+                }
+                _ => {
+                    // Entry was locked or deleted while the batch request was in flight.
+                    skipped_count += 1;
                 }
             }
         } else {
@@ -1548,7 +1567,7 @@ fn apply_batch_chunk_and_save_in(
         save_project_atomic_in(base_dir, &proj)
             .map_err(|e| format!("保存翻译项目失败: {e}"))?;
     }
-    Ok((staged_ok, fail_count, staged_delta, proj.entries.len()))
+    Ok((staged_ok, fail_count, skipped_count, staged_delta, proj.entries.len()))
 }
 
 fn is_realtime_dialogue_priority(orig: &str, ctx: &str) -> bool {
@@ -1968,5 +1987,68 @@ mod tests {
         // Stale release with job1 must NOT remove job2
         rt.release_batch_job_if_matches("proj1", job1).await;
         assert!(rt.get_batch_status("proj1").await.is_some_and(|s| s.running));
+    }
+
+    #[test]
+    fn batch_writeback_survives_earlier_entry_deletion() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base_dir = std::env::temp_dir().join(format!(
+            "okm_test_b2_shift_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let proj_id = "shift_proj";
+        let mut proj = load_or_create_project_in(&base_dir, proj_id, "Shift Test").unwrap();
+        for orig in ["A", "B", "C", "D"] {
+            proj.entries.push(TranslationEntry {
+                original: orig.into(),
+                translated: String::new(),
+                context: "dialogue".into(),
+                status: TranslationStatus::Untranslated,
+                locked: false,
+                warning: None,
+                updated_at: 0,
+            });
+        }
+        let chunk: Vec<BatchTranslateItem> = ["A", "B", "C", "D"]
+            .iter()
+            .enumerate()
+            .map(|(i, s)| BatchTranslateItem {
+                index: i,
+                original: (*s).into(),
+                context: "dialogue".into(),
+            })
+            .collect();
+        // Delete the first entry while batch is in flight, shifting B/C/D indices down by 1.
+        proj.entries.remove(0);
+        save_project_atomic_in(&base_dir, &proj).unwrap();
+
+        let mut translations = HashMap::new();
+        translations.insert(0, "甲".into());
+        translations.insert(1, "乙".into());
+        translations.insert(2, "丙".into());
+        translations.insert(3, "丁".into());
+        let out = BatchTranslateOutput {
+            translations,
+            warnings: HashMap::new(),
+        };
+
+        let (ok, fail, skipped, delta, total) =
+            apply_batch_chunk_and_save_in(&base_dir, proj_id, "Shift Test", &chunk, &out).unwrap();
+        assert_eq!((ok, fail, skipped, total), (3, 0, 1, 3));
+        assert!(!delta.contains_key("A"));
+        assert_eq!(delta.get("B").and_then(Value::as_str), Some("乙"));
+        assert_eq!(delta.get("C").and_then(Value::as_str), Some("丙"));
+        assert_eq!(delta.get("D").and_then(Value::as_str), Some("丁"));
+
+        let reloaded = load_or_create_project_in(&base_dir, proj_id, "Shift Test").unwrap();
+        assert_eq!(reloaded.entries[0].translated, "乙");
+        assert_eq!(reloaded.entries[1].translated, "丙");
+        assert_eq!(reloaded.entries[2].translated, "丁");
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }
