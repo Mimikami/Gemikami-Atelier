@@ -74,6 +74,40 @@ let autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 // Term glossary panel
 const showGlossaryPanel = ref(false);
 const termRows = ref<{ term: string; target: string }[]>([]);
+const glossaryDirtyByProject = ref<Record<string, boolean>>({});
+const glossaryDraftsByProject = ref<Record<string, { term: string; target: string }[]>>({});
+
+// Unsaved per-project row drafts keyed by `${projectId}\0${original}`
+const rowDrafts = ref<Record<string, string>>({});
+
+function draftKey(pid: string, orig: string): string {
+  return `${pid}\0${orig}`;
+}
+
+function hasRowDraft(entry: TranslationEntry): boolean {
+  return Object.prototype.hasOwnProperty.call(
+    rowDrafts.value,
+    draftKey(currentProject.value.id, entry.original)
+  );
+}
+
+function onRowDraftInput(entry: TranslationEntry) {
+  rowDrafts.value = {
+    ...rowDrafts.value,
+    [draftKey(currentProject.value.id, entry.original)]: entry.translated,
+  };
+}
+
+function markGlossaryDirty() {
+  const pid = currentProject.value.id;
+  glossaryDirtyByProject.value = { ...glossaryDirtyByProject.value, [pid]: true };
+  glossaryDraftsByProject.value = {
+    ...glossaryDraftsByProject.value,
+    [pid]: termRows.value.map((r) => ({ ...r })),
+  };
+}
+
+const isGlossaryDirty = computed(() => Boolean(glossaryDirtyByProject.value[currentProject.value.id]));
 
 // Import / Export modals
 const showImportModal = ref(false);
@@ -175,9 +209,10 @@ const batchStatus = computed(() => store.batchProgressMap[currentProject.value.i
 async function loadEntries(silent = false) {
   if (!silent) loading.value = true;
   errorMsg.value = null;
+  const reqPid = currentProject.value.id;
   try {
     const res = await queryTranslationEntries(
-      currentProject.value.id,
+      reqPid,
       currentProject.value.title,
       searchQuery.value,
       statusFilter.value,
@@ -185,11 +220,22 @@ async function loadEntries(silent = false) {
       limit,
       sortBy.value
     );
-    pageData.value = res;
-    termRows.value = Object.entries(res.termGlossary || {}).map(([term, target]) => ({
-      term,
-      target,
-    }));
+    const mergedEntries = res.entries.map((entry) => {
+      const key = draftKey(reqPid, entry.original);
+      if (Object.prototype.hasOwnProperty.call(rowDrafts.value, key)) {
+        return { ...entry, translated: rowDrafts.value[key] };
+      }
+      return entry;
+    });
+    pageData.value = { ...res, entries: mergedEntries };
+    if (glossaryDirtyByProject.value[reqPid]) {
+      termRows.value = (glossaryDraftsByProject.value[reqPid] ?? []).map((r) => ({ ...r }));
+    } else {
+      termRows.value = Object.entries(res.termGlossary || {}).map(([term, target]) => ({
+        term,
+        target,
+      }));
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -448,21 +494,29 @@ async function handleCancelBatch() {
 }
 
 async function saveRowTranslation(entry: TranslationEntry) {
+  const pid = currentProject.value.id;
+  const savedText = entry.translated;
+  const key = draftKey(pid, entry.original);
   rowBusy.value[entry.original] = true;
   try {
-    const nextLocked = entry.translated.trim() ? true : entry.locked;
+    const nextLocked = savedText.trim() ? true : entry.locked;
     const saved = await upsertTranslationEntry(
-      currentProject.value.id,
+      pid,
       currentProject.value.title,
       entry.original,
-      entry.translated,
+      savedText,
       entry.context,
       nextLocked,
-      entry.translated.trim() ? "reviewed" : "untranslated"
+      savedText.trim() ? "reviewed" : "untranslated"
     );
     entry.status = saved.status;
     entry.locked = saved.locked;
     entry.warning = saved.warning;
+    if (Object.prototype.hasOwnProperty.call(rowDrafts.value, key) && rowDrafts.value[key] === savedText) {
+      const next = { ...rowDrafts.value };
+      delete next[key];
+      rowDrafts.value = next;
+    }
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -511,11 +565,18 @@ async function deleteRow(entry: TranslationEntry) {
 }
 
 async function handleSaveGlossaryTerms() {
+  const pid = currentProject.value.id;
   const map: Record<string, string> = {};
   for (const r of termRows.value) {
     if (r.term.trim() && r.target.trim()) map[r.term.trim()] = r.target.trim();
   }
-  await saveTermGlossary(currentProject.value.id, currentProject.value.title, map);
+  await saveTermGlossary(pid, currentProject.value.title, map);
+  const nextDirty = { ...glossaryDirtyByProject.value };
+  delete nextDirty[pid];
+  glossaryDirtyByProject.value = nextDirty;
+  const nextDrafts = { ...glossaryDraftsByProject.value };
+  delete nextDrafts[pid];
+  glossaryDraftsByProject.value = nextDrafts;
   noticeMsg.value = t("translation.termsSaved", { count: Object.keys(map).length });
   await loadEntries();
 }
@@ -986,16 +1047,17 @@ async function handlePushToRunningGame() {
           <button
             type="button"
             class="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800"
-            @click="termRows.push({ term: '', target: '' })"
+            @click="termRows.push({ term: '', target: '' }); markGlossaryDirty()"
           >
             <Plus class="h-3.5 w-3.5" />
             {{ t("translation.addTerm") }}
           </button>
           <button
             type="button"
-            class="rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-500"
             @click="handleSaveGlossaryTerms"
           >
+            <span v-if="isGlossaryDirty" class="h-1.5 w-1.5 rounded-full bg-amber-300" />
             {{ t("translation.saveTerms") }}
           </button>
         </div>
@@ -1007,17 +1069,19 @@ async function handlePushToRunningGame() {
             type="text"
             :placeholder="t('translation.termOrig')"
             class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white"
+            @input="markGlossaryDirty()"
           />
           <input
             v-model="tr.target"
             type="text"
             :placeholder="t('translation.termTrans')"
             class="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-white"
+            @input="markGlossaryDirty()"
           />
           <button
             type="button"
             class="rounded px-2 text-xs text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
-            @click="termRows.splice(idx, 1)"
+            @click="termRows.splice(idx, 1); markGlossaryDirty()"
           >
             ×
           </button>
@@ -1129,7 +1193,9 @@ async function handlePushToRunningGame() {
                 v-model="entry.translated"
                 rows="2"
                 :placeholder="t('translation.editPlaceholder')"
-                class="w-full rounded-lg border border-slate-800 bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500"
+                class="w-full rounded-lg border bg-slate-950/80 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-indigo-500"
+                :class="hasRowDraft(entry) ? 'border-amber-500/60' : 'border-slate-800'"
+                @input="onRowDraftInput(entry)"
                 @change="saveRowTranslation(entry)"
               />
             </td>

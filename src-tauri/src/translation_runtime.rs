@@ -13,7 +13,7 @@ use okm_core::translation::{
     load_or_create_project_in, merge_extracted_items, now_unix_secs, project_has_japanese_source,
     project_targets_chinese, prune_polluted_single_char_entries, save_project_atomic,
     save_project_atomic_in, to_dictionary_map, TranslationBackflowMatcher, TranslationEntry,
-    TranslationStatus,
+    TranslationProject, TranslationStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1109,96 +1109,34 @@ impl TranslationRuntime {
                                             }
                                             continue;
                                         }
-                                        match load_or_create_project(&project_id, &title) {
-                                            Ok(mut proj) => {
-                                                let now = now_unix_secs();
-                                                let mut staged_delta = Map::new();
-                                                let mut staged_done = 0usize;
-                                                let mut index_map: HashMap<String, usize> = proj
-                                                    .entries
-                                                    .iter()
-                                                    .enumerate()
-                                                    .map(|(i, e)| (e.original.clone(), i))
-                                                    .collect();
-                                                for (idx, (orig, ctx)) in batch_pairs.iter().enumerate() {
-                                                    in_flight.remove(orig);
-                                                    if let Some(tr) = out.translations.get(&idx) {
-                                                        if let Some(&ei) = index_map.get(orig) {
-                                                            if !proj.entries[ei].locked {
-                                                                proj.entries[ei].translated = tr.clone();
-                                                                proj.entries[ei].status =
-                                                                    TranslationStatus::Machine;
-                                                                proj.entries[ei].warning =
-                                                                    out.warnings.get(&idx).cloned();
-                                                                proj.entries[ei].updated_at = now;
-                                                            }
-                                                        } else {
-                                                            let ei = proj.entries.len();
-                                                            index_map.insert(orig.clone(), ei);
-                                                            proj.entries.push(TranslationEntry {
-                                                                original: orig.clone(),
-                                                                translated: tr.clone(),
-                                                                context: if ctx.is_empty() {
-                                                                    "realtime".into()
-                                                                } else {
-                                                                    ctx.clone()
-                                                                },
-                                                                status: TranslationStatus::Machine,
-                                                                locked: false,
-                                                                warning: out.warnings.get(&idx).cloned(),
-                                                                updated_at: now,
-                                                            });
-                                                        }
-                                                        staged_delta.insert(orig.clone(), Value::String(tr.clone()));
-                                                        if orig.contains('\n') {
-                                                            let o_lines: Vec<&str> = orig.lines().collect();
-                                                            let t_lines: Vec<&str> = tr.lines().collect();
-                                                            if o_lines.len() == t_lines.len() {
-                                                                for (ol, tl) in o_lines.into_iter().zip(t_lines.into_iter()) {
-                                                                    if !ol.trim().is_empty() && !tl.trim().is_empty() {
-                                                                        staged_delta.insert(ol.to_string(), Value::String(tl.to_string()));
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                        staged_done += 1;
-                                                    }
-                                                }
-                                                if staged_done > 0 {
-                                                    proj.updated_at = now;
-                                                    match save_project_atomic(&proj) {
-                                                        Ok(_) => {
-                                                            delta = staged_delta;
-                                                            ai_done_now = staged_done;
-                                                            runtime.emit_project_updated(
-                                                                &app_handle,
-                                                                &proj.project_id,
-                                                                0,
-                                                                ai_done_now,
-                                                                proj.entries.len(),
-                                                            );
-                                                        }
-                                                        Err(e) => {
-                                                            let msg = format!("保存实时翻译失败: {e}");
-                                                            okm_core::logging::append_default_log(
-                                                                "warn",
-                                                                "ai-trans",
-                                                                &format!("Realtime save failed for {project_id}: {msg}"),
-                                                            );
-                                                            ai_err_now = Some(msg);
-                                                        }
-                                                    }
+                                        for (orig, _) in &batch_pairs {
+                                            in_flight.remove(orig);
+                                        }
+                                        match apply_realtime_batch_and_save_in(
+                                            &okm_core::storage::default_data_dir(),
+                                            &project_id,
+                                            &title,
+                                            &batch_pairs,
+                                            &out,
+                                        ) {
+                                            Ok((saved_done, saved_delta, total_entries)) => {
+                                                if saved_done > 0 {
+                                                    delta = saved_delta;
+                                                    ai_done_now = saved_done;
+                                                    runtime.emit_project_updated(
+                                                        &app_handle,
+                                                        &project_id,
+                                                        0,
+                                                        ai_done_now,
+                                                        total_entries,
+                                                    );
                                                 }
                                             }
-                                            Err(e) => {
-                                                for (orig, _) in &batch_pairs {
-                                                    in_flight.remove(orig);
-                                                }
-                                                let msg = format!("读取翻译项目失败: {e}");
+                                            Err(msg) => {
                                                 okm_core::logging::append_default_log(
                                                     "warn",
                                                     "ai-trans",
-                                                    &format!("Realtime load failed for {project_id}: {msg}"),
+                                                    &format!("Realtime writeback failed for {project_id}: {msg}"),
                                                 );
                                                 ai_err_now = Some(msg);
                                             }
@@ -1406,54 +1344,15 @@ impl TranslationRuntime {
                                                 }
                                             }
                                         }
-                                    let translated_map: HashMap<String, String> = proj
-                                        .entries
-                                        .iter()
-                                        .filter(|e| !e.translated.trim().is_empty())
-                                        .map(|e| (e.original.clone(), e.translated.clone()))
-                                        .collect();
-                                    let multiline_sublines: HashSet<String> = newly_captured
-                                        .iter()
-                                        .filter(|(orig, _)| orig.contains('\n'))
-                                        .flat_map(|(orig, _)| orig.lines().map(|l| l.to_string()))
-                                        .collect();
-                                    for (orig, ctx) in &newly_captured {
-                                        if !is_translatable_text(orig) {
-                                            continue;
-                                        }
-                                        if let Some(existing_tr) = translated_map.get(orig) {
-                                            instant_hits.insert(
-                                                orig.clone(),
-                                                Value::String(existing_tr.clone()),
-                                            );
-                                        } else if okm_core::ai_client::is_standalone_speaker_context(ctx)
-                                            && proj
-                                                .term_glossary
-                                                .get(orig)
-                                                .is_some_and(|g| !g.trim().is_empty())
-                                        {
-                                            if let Some(gloss_tr) = proj.term_glossary.get(orig) {
-                                                instant_hits.insert(
-                                                    orig.clone(),
-                                                    Value::String(gloss_tr.clone()),
-                                                );
-                                            }
-                                        } else if mode == RealtimeMode::LocalPlusAi && !ai_paused {
-                                            if !orig.contains('\n')
-                                                && multiline_sublines.contains(orig)
-                                            {
-                                                continue;
-                                            }
-                                            if in_flight.insert(orig.clone()) {
-                                                if is_realtime_dialogue_priority(orig, ctx) {
-                                                    pending_dialogue
-                                                        .push((orig.clone(), ctx.clone()));
-                                                } else {
-                                                    pending_ui.push((orig.clone(), ctx.clone()));
-                                                }
-                                            }
-                                        }
-                                    }
+                                    instant_hits = classify_realtime_captured(
+                                        &proj,
+                                        &newly_captured,
+                                        mode,
+                                        ai_paused,
+                                        &mut in_flight,
+                                        &mut pending_dialogue,
+                                        &mut pending_ui,
+                                    );
                                     }
                                     Err(e) => {
                                         let msg = format!("读取翻译项目失败: {e}");
@@ -1568,6 +1467,154 @@ fn apply_batch_chunk_and_save_in(
             .map_err(|e| format!("保存翻译项目失败: {e}"))?;
     }
     Ok((staged_ok, fail_count, skipped_count, staged_delta, proj.entries.len()))
+}
+
+fn classify_realtime_captured(
+    proj: &TranslationProject,
+    newly_captured: &[(String, String)],
+    mode: RealtimeMode,
+    ai_paused: bool,
+    in_flight: &mut HashSet<String>,
+    pending_dialogue: &mut Vec<(String, String)>,
+    pending_ui: &mut Vec<(String, String)>,
+) -> Map<String, Value> {
+    let mut instant_hits = Map::new();
+    let locked_set: HashSet<String> = proj
+        .entries
+        .iter()
+        .filter(|e| e.locked)
+        .map(|e| e.original.clone())
+        .collect();
+    let translated_map: HashMap<String, String> = proj
+        .entries
+        .iter()
+        .filter(|e| !e.translated.trim().is_empty())
+        .map(|e| (e.original.clone(), e.translated.clone()))
+        .collect();
+    let multiline_sublines: HashSet<String> = newly_captured
+        .iter()
+        .filter(|(orig, _)| orig.contains('\n'))
+        .flat_map(|(orig, _)| orig.lines().map(|l| l.to_string()))
+        .collect();
+
+    for (orig, ctx) in newly_captured {
+        if !is_translatable_text(orig) {
+            continue;
+        }
+        if let Some(existing_tr) = translated_map.get(orig) {
+            instant_hits.insert(orig.clone(), Value::String(existing_tr.clone()));
+        } else if locked_set.contains(orig) {
+            // Locked empty entries must never be queued for AI translation or overwritten.
+            continue;
+        } else if okm_core::ai_client::is_standalone_speaker_context(ctx)
+            && proj
+                .term_glossary
+                .get(orig)
+                .is_some_and(|g| !g.trim().is_empty())
+        {
+            if let Some(gloss_tr) = proj.term_glossary.get(orig) {
+                instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
+            }
+        } else if mode == RealtimeMode::LocalPlusAi && !ai_paused {
+            if !orig.contains('\n') && multiline_sublines.contains(orig) {
+                continue;
+            }
+            if in_flight.insert(orig.clone()) {
+                if is_realtime_dialogue_priority(orig, ctx) {
+                    pending_dialogue.push((orig.clone(), ctx.clone()));
+                } else {
+                    pending_ui.push((orig.clone(), ctx.clone()));
+                }
+            }
+        }
+    }
+    instant_hits
+}
+
+fn apply_realtime_batch_and_save_in(
+    base_dir: &std::path::Path,
+    project_id: &str,
+    title: &str,
+    batch_pairs: &[(String, String)],
+    out: &BatchTranslateOutput,
+) -> Result<(usize, Map<String, Value>, usize), String> {
+    let mut proj = load_or_create_project_in(base_dir, project_id, title)
+        .map_err(|e| format!("读取翻译项目失败: {e}"))?;
+    let now = now_unix_secs();
+    let mut index_map: HashMap<String, usize> = proj
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.original.clone(), i))
+        .collect();
+    let locked_set: HashSet<String> = proj
+        .entries
+        .iter()
+        .filter(|e| e.locked)
+        .map(|e| e.original.clone())
+        .collect();
+
+    let mut staged_delta = Map::new();
+    let mut staged_done = 0usize;
+    for (idx, (orig, ctx)) in batch_pairs.iter().enumerate() {
+        let Some(tr) = out.translations.get(&idx) else {
+            continue;
+        };
+        let accepted = if let Some(&ei) = index_map.get(orig) {
+            if proj.entries[ei].locked {
+                false
+            } else {
+                proj.entries[ei].translated = tr.clone();
+                proj.entries[ei].status = TranslationStatus::Machine;
+                proj.entries[ei].warning = out.warnings.get(&idx).cloned();
+                proj.entries[ei].updated_at = now;
+                true
+            }
+        } else {
+            let ei = proj.entries.len();
+            index_map.insert(orig.clone(), ei);
+            proj.entries.push(TranslationEntry {
+                original: orig.clone(),
+                translated: tr.clone(),
+                context: if ctx.is_empty() {
+                    "realtime".into()
+                } else {
+                    ctx.clone()
+                },
+                status: TranslationStatus::Machine,
+                locked: false,
+                warning: out.warnings.get(&idx).cloned(),
+                updated_at: now,
+            });
+            true
+        };
+        if !accepted {
+            continue;
+        }
+        staged_delta.insert(orig.clone(), Value::String(tr.clone()));
+        if orig.contains('\n') {
+            let o_lines: Vec<&str> = orig.lines().collect();
+            let t_lines: Vec<&str> = tr.lines().collect();
+            if o_lines.len() == t_lines.len() {
+                for (ol, tl) in o_lines.into_iter().zip(t_lines.into_iter()) {
+                    if !ol.trim().is_empty()
+                        && !tl.trim().is_empty()
+                        && !locked_set.contains(ol)
+                    {
+                        staged_delta.insert(ol.to_string(), Value::String(tl.to_string()));
+                    }
+                }
+            }
+        }
+        staged_done += 1;
+    }
+
+    if staged_done > 0 {
+        proj.updated_at = now;
+        save_project_atomic_in(base_dir, &proj)
+            .map_err(|e| format!("保存实时翻译失败: {e}"))?;
+    }
+    Ok((staged_done, staged_delta, proj.entries.len()))
 }
 
 fn is_realtime_dialogue_priority(orig: &str, ctx: &str) -> bool {
@@ -2048,6 +2095,111 @@ mod tests {
         assert_eq!(reloaded.entries[0].translated, "乙");
         assert_eq!(reloaded.entries[1].translated, "丙");
         assert_eq!(reloaded.entries[2].translated, "丁");
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn realtime_capture_skips_locked_empty_entry() {
+        let mut proj = TranslationProject::new("rt_lock", "RT Lock");
+        proj.entries.push(TranslationEntry {
+            original: "Locked Line".into(),
+            translated: String::new(),
+            context: "dialogue".into(),
+            status: TranslationStatus::Untranslated,
+            locked: true,
+            warning: None,
+            updated_at: 0,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Unlocked Line".into(),
+            translated: String::new(),
+            context: "dialogue".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: 0,
+        });
+        let captured = vec![
+            ("Locked Line".into(), "renpy.say".into()),
+            ("Unlocked Line".into(), "renpy.say".into()),
+        ];
+        let mut in_flight = HashSet::new();
+        let mut pending_dialogue = Vec::new();
+        let mut pending_ui = Vec::new();
+        let hits = classify_realtime_captured(
+            &proj,
+            &captured,
+            RealtimeMode::LocalPlusAi,
+            false,
+            &mut in_flight,
+            &mut pending_dialogue,
+            &mut pending_ui,
+        );
+        assert!(hits.is_empty());
+        assert!(!in_flight.contains("Locked Line"));
+        assert!(in_flight.contains("Unlocked Line"));
+        assert_eq!(pending_dialogue.len(), 1);
+        assert_eq!(pending_dialogue[0].0, "Unlocked Line");
+    }
+
+    #[test]
+    fn realtime_writeback_skips_locked_entry_and_locked_sublines() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base_dir = std::env::temp_dir().join(format!(
+            "okm_test_rt_lock_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let proj_id = "rt_lock_wb";
+        let mut proj = load_or_create_project_in(&base_dir, proj_id, "RT Lock WB").unwrap();
+        proj.entries.push(TranslationEntry {
+            original: "Secret".into(),
+            translated: String::new(),
+            context: "dialogue".into(),
+            status: TranslationStatus::Untranslated,
+            locked: true,
+            warning: None,
+            updated_at: 0,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "KeepLocked".into(),
+            translated: String::new(),
+            context: "dialogue".into(),
+            status: TranslationStatus::Untranslated,
+            locked: true,
+            warning: None,
+            updated_at: 0,
+        });
+        save_project_atomic_in(&base_dir, &proj).unwrap();
+
+        let batch = vec![
+            ("Secret".into(), "dialogue".into()),
+            ("KeepLocked\nAllowSub".into(), "dialogue".into()),
+        ];
+        let mut translations = HashMap::new();
+        translations.insert(0, "秘密".into());
+        translations.insert(1, "锁定译\n允许译".into());
+        let out = BatchTranslateOutput {
+            translations,
+            warnings: HashMap::new(),
+        };
+
+        let (done, delta, _total) =
+            apply_realtime_batch_and_save_in(&base_dir, proj_id, "RT Lock WB", &batch, &out)
+                .unwrap();
+        assert_eq!(done, 1);
+        assert!(!delta.contains_key("Secret"));
+        assert!(delta.contains_key("KeepLocked\nAllowSub"));
+        assert!(!delta.contains_key("KeepLocked"));
+        assert_eq!(delta.get("AllowSub").and_then(Value::as_str), Some("允许译"));
+
+        let reloaded = load_or_create_project_in(&base_dir, proj_id, "RT Lock WB").unwrap();
+        let secret = reloaded.entries.iter().find(|e| e.original == "Secret").unwrap();
+        assert_eq!(secret.translated, "");
 
         let _ = std::fs::remove_dir_all(&base_dir);
     }
