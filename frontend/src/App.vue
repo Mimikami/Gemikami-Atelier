@@ -156,6 +156,50 @@ const themeOptions: { id: ThemeMode; labelKey: string; icon: unknown }[] = [
         </div>
       </header>
 
+      <div
+        v-if="store.configCorruptions.length > 0 || store.configRecoveryNotice || store.configRecoveryError"
+        class="border-b border-amber-500/30 bg-amber-950/50 px-5 py-2.5 text-xs space-y-2"
+      >
+        <div
+          v-for="item in store.configCorruptions"
+          :key="item.kind"
+          class="flex flex-wrap items-center justify-between gap-3"
+        >
+          <div class="min-w-0 space-y-0.5">
+            <div class="font-semibold text-amber-200">
+              {{ t("configRecovery.title") }}：
+              {{ item.kind === "library" ? t("configRecovery.libraryName") : t("configRecovery.aiProvidersName") }}
+            </div>
+            <div class="break-all font-mono text-[11px] text-amber-300/90">
+              {{ item.path }} — {{ item.error }}
+            </div>
+            <div class="text-[11px] text-amber-200/80">{{ t("configRecovery.desc") }}</div>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              class="rounded-lg border border-amber-400/40 px-2.5 py-1 text-amber-100 hover:bg-amber-500/20"
+              @click="store.reloadConfig(item.kind)"
+            >
+              {{ t("configRecovery.reloadBtn") }}
+            </button>
+            <button
+              type="button"
+              class="rounded-lg bg-amber-600 px-2.5 py-1 font-medium text-white hover:bg-amber-500"
+              @click="store.resetCorruptedConfig(item.kind)"
+            >
+              {{ t("configRecovery.backupResetBtn") }}
+            </button>
+          </div>
+        </div>
+        <p v-if="store.configRecoveryNotice" class="text-[11px] text-emerald-300">
+          {{ t("configRecovery.backupDone", { path: store.configRecoveryNotice }) }}
+        </p>
+        <p v-if="store.configRecoveryError" class="text-[11px] text-rose-300">
+          {{ store.configRecoveryError }}
+        </p>
+      </div>
+
       <main class="flex-1 overflow-y-auto p-6">
         <LibraryView v-if="store.activeTab === 'library'" />
         <SessionView v-else-if="store.activeTab === 'session'" />

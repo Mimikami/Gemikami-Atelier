@@ -31,6 +31,7 @@ use tokio::sync::Mutex as AsyncMutex;
 pub struct AppState {
     library_path: PathBuf,
     library: Mutex<LibraryStore>,
+    library_corruption: Mutex<Option<translation_runtime::ConfigCorruptionIssue>>,
     sessions: Arc<SessionManager>,
     lan_server: AsyncMutex<Option<LanWebUiServer>>,
     ws_bridge: AsyncMutex<Option<WsBridgeServer>>,
@@ -43,10 +44,29 @@ impl AppState {
     pub fn new() -> Self {
         okm_core::logging::init_app_log(env!("CARGO_PKG_VERSION"));
         let library_path = default_library_path();
-        let library = LibraryStore::load_or_default(&library_path).unwrap_or_default();
+        let (library, library_corruption) = match LibraryStore::load_or_default(&library_path) {
+            Ok(lib) => (lib, None),
+            Err(e) => {
+                let err_str = e.to_string();
+                okm_core::logging::append_default_log(
+                    "error",
+                    "library",
+                    &format!("Failed to load {}: {err_str}", library_path.display()),
+                );
+                (
+                    LibraryStore::default(),
+                    Some(translation_runtime::ConfigCorruptionIssue {
+                        kind: "library".to_string(),
+                        path: library_path.display().to_string(),
+                        error: err_str,
+                    }),
+                )
+            }
+        };
         Self {
             library_path,
             library: Mutex::new(library),
+            library_corruption: Mutex::new(library_corruption),
             sessions: Arc::new(SessionManager::new()),
             lan_server: AsyncMutex::new(None),
             ws_bridge: AsyncMutex::new(None),
@@ -54,6 +74,99 @@ impl AppState {
             launch_logs: Arc::new(Mutex::new(Vec::new())),
             translation: Arc::new(translation_runtime::TranslationRuntime::new()),
         }
+    }
+}
+
+fn ensure_library_writable(state: &AppState) -> Result<(), String> {
+    if let Ok(g) = state.library_corruption.lock() {
+        if let Some(ref issue) = *g {
+            return Err(format!(
+                "游戏库配置文件 {} 读取或解析失败，已阻止覆盖保存；请先修复后「重新读取」或点击「备份原件并重置」。错误：{}",
+                issue.path, issue.error
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_config_corruptions(
+    state: State<'_, AppState>,
+) -> Vec<translation_runtime::ConfigCorruptionIssue> {
+    let mut out = Vec::new();
+    if let Ok(g) = state.library_corruption.lock() {
+        if let Some(ref issue) = *g {
+            out.push(issue.clone());
+        }
+    }
+    if let Some(issue) = state.translation.get_ai_corruption() {
+        out.push(issue);
+    }
+    out
+}
+
+#[tauri::command]
+fn reload_corrupted_config(state: State<'_, AppState>, kind: String) -> Result<(), String> {
+    match kind.as_str() {
+        "library" => match LibraryStore::load_or_default(&state.library_path) {
+            Ok(lib) => {
+                if let Ok(mut g) = state.library.lock() {
+                    *g = lib;
+                }
+                if let Ok(mut cg) = state.library_corruption.lock() {
+                    *cg = None;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                if let Ok(mut cg) = state.library_corruption.lock() {
+                    *cg = Some(translation_runtime::ConfigCorruptionIssue {
+                        kind: "library".to_string(),
+                        path: state.library_path.display().to_string(),
+                        error: err_str.clone(),
+                    });
+                }
+                Err(err_str)
+            }
+        },
+        "ai-providers" => {
+            let _ = state.translation.reload_ai_config()?;
+            Ok(())
+        }
+        other => Err(format!("未知配置类型: {other}")),
+    }
+}
+
+#[tauri::command]
+fn backup_and_reset_corrupted_config(
+    state: State<'_, AppState>,
+    kind: String,
+) -> Result<String, String> {
+    match kind.as_str() {
+        "library" => {
+            let bak = if state.library_path.exists() {
+                okm_core::storage::backup_corrupted_file(&state.library_path)
+                    .map_err(|e| e.to_string())?
+                    .display()
+                    .to_string()
+            } else {
+                String::new()
+            };
+            let fresh = LibraryStore::default();
+            fresh
+                .save_atomic(&state.library_path)
+                .map_err(|e| e.to_string())?;
+            if let Ok(mut g) = state.library.lock() {
+                *g = fresh;
+            }
+            if let Ok(mut cg) = state.library_corruption.lock() {
+                *cg = None;
+            }
+            Ok(bak)
+        }
+        "ai-providers" => state.translation.backup_and_reset_ai_config(),
+        other => Err(format!("未知配置类型: {other}")),
     }
 }
 
@@ -125,7 +238,7 @@ fn list_library(state: State<'_, AppState>) -> Result<Vec<GameEntry>, String> {
             }
         }
     }
-    if changed {
+    if changed && ensure_library_writable(&state).is_ok() {
         let _ = guard.save_atomic(&state.library_path);
     }
     Ok(guard.games.clone())
@@ -133,6 +246,7 @@ fn list_library(state: State<'_, AppState>) -> Result<Vec<GameEntry>, String> {
 
 #[tauri::command]
 fn add_game_to_library(state: State<'_, AppState>, exe_path: String) -> Result<GameEntry, String> {
+    ensure_library_writable(&state)?;
     let report = core_detect_game(Path::new(&exe_path)).map_err(|e| e.to_string())?;
     let mut guard = state.library.lock().map_err(|e| e.to_string())?;
     let entry = guard.upsert_from_detection(report);
@@ -148,6 +262,7 @@ fn update_game_config(
     game_id: String,
     config: GameConfig,
 ) -> Result<GameEntry, String> {
+    ensure_library_writable(&state)?;
     let mut guard = state.library.lock().map_err(|e| e.to_string())?;
     let entry = guard
         .update_config(&game_id, config)
@@ -160,6 +275,7 @@ fn update_game_config(
 
 #[tauri::command]
 fn remove_game_from_library(state: State<'_, AppState>, game_id: String) -> Result<(), String> {
+    ensure_library_writable(&state)?;
     let mut guard = state.library.lock().map_err(|e| e.to_string())?;
     guard.remove(&game_id);
     guard
@@ -1712,6 +1828,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_app_info,
+            get_config_corruptions,
+            reload_corrupted_config,
+            backup_and_reset_corrupted_config,
             list_engines,
             run_ipc_selftest,
             detect_game,

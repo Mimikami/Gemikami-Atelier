@@ -584,4 +584,13 @@ export default {
     preserveCharacterNames: "Keep character names untranslated (glossary overrides)",
     preserveCharacterNamesHint: "When enabled, proper personal names keep their original spelling for consistency, while kinship terms, titles, and roles (e.g. Daddy, Father, Uncle, Doctor) are still translated normally. Term glossary entries always take precedence.",
   },
+  configRecovery: {
+    title: "Config file failed to parse",
+    libraryName: "Library (library.json)",
+    aiProvidersName: "AI Providers (ai_providers.json)",
+    desc: "Overwriting the original file is blocked to prevent data loss. Repair it and click Reload, or Back up & Reset.",
+    reloadBtn: "Reload",
+    backupResetBtn: "Back up & Reset",
+    backupDone: "Backed up corrupted file to {path} and reset to defaults.",
+  },
 };

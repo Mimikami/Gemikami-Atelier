@@ -75,6 +75,14 @@ pub struct RealtimeTranslationStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ConfigCorruptionIssue {
+    pub kind: String,
+    pub path: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TranslationProjectUpdatedPayload {
     pub project_id: String,
     pub added: usize,
@@ -96,6 +104,7 @@ struct RealtimeSessionHandle {
 pub struct TranslationRuntime {
     ai_path: PathBuf,
     ai_store: Arc<Mutex<AiProviderStore>>,
+    ai_corruption: Mutex<Option<ConfigCorruptionIssue>>,
     pub project_io_lock: Arc<AsyncMutex<()>>,
     next_batch_job_id: AtomicU64,
     batch_jobs: Arc<AsyncMutex<HashMap<String, BatchJobHandle>>>,
@@ -106,11 +115,33 @@ pub struct TranslationRuntime {
 
 impl TranslationRuntime {
     pub fn new() -> Self {
-        let ai_path = default_ai_providers_path();
-        let ai_store = AiProviderStore::load_or_default(&ai_path).unwrap_or_default();
+        Self::new_with_path(default_ai_providers_path())
+    }
+
+    pub fn new_with_path(ai_path: PathBuf) -> Self {
+        let (ai_store, ai_corruption) = match AiProviderStore::load_or_default(&ai_path) {
+            Ok(store) => (store, None),
+            Err(e) => {
+                let err_str = e.to_string();
+                okm_core::logging::append_default_log(
+                    "error",
+                    "ai-config",
+                    &format!("Failed to load {}: {err_str}", ai_path.display()),
+                );
+                (
+                    AiProviderStore::default(),
+                    Some(ConfigCorruptionIssue {
+                        kind: "ai-providers".to_string(),
+                        path: ai_path.display().to_string(),
+                        error: err_str,
+                    }),
+                )
+            }
+        };
         Self {
             ai_path,
             ai_store: Arc::new(Mutex::new(ai_store)),
+            ai_corruption: Mutex::new(ai_corruption),
             project_io_lock: Arc::new(AsyncMutex::new(())),
             next_batch_job_id: AtomicU64::new(1),
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -118,6 +149,66 @@ impl TranslationRuntime {
             external_glossary: Arc::new(Mutex::new(HashMap::new())),
             project_generations: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn get_ai_corruption(&self) -> Option<ConfigCorruptionIssue> {
+        self.ai_corruption.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn ensure_ai_config_writable(&self) -> Result<(), String> {
+        if let Some(issue) = self.get_ai_corruption() {
+            return Err(format!(
+                "AI 配置文件 {} 读取或解析失败，已阻止覆盖保存；请先修复后「重新读取」或点击「备份原件并重置」。错误：{}",
+                issue.path, issue.error
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn reload_ai_config(&self) -> Result<AiProviderSettingsPublic, String> {
+        match AiProviderStore::load_or_default(&self.ai_path) {
+            Ok(store) => {
+                let pub_cfg = store.to_public();
+                if let Ok(mut guard) = self.ai_store.lock() {
+                    *guard = store;
+                }
+                if let Ok(mut cg) = self.ai_corruption.lock() {
+                    *cg = None;
+                }
+                Ok(pub_cfg)
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                if let Ok(mut cg) = self.ai_corruption.lock() {
+                    *cg = Some(ConfigCorruptionIssue {
+                        kind: "ai-providers".to_string(),
+                        path: self.ai_path.display().to_string(),
+                        error: err_str.clone(),
+                    });
+                }
+                Err(err_str)
+            }
+        }
+    }
+
+    pub fn backup_and_reset_ai_config(&self) -> Result<String, String> {
+        let backup_path = if self.ai_path.exists() {
+            okm_core::storage::backup_corrupted_file(&self.ai_path)
+                .map_err(|e| e.to_string())?
+                .display()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let fresh = AiProviderStore::default();
+        fresh.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        if let Ok(mut guard) = self.ai_store.lock() {
+            *guard = fresh;
+        }
+        if let Ok(mut cg) = self.ai_corruption.lock() {
+            *cg = None;
+        }
+        Ok(backup_path)
     }
 
     pub fn current_project_generation(&self, project_id: &str) -> u64 {
@@ -250,6 +341,7 @@ impl TranslationRuntime {
         &self,
         input: SaveAiProviderInput,
     ) -> Result<AiProviderSettingsPublic, String> {
+        self.ensure_ai_config_writable()?;
         let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
         guard.upsert_provider(input).map_err(|e| e.to_string())?;
         guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
@@ -257,6 +349,7 @@ impl TranslationRuntime {
     }
 
     pub fn delete_ai_provider(&self, id: &str) -> Result<AiProviderSettingsPublic, String> {
+        self.ensure_ai_config_writable()?;
         let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
         guard.delete_provider(id);
         guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
@@ -267,6 +360,7 @@ impl TranslationRuntime {
         &self,
         id: Option<String>,
     ) -> Result<AiProviderSettingsPublic, String> {
+        self.ensure_ai_config_writable()?;
         let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
         guard.active_provider_id = id.filter(|s| !s.trim().is_empty());
         guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
@@ -281,6 +375,7 @@ impl TranslationRuntime {
         custom_system_prompt: String,
         preserve_character_names: Option<bool>,
     ) -> Result<AiProviderSettingsPublic, String> {
+        self.ensure_ai_config_writable()?;
         let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
         if !default_source_lang.trim().is_empty() {
             guard.default_source_lang = default_source_lang.trim().to_string();
@@ -1952,6 +2047,7 @@ mod tests {
         let rt = TranslationRuntime {
             ai_path: PathBuf::from("nonexistent_test_ai_providers.json"),
             ai_store: Arc::new(Mutex::new(store)),
+            ai_corruption: Mutex::new(None),
             project_io_lock: Arc::new(AsyncMutex::new(())),
             next_batch_job_id: AtomicU64::new(1),
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -2226,5 +2322,53 @@ mod tests {
             resolve_project_langs(&new_proj, "auto", "en"),
             ("auto".to_string(), "en".to_string())
         );
+    }
+
+    #[test]
+    fn corrupted_ai_config_blocks_overwrite_until_reloaded_or_backed_up() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "okm_test_ai_corrupt_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("ai_providers.json");
+        let raw_bad = br#"{ "providers": ["#;
+        std::fs::write(&cfg_path, raw_bad).unwrap();
+
+        let rt = TranslationRuntime::new_with_path(cfg_path.clone());
+        assert!(rt.get_ai_corruption().is_some());
+
+        // Saving while corrupted must fail and leave original bytes intact.
+        let save_err = rt.save_ai_global_prefs(
+            "en".into(),
+            "zh-CN".into(),
+            "galgame".into(),
+            String::new(),
+            Some(true),
+        );
+        assert!(save_err.is_err());
+        assert_eq!(std::fs::read(&cfg_path).unwrap(), raw_bad);
+
+        // Backup & reset preserves original bytes in .bak, clears issue, and allows saving.
+        let bak_path = rt.backup_and_reset_ai_config().unwrap();
+        assert!(!bak_path.is_empty());
+        assert_eq!(std::fs::read(&bak_path).unwrap(), raw_bad);
+        assert!(rt.get_ai_corruption().is_none());
+        assert!(rt
+            .save_ai_global_prefs(
+                "en".into(),
+                "zh-CN".into(),
+                "galgame".into(),
+                String::new(),
+                Some(true),
+            )
+            .is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

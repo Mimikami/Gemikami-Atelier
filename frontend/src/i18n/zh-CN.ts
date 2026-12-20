@@ -584,4 +584,13 @@ export default {
     preserveCharacterNames: "人名统一保留原文不翻译（术语表优先）",
     preserveCharacterNamesHint: "开启后，仅真实人物专有姓名保留原文不音译（避免同一人名出现多种译法），Daddy/Father/Uncle 等亲属称谓与头衔身份词仍会正常翻译；若需指定人名译名可在术语表中设置。",
   },
+  configRecovery: {
+    title: "配置文件解析失败",
+    libraryName: "游戏库 (library.json)",
+    aiProvidersName: "AI 提供商 (ai_providers.json)",
+    desc: "已阻止自动覆盖原文件，避免数据丢失。请先手动修复后点击「重新读取」，或点击「备份原件并重置」。",
+    reloadBtn: "重新读取",
+    backupResetBtn: "备份原件并重置",
+    backupDone: "已将损坏原件备份至 {path} 并重置为空配置。",
+  },
 };

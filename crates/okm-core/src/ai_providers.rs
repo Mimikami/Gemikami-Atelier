@@ -345,7 +345,7 @@ pub fn builtin_prompt_presets() -> Vec<PromptPreset> {
 
 impl AiProviderStore {
     pub fn load_or_default(path: &Path) -> Result<Self, CoreError> {
-        if !path.is_file() {
+        if !path.exists() {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;

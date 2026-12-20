@@ -4,12 +4,14 @@ import { listen } from "@tauri-apps/api/event";
 import {
   addGameToLibrary,
   attachProcess,
+  backupAndResetCorruptedConfig,
   backupGameSaves,
   clearLaunchLogs,
   disconnectAllSessions,
   disconnectSession,
   getAppInfo,
   getAiProviderSettings,
+  getConfigCorruptions,
   getFullExternalGlossary,
   getLanWebUiStatus,
   getLaunchLogs,
@@ -25,6 +27,7 @@ import {
   listTranslationProjects,
   previewGlossaryFile,
   previewGlossaryText,
+  reloadCorruptedConfig,
   removeGameFromLibrary,
   runIpcSelftest,
   startDemoSession,
@@ -35,6 +38,7 @@ import {
   type AiProviderSettingsPublic,
   type AppInfo,
   type BatchJobStatus,
+  type ConfigCorruptionIssue,
   type EngineMetadata,
   type GameConfig,
   type GameEntry,
@@ -153,6 +157,9 @@ export const useAppStore = defineStore("app", () => {
   const batchProgressMap = ref<Record<string, BatchJobStatus>>({});
   const realtimeStatusMap = ref<Record<string, RealtimeTranslationStatus>>({});
   const projectRevisionMap = ref<Record<string, number>>({});
+  const configCorruptions = ref<ConfigCorruptionIssue[]>([]);
+  const configRecoveryNotice = ref<string | null>(null);
+  const configRecoveryError = ref<string | null>(null);
   const autoBackupMap = ref<
     Record<
       string,
@@ -206,7 +213,7 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function bootstrap() {
-    const [info, eng, lib, sess, aiSet, aiPre, prmPre, trProjs] = await Promise.all([
+    const [info, eng, lib, sess, aiSet, aiPre, prmPre, trProjs, corrupts] = await Promise.all([
       getAppInfo(),
       listEngines(),
       listLibrary(),
@@ -215,6 +222,7 @@ export const useAppStore = defineStore("app", () => {
       listAiProviderPresets(),
       listPromptPresets(),
       listTranslationProjects(),
+      getConfigCorruptions(),
     ]);
     appInfo.value = info;
     engines.value = eng;
@@ -224,6 +232,7 @@ export const useAppStore = defineStore("app", () => {
     aiPresets.value = aiPre;
     promptPresets.value = prmPre;
     translationProjects.value = trProjs;
+    configCorruptions.value = corrupts;
     if (lib.length > 0 && activeTranslationProjectId.value === "custom-default") {
       const firstSupported = lib.find((g) =>
         isTranslationSupportedEngine(g.config.engineOverride || g.detectedEngine)
@@ -675,9 +684,42 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
+  async function reloadConfig(kind: string) {
+    configRecoveryError.value = null;
+    configRecoveryNotice.value = null;
+    try {
+      await reloadCorruptedConfig(kind);
+      if (kind === "library") library.value = await listLibrary();
+      else if (kind === "ai-providers") aiSettings.value = await getAiProviderSettings();
+      configCorruptions.value = await getConfigCorruptions();
+    } catch (err) {
+      configRecoveryError.value = err instanceof Error ? err.message : String(err);
+      configCorruptions.value = await getConfigCorruptions();
+    }
+  }
+
+  async function resetCorruptedConfig(kind: string) {
+    configRecoveryError.value = null;
+    configRecoveryNotice.value = null;
+    try {
+      const bakPath = await backupAndResetCorruptedConfig(kind);
+      if (kind === "library") library.value = await listLibrary();
+      else if (kind === "ai-providers") aiSettings.value = await getAiProviderSettings();
+      configCorruptions.value = await getConfigCorruptions();
+      configRecoveryNotice.value = bakPath;
+    } catch (err) {
+      configRecoveryError.value = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   return {
     activeTab,
     locale,
+    configCorruptions,
+    configRecoveryNotice,
+    configRecoveryError,
+    reloadConfig,
+    resetCorruptedConfig,
     themeMode,
     resolvedTheme,
     setThemeMode,

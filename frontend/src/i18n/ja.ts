@@ -584,4 +584,13 @@ export default {
     preserveCharacterNames: "人名は原文のまま保持（用語集を優先）",
     preserveCharacterNamesHint: "オンにすると、実在する固有名の人名のみ原文のまま維持し、Daddy・Father・Uncle・お父さん・先生などの親族称謂や役職は通常通り翻訳します（用語集の指定訳が最優先）。",
   },
+  configRecovery: {
+    title: "設定ファイルの読み込みに失敗しました",
+    libraryName: "ライブラリ (library.json)",
+    aiProvidersName: "AI プロバイダ (ai_providers.json)",
+    desc: "データ損失を防ぐため上書き保存を停止しています。修正後に「再読み込み」するか、「バックアップして初期化」を実行してください。",
+    reloadBtn: "再読み込み",
+    backupResetBtn: "バックアップして初期化",
+    backupDone: "破損ファイルを {path} にバックアップし、初期設定にリセットしました。",
+  },
 };

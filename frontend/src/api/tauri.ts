@@ -1014,6 +1014,27 @@ export async function getFullExternalGlossary(): Promise<Record<string, string>>
   return invoke<Record<string, string>>("get_full_external_glossary");
 }
 
+export interface ConfigCorruptionIssue {
+  kind: string;
+  path: string;
+  error: string;
+}
+
+export async function getConfigCorruptions(): Promise<ConfigCorruptionIssue[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<ConfigCorruptionIssue[]>("get_config_corruptions");
+}
+
+export async function reloadCorruptedConfig(kind: string): Promise<void> {
+  if (!isTauriEnv()) return;
+  return invoke<void>("reload_corrupted_config", { kind });
+}
+
+export async function backupAndResetCorruptedConfig(kind: string): Promise<string> {
+  if (!isTauriEnv()) return "";
+  return invoke<string>("backup_and_reset_corrupted_config", { kind });
+}
+
 export async function applyGlossaryToRunningGames(): Promise<number> {
   if (!isTauriEnv()) return 0;
   return invoke<number>("apply_glossary_to_running_games");

@@ -214,6 +214,42 @@ pub fn save_lock_preset(game_id: &str, rules: &[Value]) -> Result<PathBuf, CoreE
     save_lock_preset_in(&default_data_dir(), game_id, rules)
 }
 
+pub fn backup_corrupted_file(path: &Path) -> Result<PathBuf, CoreError> {
+    if !path.exists() {
+        return Err(CoreError::InvalidConfig(format!(
+            "corrupted file does not exist: {}",
+            path.display()
+        )));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config.json");
+    let stamp = format_timestamp_compact();
+    let base = parent.join(format!("{file_name}.corrupt.{stamp}.bak"));
+    let target = if !base.exists() {
+        base
+    } else {
+        let mut chosen = None;
+        for n in 1..=999u32 {
+            let candidate = parent.join(format!("{file_name}.corrupt.{stamp}_{n:02}.bak"));
+            if !candidate.exists() {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        chosen.ok_or_else(|| {
+            CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate unique corrupted backup filename",
+            ))
+        })?
+    };
+    fs::rename(path, &target)?;
+    Ok(target)
+}
+
 pub fn load_lock_preset(game_id: &str) -> Result<Vec<Value>, CoreError> {
     load_lock_preset_in(&default_data_dir(), game_id)
 }
@@ -303,5 +339,21 @@ mod tests {
             .map(|rd| rd.count())
             .unwrap_or(0);
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn backup_corrupted_file_preserves_bytes_and_avoids_overwrite() {
+        let dir = TempDir::new("storage_corrupt");
+        let cfg = dir.0.join("ai_providers.json");
+        fs::write(&cfg, b"{broken-1").unwrap();
+        let bak1 = backup_corrupted_file(&cfg).unwrap();
+        assert!(!cfg.exists());
+        assert_eq!(fs::read(&bak1).unwrap(), b"{broken-1");
+
+        fs::write(&cfg, b"{broken-2").unwrap();
+        let bak2 = backup_corrupted_file(&cfg).unwrap();
+        assert_ne!(bak1, bak2);
+        assert_eq!(fs::read(&bak1).unwrap(), b"{broken-1");
+        assert_eq!(fs::read(&bak2).unwrap(), b"{broken-2");
     }
 }
