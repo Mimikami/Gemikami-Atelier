@@ -22,7 +22,7 @@ const store = useAppStore();
 
 const mode = ref<RealtimeMode>("off");
 const projectId = ref(store.resolveSessionGame(props.sessionId).gameId);
-const providerId = ref<string>(store.aiSettings?.activeProviderId ?? "");
+const providerId = ref<string>("");
 const busy = ref(false);
 const extracting = ref(false);
 const noticeMsg = ref<string | null>(null);
@@ -74,12 +74,17 @@ const selectedTitle = computed(
   () => projectOptions.value.find((o) => o.id === projectId.value)?.title || props.gameTitle || projectId.value
 );
 
+const missingExplicitProvider = computed(() => {
+  if (!providerId.value) return false;
+  return !(store.aiSettings?.providers ?? []).some((p) => p.id === providerId.value);
+});
+
 async function syncInitialStatus() {
   const st = await getSessionTranslationStatus(props.sessionId);
   if (st) {
     mode.value = st.mode;
     projectId.value = st.projectId;
-    if (st.providerId) providerId.value = st.providerId;
+    providerId.value = st.providerId ?? "";
     store.realtimeStatusMap = { ...store.realtimeStatusMap, [props.sessionId]: st };
   }
 }
@@ -219,15 +224,26 @@ function openWorkbench() {
         </select>
 
         <select
-          v-if="store.aiSettings?.providers.length"
+          v-if="store.aiSettings?.providers.length || providerId"
           v-model="providerId"
           :disabled="busy"
           class="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-200 outline-none focus:border-indigo-500"
         >
-          <option v-for="p in store.aiSettings.providers" :key="p.id" :value="p.id">
+          <option value="">{{ t("translation.useActiveProvider") }}</option>
+          <option v-if="missingExplicitProvider" :value="providerId" disabled>
+            {{ liveStatus?.providerName || providerId }} ({{ t("translation.providerMissing") }})
+          </option>
+          <option v-for="p in store.aiSettings?.providers ?? []" :key="p.id" :value="p.id">
             {{ p.name }} ({{ p.model || p.protocol }})
           </option>
         </select>
+
+        <span
+          v-if="liveStatus?.aiPaused"
+          class="rounded bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-300"
+        >
+          {{ t("translation.aiPausedBadge") }}
+        </span>
       </div>
 
       <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">

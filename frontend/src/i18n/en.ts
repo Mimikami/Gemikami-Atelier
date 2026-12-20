@@ -449,6 +449,8 @@ export default {
     clearAllOnlyLocked: "No unlocked entries to clear ({locked} locked entries preserved)",
     clearAllEmpty: "No entries to clear in this project",
     useActiveProvider: "Use Active Default AI Provider",
+    providerMissing: "Deleted or unavailable",
+    aiPausedBadge: "AI paused (local dict active)",
     scopeUntranslated: "Untranslated Only",
     scopeUnlocked: "All Unlocked Entries",
     batchStartBtn: "AI Batch Translate",

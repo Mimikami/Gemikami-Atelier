@@ -488,10 +488,8 @@ impl AiProviderStore {
     }
 
     pub fn resolve_provider(&self, provider_id: Option<&str>) -> Option<&AiProviderConfig> {
-        if let Some(pid) = provider_id.filter(|s| !s.trim().is_empty()) {
-            if let Some(found) = self.providers.iter().find(|p| p.id == pid) {
-                return Some(found);
-            }
+        if let Some(pid) = provider_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self.providers.iter().find(|p| p.id == pid);
         }
         if let Some(active) = self.active_provider_id.as_deref() {
             if let Some(found) = self.providers.iter().find(|p| p.id == active) {
@@ -654,5 +652,58 @@ mod tests {
         assert!(reloaded.resolved_system_prompt().contains(PRESERVE_NAMES_PROMPT_RULE));
         reloaded.preserve_character_names = false;
         assert!(!reloaded.resolved_system_prompt().contains(PRESERVE_NAMES_PROMPT_RULE));
+    }
+
+    #[test]
+    fn resolve_provider_strict_when_explicit_id_deleted() {
+        let mut store = AiProviderStore::default();
+        let local = store
+            .upsert_provider(SaveAiProviderInput {
+                id: Some("local".into()),
+                name: "Local Ollama".into(),
+                preset_id: None,
+                protocol: AiProtocol::OpenAiCompatible,
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                api_key: None,
+                model: "qwen".into(),
+                custom_headers: HashMap::new(),
+                proxy_url: None,
+                temperature: 0.2,
+                max_tokens: None,
+                timeout_secs: 30,
+                batch_size: 10,
+                concurrency: 1,
+                is_custom: true,
+            })
+            .unwrap();
+        let cloud = store
+            .upsert_provider(SaveAiProviderInput {
+                id: Some("cloud".into()),
+                name: "Cloud API".into(),
+                preset_id: None,
+                protocol: AiProtocol::OpenAiCompatible,
+                base_url: "https://api.example.com/v1".into(),
+                api_key: Some("sk-cloud".into()),
+                model: "gpt".into(),
+                custom_headers: HashMap::new(),
+                proxy_url: None,
+                temperature: 0.2,
+                max_tokens: None,
+                timeout_secs: 30,
+                batch_size: 10,
+                concurrency: 1,
+                is_custom: true,
+            })
+            .unwrap();
+        assert_eq!(
+            store.resolve_provider(Some("local")).map(|p| p.id.as_str()),
+            Some(local.id.as_str())
+        );
+        assert!(store.delete_provider("local"));
+        assert!(store.resolve_provider(Some("local")).is_none());
+        assert_eq!(
+            store.resolve_provider(None).map(|p| p.id.as_str()),
+            Some(cloud.id.as_str())
+        );
     }
 }

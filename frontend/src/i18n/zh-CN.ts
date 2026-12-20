@@ -449,6 +449,8 @@ export default {
     clearAllOnlyLocked: "没有可清空的未锁定文本（已保留 {locked} 条已锁定条目）",
     clearAllEmpty: "当前项目没有可清空的文本",
     useActiveProvider: "使用当前默认 AI 提供商",
+    providerMissing: "已失效或被删除",
+    aiPausedBadge: "AI 已暂停（本地译文生效中）",
     scopeUntranslated: "仅翻译未译条目",
     scopeUnlocked: "重译全部未锁定条目",
     batchStartBtn: "AI 批量翻译",

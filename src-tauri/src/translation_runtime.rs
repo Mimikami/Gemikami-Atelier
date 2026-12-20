@@ -58,6 +58,10 @@ pub struct RealtimeTranslationStatus {
     pub project_id: String,
     pub mode: RealtimeMode,
     pub provider_id: Option<String>,
+    #[serde(default)]
+    pub provider_name: Option<String>,
+    #[serde(default)]
+    pub ai_paused: bool,
     pub dict_size: usize,
     pub hit_count: u64,
     pub miss_count: u64,
@@ -294,10 +298,16 @@ impl TranslationRuntime {
         provider_id: Option<&str>,
     ) -> Result<(AiProviderConfig, String, String, String, String), String> {
         let guard = self.ai_store.lock().map_err(|e| e.to_string())?;
-        let provider = guard
-            .resolve_provider(provider_id)
-            .cloned()
-            .ok_or_else(|| "请先在「AI 提供商」页面添加并启用至少一个 AI 提供商".to_string())?;
+        let explicit_id = provider_id.map(str::trim).filter(|s| !s.is_empty());
+        let provider = guard.resolve_provider(explicit_id).cloned().ok_or_else(|| {
+            if let Some(pid) = explicit_id {
+                format!(
+                    "指定的 AI 提供商（{pid}）已失效或被删除，已暂停翻译；请重新选择提供商或切换为「跟随默认」"
+                )
+            } else {
+                "请先在「AI 提供商」页面添加并启用至少一个 AI 提供商".to_string()
+            }
+        })?;
         let key = AiProviderStore::decrypt_api_key(&provider).map_err(|e| e.to_string())?;
         let sys_prompt = guard.resolved_system_prompt();
         let src_lang = guard.default_source_lang.clone();
@@ -807,6 +817,10 @@ impl TranslationRuntime {
         provider_id: Option<String>,
         extra_glossary_path: Option<String>,
     ) -> Result<RealtimeTranslationStatus, String> {
+        let provider_id = provider_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
         // Cancel previous poller for this session if any
         if let Some(prev) = self.realtime_sessions.lock().await.remove(&session_id) {
             prev.cancel.store(true, Ordering::Relaxed);
@@ -826,6 +840,8 @@ impl TranslationRuntime {
                 project_id,
                 mode: RealtimeMode::Off,
                 provider_id,
+                provider_name: None,
+                ai_paused: false,
                 dict_size: 0,
                 hit_count: 0,
                 miss_count: 0,
@@ -838,9 +854,17 @@ impl TranslationRuntime {
         }
 
         // Validate AI provider upfront if LocalPlusAi
-        if mode == RealtimeMode::LocalPlusAi {
-            let _ = self.resolve_provider_and_key(provider_id.as_deref())?;
-        }
+        let bound_provider_name: Option<String> = if mode == RealtimeMode::LocalPlusAi {
+            let (resolved_cfg, _, _, _, _) =
+                self.resolve_provider_and_key(provider_id.as_deref())?;
+            if provider_id.is_some() {
+                Some(resolved_cfg.name)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let dict_size = self
             .sync_session_dict(
@@ -868,6 +892,8 @@ impl TranslationRuntime {
             project_id: project_id.clone(),
             mode,
             provider_id: provider_id.clone(),
+            provider_name: bound_provider_name.clone(),
+            ai_paused: false,
             dict_size,
             hit_count: 0,
             miss_count: 0,
@@ -924,12 +950,25 @@ impl TranslationRuntime {
                             match runtime.resolve_provider_and_key(provider_id.as_deref()) {
                                 Ok(cfg) => cfg,
                                 Err(err_str) => {
+                                    ai_paused = true;
+                                    join_set.abort_all();
+                                    pending_dialogue.clear();
+                                    pending_ui.clear();
+                                    in_flight.clear();
+                                    let display_err = if let Some(ref pname) = bound_provider_name {
+                                        format!(
+                                            "指定的 AI 提供商「{pname}」已失效或被删除，已暂停 AI 补翻（本地译文继续生效），请重新选择提供商"
+                                        )
+                                    } else {
+                                        err_str
+                                    };
                                     let updated = {
                                         let mut guard = runtime.realtime_sessions.lock().await;
                                         let Some(handle) = guard.get_mut(&session_id) else {
                                             break;
                                         };
-                                        handle.status.last_error = Some(err_str);
+                                        handle.status.ai_paused = true;
+                                        handle.status.last_error = Some(display_err);
                                         handle.status.clone()
                                     };
                                     let _ = app_handle.emit("okm:realtime-translation", updated);
@@ -1177,6 +1216,9 @@ impl TranslationRuntime {
                             handle.status.hit_count = latest_hit_count;
                             handle.status.miss_count = latest_miss_count;
                             handle.status.ai_translated_count += ai_done_now;
+                            if ai_paused {
+                                handle.status.ai_paused = true;
+                            }
                             if ai_err_now.is_some() {
                                 handle.status.last_error = ai_err_now;
                             } else if ai_done_now > 0 {
@@ -1698,5 +1740,41 @@ mod tests {
         let b5 = pop_next_realtime_batch(&mut dialogue, &mut ui, 4, 10, 600);
         assert_eq!(b5.len(), 1);
         assert_eq!(b5[0].0.len(), 800);
+    }
+
+    #[test]
+    fn resolve_provider_and_key_rejects_deleted_explicit_id() {
+        let mut store = AiProviderStore::default();
+        store
+            .upsert_provider(SaveAiProviderInput {
+                id: Some("other".into()),
+                name: "Other Cloud".into(),
+                preset_id: None,
+                protocol: okm_core::ai_providers::AiProtocol::OpenAiCompatible,
+                base_url: "https://api.example.com/v1".into(),
+                api_key: Some("sk-other".into()),
+                model: "gpt".into(),
+                custom_headers: HashMap::new(),
+                proxy_url: None,
+                temperature: 0.2,
+                max_tokens: None,
+                timeout_secs: 30,
+                batch_size: 10,
+                concurrency: 1,
+                is_custom: true,
+            })
+            .unwrap();
+        let rt = TranslationRuntime {
+            ai_path: PathBuf::from("nonexistent_test_ai_providers.json"),
+            ai_store: Arc::new(Mutex::new(store)),
+            project_io_lock: Arc::new(AsyncMutex::new(())),
+            batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
+            realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            external_glossary: Arc::new(Mutex::new(HashMap::new())),
+            project_generations: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let err = rt.resolve_provider_and_key(Some("deleted_local")).unwrap_err();
+        assert!(err.contains("deleted_local"));
+        assert!(rt.resolve_provider_and_key(None).is_ok());
     }
 }

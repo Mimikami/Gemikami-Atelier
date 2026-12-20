@@ -449,6 +449,8 @@ export default {
     clearAllOnlyLocked: "消去できる未ロック項目がありません（ロック済 {locked} 件を保持）",
     clearAllEmpty: "消去できるテキストがありません",
     useActiveProvider: "デフォルト AI プロバイダを使用",
+    providerMissing: "削除済みまたは無効",
+    aiPausedBadge: "AI 一時停止中（ローカル辞書有効）",
     scopeUntranslated: "未翻訳のみ",
     scopeUnlocked: "未ロック全てを再翻訳",
     batchStartBtn: "AI 一括翻訳",
