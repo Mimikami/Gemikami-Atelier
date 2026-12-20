@@ -53,7 +53,16 @@ pub fn save_project_atomic_in(
     let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(project)?;
     fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, &path)?;
+    let backoffs = [10u64, 30u64];
+    for attempt in 0..=backoffs.len() {
+        match fs::rename(&tmp, &path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < backoffs.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(backoffs[attempt]));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(path)
 }
 
