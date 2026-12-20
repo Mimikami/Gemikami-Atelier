@@ -484,6 +484,438 @@ pub fn is_common_english_ui_word(s: &str) -> bool {
     )
 }
 
+fn normalize_role_token(word: &str) -> String {
+    word.trim_matches(|c: char| {
+        matches!(
+            c,
+            '.' | '!' | '?' | ':' | ',' | '#' | '-' | '(' | ')' | '"' | '\''
+        )
+    })
+    .to_ascii_lowercase()
+}
+
+pub fn is_common_kinship_or_role_word(word: &str) -> bool {
+    matches!(
+        normalize_role_token(word).as_str(),
+        "dad"
+            | "daddy"
+            | "papa"
+            | "pa"
+            | "father"
+            | "stepdad"
+            | "stepfather"
+            | "step-dad"
+            | "step-father"
+            | "mom"
+            | "mommy"
+            | "mum"
+            | "mummy"
+            | "mama"
+            | "ma"
+            | "mother"
+            | "stepmom"
+            | "stepmother"
+            | "step-mom"
+            | "step-mother"
+            | "uncle"
+            | "aunt"
+            | "auntie"
+            | "aunty"
+            | "brother"
+            | "bro"
+            | "stepbrother"
+            | "step-brother"
+            | "sister"
+            | "sis"
+            | "stepsister"
+            | "step-sister"
+            | "grandpa"
+            | "granddad"
+            | "grandfather"
+            | "grandma"
+            | "granny"
+            | "grandmother"
+            | "gramps"
+            | "nana"
+            | "son"
+            | "stepson"
+            | "daughter"
+            | "stepdaughter"
+            | "cousin"
+            | "nephew"
+            | "niece"
+            | "husband"
+            | "wife"
+            | "hubby"
+            | "boyfriend"
+            | "girlfriend"
+            | "lover"
+            | "partner"
+            | "parent"
+            | "parents"
+            | "family"
+            | "child"
+            | "kid"
+            | "kids"
+            | "baby"
+            | "twin"
+            | "twins"
+            | "sibling"
+            | "siblings"
+            | "mr"
+            | "mrs"
+            | "ms"
+            | "miss"
+            | "sir"
+            | "madam"
+            | "ma'am"
+            | "master"
+            | "mistress"
+            | "lord"
+            | "lady"
+            | "king"
+            | "queen"
+            | "prince"
+            | "princess"
+            | "duke"
+            | "duchess"
+            | "baron"
+            | "baroness"
+            | "count"
+            | "countess"
+            | "emperor"
+            | "empress"
+            | "knight"
+            | "paladin"
+            | "hero"
+            | "heroine"
+            | "villain"
+            | "demon"
+            | "god"
+            | "goddess"
+            | "saint"
+            | "witch"
+            | "wizard"
+            | "mage"
+            | "priest"
+            | "priestess"
+            | "nun"
+            | "monk"
+            | "bishop"
+            | "elder"
+            | "chief"
+            | "captain"
+            | "commander"
+            | "general"
+            | "admiral"
+            | "sergeant"
+            | "lieutenant"
+            | "colonel"
+            | "officer"
+            | "soldier"
+            | "guard"
+            | "guards"
+            | "sentinel"
+            | "warrior"
+            | "assassin"
+            | "thief"
+            | "bandit"
+            | "pirate"
+            | "mercenary"
+            | "adventurer"
+            | "guildmaster"
+            | "doctor"
+            | "dr"
+            | "nurse"
+            | "therapist"
+            | "counselor"
+            | "professor"
+            | "prof"
+            | "teacher"
+            | "sensei"
+            | "tutor"
+            | "principal"
+            | "headmaster"
+            | "headmistress"
+            | "dean"
+            | "coach"
+            | "instructor"
+            | "mentor"
+            | "student"
+            | "classmate"
+            | "roommate"
+            | "schoolmate"
+            | "senpai"
+            | "kouhai"
+            | "boss"
+            | "manager"
+            | "director"
+            | "president"
+            | "ceo"
+            | "secretary"
+            | "assistant"
+            | "receptionist"
+            | "clerk"
+            | "cashier"
+            | "waiter"
+            | "waitress"
+            | "bartender"
+            | "barmaid"
+            | "chef"
+            | "cook"
+            | "baker"
+            | "shopkeeper"
+            | "merchant"
+            | "vendor"
+            | "trader"
+            | "innkeeper"
+            | "landlord"
+            | "landlady"
+            | "butler"
+            | "maid"
+            | "servant"
+            | "slave"
+            | "driver"
+            | "pilot"
+            | "mechanic"
+            | "engineer"
+            | "scientist"
+            | "researcher"
+            | "detective"
+            | "inspector"
+            | "police"
+            | "cop"
+            | "sheriff"
+            | "judge"
+            | "lawyer"
+            | "attorney"
+            | "mayor"
+            | "governor"
+            | "minister"
+            | "senator"
+            | "reporter"
+            | "journalist"
+            | "photographer"
+            | "actor"
+            | "actress"
+            | "singer"
+            | "idol"
+            | "model"
+            | "dancer"
+            | "artist"
+            | "writer"
+            | "bouncer"
+            | "bodyguard"
+            | "trainer"
+            | "farmer"
+            | "blacksmith"
+            | "alchemist"
+            | "healer"
+            | "librarian"
+            | "neighbor"
+            | "neighbour"
+            | "friend"
+            | "stranger"
+            | "guest"
+            | "customer"
+            | "client"
+            | "patient"
+            | "passenger"
+            | "pedestrian"
+            | "villager"
+            | "townsperson"
+            | "citizen"
+            | "crowd"
+            | "audience"
+            | "everyone"
+            | "everybody"
+            | "all"
+            | "both"
+            | "nobody"
+            | "someone"
+            | "somebody"
+            | "anyone"
+            | "narrator"
+            | "announcer"
+            | "system"
+            | "voice"
+            | "voices"
+            | "phone"
+            | "radio"
+            | "tv"
+            | "host"
+            | "hostess"
+            | "man"
+            | "woman"
+            | "boy"
+            | "girl"
+            | "guy"
+            | "gentleman"
+            | "person"
+            | "people"
+            | "men"
+            | "women"
+            | "boys"
+            | "girls"
+            | "masked"
+            | "hooded"
+            | "figure"
+            | "creature"
+            | "monster"
+            | "spirit"
+            | "ghost"
+            | "robot"
+    )
+}
+
+pub fn has_translatable_kinship_or_role(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    const JA_TERMS: &[&str] = &[
+        "お父さん",
+        "お父様",
+        "父",
+        "パパ",
+        "お母さん",
+        "お母様",
+        "母",
+        "ママ",
+        "おじさん",
+        "おじさま",
+        "叔父",
+        "伯父",
+        "おばさん",
+        "おばさま",
+        "叔母",
+        "伯母",
+        "お兄さん",
+        "お兄ちゃん",
+        "兄",
+        "兄貴",
+        "お姉さん",
+        "お姉ちゃん",
+        "姉",
+        "弟",
+        "妹",
+        "おじいさん",
+        "おじいちゃん",
+        "祖父",
+        "おばあさん",
+        "おばあちゃん",
+        "祖母",
+        "先生",
+        "医者",
+        "看護師",
+        "校長",
+        "教頭",
+        "先輩",
+        "後輩",
+        "クラスメイト",
+        "同級生",
+        "友達",
+        "友人",
+        "上司",
+        "部下",
+        "社長",
+        "店長",
+        "店員",
+        "店主",
+        "執事",
+        "メイド",
+        "女中",
+        "使用人",
+        "王様",
+        "国王",
+        "王妃",
+        "王子",
+        "王女",
+        "姫",
+        "騎士",
+        "兵士",
+        "衛兵",
+        "門番",
+        "村人",
+        "町人",
+        "住民",
+        "市民",
+        "通行人",
+        "客",
+        "男",
+        "女",
+        "少年",
+        "少女",
+        "青年",
+        "老人",
+        "老婆",
+        "子供",
+        "謎の声",
+        "声",
+        "誰か",
+        "みんな",
+        "全員",
+        "ナレーター",
+        "語り手",
+        "システム",
+    ];
+    if JA_TERMS.iter().any(|term| t == *term || t.ends_with(term)) {
+        return true;
+    }
+
+    let t_lower = t.to_lowercase();
+    const RU_TERMS: &[&str] = &[
+        "папа",
+        "папочка",
+        "отец",
+        "мама",
+        "мамочка",
+        "мать",
+        "дядя",
+        "тётя",
+        "тетя",
+        "брат",
+        "сестра",
+        "дедушка",
+        "бабушка",
+        "доктор",
+        "врач",
+        "учитель",
+        "страж",
+        "охранник",
+        "незнакомец",
+        "голос",
+        "мужчина",
+        "женщина",
+        "парень",
+        "девушка",
+        "мальчик",
+        "девочка",
+        "босс",
+        "король",
+        "королева",
+        "принц",
+        "принцесса",
+        "рассказчик",
+    ];
+    if RU_TERMS.iter().any(|term| t_lower == *term || t_lower.ends_with(term)) {
+        return true;
+    }
+
+    let words: Vec<&str> = t.split_whitespace().collect();
+    if words.len() == 1 {
+        return is_common_kinship_or_role_word(words[0]);
+    }
+    words.iter().enumerate().any(|(idx, w)| {
+        let lw = normalize_role_token(w);
+        if lw == "king" {
+            idx == 0
+        } else {
+            is_common_kinship_or_role_word(w)
+        }
+    })
+}
+
 pub fn looks_like_standalone_person_name(s: &str) -> bool {
     let t = s.trim();
     if t.is_empty() || t.len() > 40 {
@@ -497,6 +929,9 @@ pub fn looks_like_standalone_person_name(s: &str) -> bool {
         return false;
     }
     if is_common_english_ui_word(t) {
+        return false;
+    }
+    if has_translatable_kinship_or_role(t) {
         return false;
     }
     let all_caps_short = t.len() <= 8
@@ -573,7 +1008,11 @@ pub fn check_translation_quality_issue(
     let o = original.trim();
     let t = translated.trim();
     if !o.is_empty() && t.eq_ignore_ascii_case(o) {
-        if is_standalone_speaker_context(context) {
+        if has_translatable_kinship_or_role(o) {
+            return Some("untranslated_echo");
+        }
+        if preserve_names && is_standalone_speaker_context(context) && !is_common_english_ui_word(o)
+        {
             return None;
         }
         let short_upper_token = o.len() <= 8
@@ -603,7 +1042,7 @@ pub fn check_translation_quality_issue(
 pub fn build_quality_retry_instruction(target_lang: &str) -> String {
     let base = "【质量纠错重试】上一轮输出存在控制符/变量插值损坏（如把 [mom] 译成 [妈]、丢失或破坏 {i}...{/i}、或擅自新增 []/{}）或质量异常。请严格保留原文中的全部 [...] 变量名、{...} 标签与控制符一字不改，严禁翻译括号内名称或新增括号。";
     if target_lang.trim().to_ascii_lowercase().starts_with("zh") {
-        format!("{base}同时请将全部条目完整翻译为自然流畅的简体中文，严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子/界面词。")
+        format!("{base}同时请将全部条目完整翻译为自然流畅的简体中文，严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子、界面词或亲属/职业/身份称谓词（如 Daddy、Father、Uncle、Mom、Doctor、Guard 等必须翻译为中文）。")
     } else {
         format!("{base}请将全部条目完整且忠实地翻译为目标语言（{target_lang}），严禁原样照抄未翻译语句。")
     }
@@ -1423,7 +1862,8 @@ pub async fn translate_batch(
                             || latin_word_count(&item.original) >= 2
                             || contains_cyrillic(&item.original)
                             || contains_kana(&item.original)
-                            || is_common_english_ui_word(&item.original);
+                            || is_common_english_ui_word(&item.original)
+                            || has_translatable_kinship_or_role(&item.original);
                         if drop_echo {
                             translations.remove(&item.index);
                         }
@@ -1717,6 +2157,49 @@ mod tests {
                 "renpy.string",
                 true
             ),
+            None
+        );
+
+        // Kinship / title / role terms must be translated even in speaker contexts
+        for term in [
+            "Daddy",
+            "Father",
+            "Uncle",
+            "Uncle Tom",
+            "Dr. Smith",
+            "お父さん",
+            "村人",
+            "Дядя",
+        ] {
+            assert!(
+                !looks_like_standalone_person_name(term),
+                "{term} should not be treated as a standalone proper name"
+            );
+            assert_eq!(
+                check_translation_quality_issue(term, term, "zh-CN", "renpy.who", true),
+                Some("untranslated_echo"),
+                "{term} in speaker context should trigger echo retry"
+            );
+            assert_eq!(
+                check_translation_quality_issue(term, term, "zh-CN", "renpy.string", true),
+                Some("untranslated_echo"),
+                "{term} in string context should trigger echo retry"
+            );
+        }
+        assert_eq!(
+            check_translation_quality_issue("Uncle Tom", "Tom叔叔", "zh-CN", "renpy.who", true),
+            None
+        );
+        assert_eq!(
+            check_translation_quality_issue("Stephen King", "Stephen King", "zh-CN", "speaker", true),
+            None
+        );
+        assert_eq!(
+            check_translation_quality_issue("アリス", "アリス", "zh-CN", "speaker", true),
+            None
+        );
+        assert_eq!(
+            check_translation_quality_issue("Helen", "Helen", "zh-CN", "speaker", true),
             None
         );
     }

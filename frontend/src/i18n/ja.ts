@@ -572,6 +572,6 @@ export default {
     promptPreset: "プロンプトプリセット",
     customPromptPlaceholder: "カスタムシステムプロンプトを入力...",
     preserveCharacterNames: "人名は原文のまま保持（用語集を優先）",
-    preserveCharacterNamesHint: "オンにすると、話者名やセリフ内の人名を音訳せず原文のまま維持します（用語集に登録した名前のみ指定訳を使用）。",
+    preserveCharacterNamesHint: "オンにすると、実在する固有名の人名のみ原文のまま維持し、Daddy・Father・Uncle・お父さん・先生などの親族称謂や役職は通常通り翻訳します（用語集の指定訳が最優先）。",
   },
 };

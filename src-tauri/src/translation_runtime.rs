@@ -289,13 +289,6 @@ impl TranslationRuntime {
         Ok(guard.to_public())
     }
 
-    pub fn preserve_character_names(&self) -> bool {
-        self.ai_store
-            .lock()
-            .map(|g| g.preserve_character_names)
-            .unwrap_or(true)
-    }
-
     pub fn resolve_provider_and_key(
         &self,
         provider_id: Option<&str>,
@@ -458,7 +451,6 @@ impl TranslationRuntime {
 
         let (provider, key, sys_prompt, default_src, default_tgt) =
             self.resolve_provider_and_key(provider_id.as_deref())?;
-        let preserve_names = self.preserve_character_names();
 
         let (items_to_translate, terms, src_lang, tgt_lang) = {
             let _io = self.project_io_lock.lock().await;
@@ -466,13 +458,6 @@ impl TranslationRuntime {
             let selected_set: HashSet<String> = selected_originals.into_iter().collect();
             let mut items = Vec::new();
             for (idx, entry) in proj.entries.iter().enumerate() {
-                if preserve_names
-                    && scope != BatchScope::Selected
-                    && okm_core::ai_client::is_standalone_speaker_context(&entry.context)
-                    && !proj.term_glossary.contains_key(&entry.original)
-                {
-                    continue;
-                }
                 let take = match scope {
                     BatchScope::UntranslatedOnly => {
                         !entry.locked && entry.translated.trim().is_empty()
@@ -1008,26 +993,24 @@ impl TranslationRuntime {
                                 .filter(|(orig, _)| orig.contains('\n'))
                                 .flat_map(|(orig, _)| orig.lines().map(|l| l.to_string()))
                                 .collect();
-                            let preserve_names = runtime.preserve_character_names();
                             for (orig, ctx) in &newly_captured {
                                 if !is_translatable_text(orig) {
                                     continue;
                                 }
-                                if preserve_names
-                                    && okm_core::ai_client::is_standalone_speaker_context(ctx)
-                                {
-                                    if let Some(gloss_tr) = proj.term_glossary.get(orig) {
-                                        if !gloss_tr.trim().is_empty() {
-                                            instant_hits.insert(
-                                                orig.clone(),
-                                                Value::String(gloss_tr.clone()),
-                                            );
-                                        }
-                                    }
-                                    continue;
-                                }
                                 if let Some(existing_tr) = translated_map.get(orig) {
                                     instant_hits.insert(orig.clone(), Value::String(existing_tr.clone()));
+                                } else if okm_core::ai_client::is_standalone_speaker_context(ctx)
+                                    && proj
+                                        .term_glossary
+                                        .get(orig)
+                                        .is_some_and(|g| !g.trim().is_empty())
+                                {
+                                    if let Some(gloss_tr) = proj.term_glossary.get(orig) {
+                                        instant_hits.insert(
+                                            orig.clone(),
+                                            Value::String(gloss_tr.clone()),
+                                        );
+                                    }
                                 } else if mode == RealtimeMode::LocalPlusAi {
                                     if !orig.contains('\n') && multiline_sublines.contains(orig) {
                                         continue;
@@ -1062,7 +1045,8 @@ impl TranslationRuntime {
                 }
 
                 let has_dialogue = pending_ai.iter().any(|(_, c)| {
-                    matches!(
+                    okm_core::ai_client::is_standalone_speaker_context(c)
+                        || matches!(
                         c.as_str(),
                         "message"
                             | "window"

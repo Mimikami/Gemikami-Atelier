@@ -572,6 +572,6 @@ export default {
     promptPreset: "Prompt Style Preset",
     customPromptPlaceholder: "Enter custom system prompt...",
     preserveCharacterNames: "Keep character names untranslated (glossary overrides)",
-    preserveCharacterNamesHint: "When enabled, speaker name boxes and character names inside dialogue keep their original spelling unless explicitly mapped in the term glossary.",
+    preserveCharacterNamesHint: "When enabled, proper personal names keep their original spelling for consistency, while kinship terms, titles, and roles (e.g. Daddy, Father, Uncle, Doctor) are still translated normally. Term glossary entries always take precedence.",
   },
 };

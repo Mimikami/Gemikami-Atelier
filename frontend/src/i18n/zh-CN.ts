@@ -572,6 +572,6 @@ export default {
     promptPreset: "提示词风格预设",
     customPromptPlaceholder: "输入自定义系统提示词...",
     preserveCharacterNames: "人名统一保留原文不翻译（术语表优先）",
-    preserveCharacterNamesHint: "开启后，独立说话人名框及对话句中人物姓名均保留原文不音译，避免同一人名出现多种译法；若需译名可在术语表中指定。",
+    preserveCharacterNamesHint: "开启后，仅真实人物专有姓名保留原文不音译（避免同一人名出现多种译法），Daddy/Father/Uncle 等亲属称谓与头衔身份词仍会正常翻译；若需指定人名译名可在术语表中设置。",
   },
 };
