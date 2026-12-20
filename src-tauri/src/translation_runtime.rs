@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -81,6 +81,7 @@ pub struct TranslationProjectUpdatedPayload {
 }
 
 struct BatchJobHandle {
+    job_id: u64,
     cancel: Arc<AtomicBool>,
     status: BatchJobStatus,
 }
@@ -94,6 +95,7 @@ pub struct TranslationRuntime {
     ai_path: PathBuf,
     ai_store: Arc<Mutex<AiProviderStore>>,
     pub project_io_lock: Arc<AsyncMutex<()>>,
+    next_batch_job_id: AtomicU64,
     batch_jobs: Arc<AsyncMutex<HashMap<String, BatchJobHandle>>>,
     realtime_sessions: Arc<AsyncMutex<HashMap<String, RealtimeSessionHandle>>>,
     external_glossary: Arc<Mutex<HashMap<String, String>>>,
@@ -108,6 +110,7 @@ impl TranslationRuntime {
             ai_path,
             ai_store: Arc::new(Mutex::new(ai_store)),
             project_io_lock: Arc::new(AsyncMutex::new(())),
+            next_batch_job_id: AtomicU64::new(1),
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
             realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             external_glossary: Arc::new(Mutex::new(HashMap::new())),
@@ -441,6 +444,43 @@ impl TranslationRuntime {
         }
     }
 
+    async fn try_reserve_batch_job(
+        &self,
+        project_id: &str,
+    ) -> Result<(u64, Arc<AtomicBool>), String> {
+        let mut guard = self.batch_jobs.lock().await;
+        if let Some(existing) = guard.get(project_id) {
+            if existing.status.running {
+                return Err("该项目已有批量翻译任务正在运行中".into());
+            }
+        }
+        let job_id = self.next_batch_job_id.fetch_add(1, Ordering::Relaxed);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        guard.insert(
+            project_id.to_string(),
+            BatchJobHandle {
+                job_id,
+                cancel: Arc::clone(&cancel_flag),
+                status: BatchJobStatus {
+                    project_id: project_id.to_string(),
+                    running: true,
+                    total: 0,
+                    completed: 0,
+                    failed: 0,
+                    last_error: None,
+                },
+            },
+        );
+        Ok((job_id, cancel_flag))
+    }
+
+    async fn release_batch_job_if_matches(&self, project_id: &str, job_id: u64) {
+        let mut guard = self.batch_jobs.lock().await;
+        if guard.get(project_id).is_some_and(|h| h.job_id == job_id) {
+            guard.remove(project_id);
+        }
+    }
+
     pub async fn start_batch_translation(
         self: &Arc<Self>,
         app_handle: AppHandle,
@@ -451,21 +491,26 @@ impl TranslationRuntime {
         scope: BatchScope,
         selected_originals: Vec<String>,
     ) -> Result<BatchJobStatus, String> {
-        {
-            let guard = self.batch_jobs.lock().await;
-            if let Some(existing) = guard.get(&project_id) {
-                if existing.status.running {
-                    return Err("该项目已有批量翻译任务正在运行中".into());
-                }
-            }
-        }
+        let (job_id, cancel_flag) = self.try_reserve_batch_job(&project_id).await?;
 
         let (provider, key, sys_prompt, default_src, default_tgt) =
-            self.resolve_provider_and_key(provider_id.as_deref())?;
+            match self.resolve_provider_and_key(provider_id.as_deref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.release_batch_job_if_matches(&project_id, job_id).await;
+                    return Err(e);
+                }
+            };
 
         let (items_to_translate, terms, src_lang, tgt_lang) = {
             let _io = self.project_io_lock.lock().await;
-            let proj = load_or_create_project(&project_id, &title).map_err(|e| e.to_string())?;
+            let proj = match load_or_create_project(&project_id, &title) {
+                Ok(p) => p,
+                Err(e) => {
+                    self.release_batch_job_if_matches(&project_id, job_id).await;
+                    return Err(e.to_string());
+                }
+            };
             let selected_set: HashSet<String> = selected_originals.into_iter().collect();
             let mut items = Vec::new();
             for (idx, entry) in proj.entries.iter().enumerate() {
@@ -511,21 +556,17 @@ impl TranslationRuntime {
         };
 
         if total == 0 {
+            self.release_batch_job_if_matches(&project_id, job_id).await;
             let _ = app_handle.emit("okm:translation-progress", initial_status.clone());
             return Ok(initial_status);
         }
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
         let start_gen = self.current_project_generation(&project_id);
         {
             let mut guard = self.batch_jobs.lock().await;
-            guard.insert(
-                project_id.clone(),
-                BatchJobHandle {
-                    cancel: Arc::clone(&cancel_flag),
-                    status: initial_status.clone(),
-                },
-            );
+            if let Some(h) = guard.get_mut(&project_id).filter(|h| h.job_id == job_id) {
+                h.status = initial_status.clone();
+            }
         }
         let _ = app_handle.emit("okm:translation-progress", initial_status.clone());
 
@@ -600,7 +641,7 @@ impl TranslationRuntime {
                 let mut delta_entries = Map::new();
                 let mut err_msg: Option<String> = None;
                 let mut ok_count = 0usize;
-                let mut fail_count = 0usize;
+                let fail_count: usize;
                 let mut fatal_abort = false;
 
                 match res {
@@ -686,25 +727,20 @@ impl TranslationRuntime {
 
                 let updated_status = {
                     let mut guard = runtime.batch_jobs.lock().await;
-                    if let Some(h) = guard.get_mut(&project_id) {
+                    if let Some(h) = guard.get_mut(&project_id).filter(|h| h.job_id == job_id) {
                         h.status.completed += ok_count;
                         h.status.failed += fail_count;
                         if err_msg.is_some() {
                             h.status.last_error = err_msg;
                         }
-                        h.status.clone()
+                        Some(h.status.clone())
                     } else {
-                        BatchJobStatus {
-                            project_id: project_id.clone(),
-                            running: false,
-                            total,
-                            completed: ok_count,
-                            failed: fail_count,
-                            last_error: err_msg,
-                        }
+                        None
                     }
                 };
-                let _ = app_handle.emit("okm:translation-progress", updated_status);
+                if let Some(st) = updated_status {
+                    let _ = app_handle.emit("okm:translation-progress", st);
+                }
                 if fatal_abort {
                     join_set.abort_all();
                     while join_set.join_next().await.is_some() {}
@@ -714,29 +750,24 @@ impl TranslationRuntime {
 
             let final_status = {
                 let mut guard = runtime.batch_jobs.lock().await;
-                if let Some(h) = guard.get_mut(&project_id) {
+                if let Some(h) = guard.get_mut(&project_id).filter(|h| h.job_id == job_id) {
                     h.status.running = false;
-                    h.status.clone()
+                    Some(h.status.clone())
                 } else {
-                    BatchJobStatus {
-                        project_id: project_id.clone(),
-                        running: false,
-                        total,
-                        completed: 0,
-                        failed: 0,
-                        last_error: None,
-                    }
+                    None
                 }
             };
-            okm_core::logging::append_default_log(
-                "info",
-                "ai-batch",
-                &format!(
-                    "Finished batch translation for project={} completed={} failed={}",
-                    project_id, final_status.completed, final_status.failed
-                ),
-            );
-            let _ = app_handle.emit("okm:translation-progress", final_status);
+            if let Some(st) = final_status {
+                okm_core::logging::append_default_log(
+                    "info",
+                    "ai-batch",
+                    &format!(
+                        "Finished batch translation for project={} completed={} failed={}",
+                        project_id, st.completed, st.failed
+                    ),
+                );
+                let _ = app_handle.emit("okm:translation-progress", st);
+            }
         });
 
         Ok(initial_status)
@@ -1861,6 +1892,7 @@ mod tests {
             ai_path: PathBuf::from("nonexistent_test_ai_providers.json"),
             ai_store: Arc::new(Mutex::new(store)),
             project_io_lock: Arc::new(AsyncMutex::new(())),
+            next_batch_job_id: AtomicU64::new(1),
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
             realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             external_glossary: Arc::new(Mutex::new(HashMap::new())),
@@ -1919,5 +1951,22 @@ mod tests {
         assert_eq!(reloaded.entries[0].translated, "");
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn batch_job_reservation_blocks_concurrent_start_and_protects_new_job_id() {
+        let rt = TranslationRuntime::new();
+        let (job1, _cancel1) = rt.try_reserve_batch_job("proj1").await.unwrap();
+        // Second concurrent reservation must fail
+        assert!(rt.try_reserve_batch_job("proj1").await.is_err());
+
+        // Release job1 and start job2
+        rt.release_batch_job_if_matches("proj1", job1).await;
+        let (job2, _cancel2) = rt.try_reserve_batch_job("proj1").await.unwrap();
+        assert_ne!(job1, job2);
+
+        // Stale release with job1 must NOT remove job2
+        rt.release_batch_job_if_matches("proj1", job1).await;
+        assert!(rt.get_batch_status("proj1").await.is_some_and(|s| s.running));
     }
 }
