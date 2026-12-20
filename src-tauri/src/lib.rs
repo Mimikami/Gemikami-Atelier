@@ -980,6 +980,22 @@ async fn query_translation_entries(
     })
 }
 
+fn validate_extract_session_binding(
+    project_id: &str,
+    is_library_project: bool,
+    has_game_dir: bool,
+    session_game_id: Option<&str>,
+) -> Result<(), String> {
+    if let Some(sess_gid) = session_game_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if (is_library_project || has_game_dir) && sess_gid != project_id {
+            return Err(format!(
+                "所选运行会话属于游戏 {sess_gid}，不能提取到不匹配的项目 {project_id}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn extract_game_text(
     app: tauri::AppHandle,
@@ -993,6 +1009,27 @@ async fn extract_game_text(
     let effective_engine = engine_id.or_else(|| resolve_project_engine(&state, &project_id));
     if effective_engine.is_some_and(is_translation_disabled_engine) {
         return Err("WOLF RPG / KiriKiri 引擎的文本提取与翻译功能当前已屏蔽".into());
+    }
+    let has_game_dir = game_dir.as_deref().is_some_and(|d| !d.trim().is_empty());
+    if let Some(sid) = session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let is_library_project = state
+            .library
+            .lock()
+            .ok()
+            .is_some_and(|lib| lib.games.iter().any(|g| g.id == project_id));
+        let sess_meta = state.sessions.get_session_meta(sid).await;
+        validate_extract_session_binding(
+            &project_id,
+            is_library_project,
+            has_game_dir,
+            sess_meta.as_ref().and_then(|m| m.game_id.as_deref()),
+        )?;
+        if resolve_session_engine(&state, sid)
+            .await
+            .is_some_and(is_translation_disabled_engine)
+        {
+            return Err("WOLF RPG / KiriKiri 引擎的文本提取与翻译功能当前已屏蔽".into());
+        }
     }
     let mut all_items: Vec<(String, String)> = Vec::new();
     let mut static_found = 0usize;
@@ -1711,4 +1748,24 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gemikami Atelier Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_extract_session_binding_prevents_cross_project_mixing() {
+        // Library project C cannot pull runtime text from game B's session.
+        assert!(validate_extract_session_binding("proj_c", true, true, Some("game_b")).is_err());
+        assert!(validate_extract_session_binding("proj_c", true, false, Some("game_b")).is_err());
+        // Project with explicit static game_dir cannot mix with another game's session.
+        assert!(validate_extract_session_binding("custom_1", false, true, Some("game_b")).is_err());
+        // Matching library project & session is allowed.
+        assert!(validate_extract_session_binding("game_b", true, true, Some("game_b")).is_ok());
+        // Custom project with no static game_dir may explicitly pull from a chosen session.
+        assert!(validate_extract_session_binding("custom_1", false, false, Some("game_b")).is_ok());
+        // Missing session game_id (e.g. demo/unmapped attach) is allowed.
+        assert!(validate_extract_session_binding("proj_c", true, true, None).is_ok());
+    }
 }

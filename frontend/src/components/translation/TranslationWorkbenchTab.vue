@@ -63,6 +63,9 @@ const extracting = ref(false);
 const clearingEntries = ref(false);
 const confirmClearEntries = ref(false);
 const rowBusy = ref<Record<string, boolean>>({});
+const customRuntimeSessionId = ref<string>("");
+const loadedProjectId = ref<string | null>(null);
+let loadSeq = 0;
 
 // Custom project modal & delete confirmation
 const showNewProj = ref(false);
@@ -195,13 +198,44 @@ const isLibraryGame = computed(() =>
   store.library.some((g) => g.id === currentProject.value.id)
 );
 
+const transCapableSessions = computed(() =>
+  store.readySessions.filter(
+    (s) =>
+      Boolean(s.ready?.capabilities.includes("translation.runtime")) &&
+      isTranslationSupportedEngine(s.ready?.engineId)
+  )
+);
+
+const matchingLibrarySession = computed(() => {
+  if (!isLibraryGame.value) return null;
+  const matches = transCapableSessions.value.filter(
+    (s) => s.meta?.gameId === currentProject.value.id
+  );
+  return (
+    matches.find((s) => s.sessionId === store.activeSessionId) ??
+    matches[0] ??
+    null
+  );
+});
+
 const activeTransSession = computed(() => {
-  const readySess = store.readySessions.find((s) => s.sessionId === store.activeSessionId) ?? store.readySessions[0];
-  return readySess &&
-    readySess.ready?.capabilities.includes("translation.runtime") &&
-    isTranslationSupportedEngine(readySess.ready?.engineId)
-    ? readySess
-    : null;
+  if (isLibraryGame.value) {
+    return matchingLibrarySession.value;
+  }
+  return (
+    transCapableSessions.value.find(
+      (s) => s.sessionId === customRuntimeSessionId.value
+    ) ?? null
+  );
+});
+
+watch(transCapableSessions, (list) => {
+  if (
+    customRuntimeSessionId.value &&
+    !list.some((s) => s.sessionId === customRuntimeSessionId.value)
+  ) {
+    customRuntimeSessionId.value = "";
+  }
 });
 
 const batchStatus = computed(() => store.batchProgressMap[currentProject.value.id] ?? null);
@@ -209,6 +243,7 @@ const batchStatus = computed(() => store.batchProgressMap[currentProject.value.i
 async function loadEntries(silent = false) {
   if (!silent) loading.value = true;
   errorMsg.value = null;
+  const seq = ++loadSeq;
   const reqPid = currentProject.value.id;
   try {
     const res = await queryTranslationEntries(
@@ -220,6 +255,9 @@ async function loadEntries(silent = false) {
       limit,
       sortBy.value
     );
+    if (seq !== loadSeq || reqPid !== currentProject.value.id) {
+      return;
+    }
     const mergedEntries = res.entries.map((entry) => {
       const key = draftKey(reqPid, entry.original);
       if (Object.prototype.hasOwnProperty.call(rowDrafts.value, key)) {
@@ -228,6 +266,7 @@ async function loadEntries(silent = false) {
       return entry;
     });
     pageData.value = { ...res, entries: mergedEntries };
+    loadedProjectId.value = reqPid;
     if (glossaryDirtyByProject.value[reqPid]) {
       termRows.value = (glossaryDraftsByProject.value[reqPid] ?? []).map((r) => ({ ...r }));
     } else {
@@ -237,9 +276,12 @@ async function loadEntries(silent = false) {
       }));
     }
   } catch (err) {
+    if (seq !== loadSeq || reqPid !== currentProject.value.id) {
+      return;
+    }
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
-    if (!silent) loading.value = false;
+    if (!silent && seq === loadSeq) loading.value = false;
   }
 }
 
@@ -300,10 +342,20 @@ async function syncBatchStatusOnce() {
 
 watch(
   () => [store.activeTranslationProjectId, statusFilter.value, sortBy.value],
-  () => {
+  ([nextPid], [prevPid]) => {
     offset.value = 0;
     confirmDeleteProj.value = false;
     confirmClearEntries.value = false;
+    if (nextPid !== prevPid) {
+      pageData.value = null;
+      loadedProjectId.value = null;
+      customRuntimeSessionId.value = "";
+      if (glossaryDirtyByProject.value[nextPid]) {
+        termRows.value = (glossaryDraftsByProject.value[nextPid] ?? []).map((r) => ({ ...r }));
+      } else {
+        termRows.value = [];
+      }
+    }
     void loadEntries();
     void syncBatchStatusOnce();
   }
@@ -400,18 +452,15 @@ async function handleExtractText() {
   extracting.value = true;
   noticeMsg.value = null;
   errorMsg.value = null;
+  const target = { ...currentProject.value };
+  const boundSess = activeTransSession.value;
   try {
-    const readySess = store.readySessions.find((s) => s.sessionId === store.activeSessionId) ?? store.readySessions[0];
-    const sessId =
-      readySess && readySess.ready?.capabilities.includes("translation.runtime")
-        ? readySess.sessionId
-        : null;
     const rep = await extractGameText(
-      currentProject.value.id,
-      currentProject.value.title,
-      currentProject.value.gameDir,
-      currentProject.value.engineId,
-      sessId
+      target.id,
+      target.title,
+      target.gameDir,
+      target.engineId,
+      boundSess?.sessionId ?? null
     );
     const msg = t("translation.extractDone", {
       staticCount: rep.staticFound,
@@ -494,14 +543,15 @@ async function handleCancelBatch() {
 }
 
 async function saveRowTranslation(entry: TranslationEntry) {
-  const pid = currentProject.value.id;
+  const targetPid = loadedProjectId.value;
+  if (!targetPid || targetPid !== currentProject.value.id) return;
   const savedText = entry.translated;
-  const key = draftKey(pid, entry.original);
+  const key = draftKey(targetPid, entry.original);
   rowBusy.value[entry.original] = true;
   try {
     const nextLocked = savedText.trim() ? true : entry.locked;
     const saved = await upsertTranslationEntry(
-      pid,
+      targetPid,
       currentProject.value.title,
       entry.original,
       savedText,
@@ -525,9 +575,11 @@ async function saveRowTranslation(entry: TranslationEntry) {
 }
 
 async function toggleLockRow(entry: TranslationEntry) {
+  const targetPid = loadedProjectId.value;
+  if (!targetPid || targetPid !== currentProject.value.id) return;
   const nextLocked = !entry.locked;
   const saved = await upsertTranslationEntry(
-    currentProject.value.id,
+    targetPid,
     currentProject.value.title,
     entry.original,
     entry.translated,
@@ -539,12 +591,13 @@ async function toggleLockRow(entry: TranslationEntry) {
 }
 
 async function translateOneRow(entry: TranslationEntry) {
-  if (entry.locked) return;
+  const targetPid = loadedProjectId.value;
+  if (!targetPid || targetPid !== currentProject.value.id || entry.locked) return;
   rowBusy.value[entry.original] = true;
   errorMsg.value = null;
   try {
     const saved = await translateSingleEntry(
-      currentProject.value.id,
+      targetPid,
       currentProject.value.title,
       entry.original,
       selectedProviderId.value || null
@@ -560,7 +613,9 @@ async function translateOneRow(entry: TranslationEntry) {
 }
 
 async function deleteRow(entry: TranslationEntry) {
-  await deleteTranslationEntries(currentProject.value.id, currentProject.value.title, [entry.original]);
+  const targetPid = loadedProjectId.value;
+  if (!targetPid || targetPid !== currentProject.value.id) return;
+  await deleteTranslationEntries(targetPid, currentProject.value.title, [entry.original]);
   await loadEntries();
 }
 
@@ -793,6 +848,25 @@ async function handlePushToRunningGame() {
           <Sparkles class="h-3.5 w-3.5 text-amber-400" />
           {{ extracting ? t("translation.extracting") : t("translation.extractBtn") }}
         </button>
+
+        <select
+          v-if="!isLibraryGame && transCapableSessions.length > 0"
+          v-model="customRuntimeSessionId"
+          class="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-indigo-500"
+          :title="t('translation.runtimeSourceLabel')"
+        >
+          <option value="">{{ t("translation.noRuntimeSession") }}</option>
+          <option v-for="s in transCapableSessions" :key="s.sessionId" :value="s.sessionId">
+            {{ s.ready?.gameTitle || s.sessionId }} (PID {{ s.meta?.pid ?? "-" }})
+          </option>
+        </select>
+
+        <span
+          v-if="activeTransSession"
+          class="rounded bg-indigo-500/15 px-2 py-1 text-[11px] text-indigo-300"
+        >
+          {{ t("translation.runtimeSourceLabel") }}: {{ activeTransSession.ready?.gameTitle || activeTransSession.sessionId }}
+        </span>
 
         <template v-if="!confirmClearEntries">
           <button

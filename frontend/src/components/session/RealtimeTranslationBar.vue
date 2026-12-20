@@ -141,9 +141,14 @@ async function handleExtractInGame() {
   extracting.value = true;
   errorMsg.value = null;
   noticeMsg.value = null;
-  store.activeTranslationProjectId = projectId.value;
   try {
     const libGame = store.library.find((g) => g.id === projectId.value) ?? null;
+    const sessGameId = store.resolveSessionGame(props.sessionId).gameId;
+    if (libGame && libGame.id !== sessGameId) {
+      errorMsg.value = t("translation.extractProjectMismatch");
+      return;
+    }
+    store.activeTranslationProjectId = projectId.value;
     const engineId = libGame ? (libGame.config.engineOverride || libGame.detectedEngine) : null;
     const rep = await extractGameText(
       projectId.value,
