@@ -756,6 +756,8 @@ struct TranslationEntriesPage {
     summary: okm_core::translation::TranslationProjectSummary,
     source_lang: String,
     target_lang: String,
+    effective_source_lang: String,
+    effective_target_lang: String,
     term_glossary: std::collections::HashMap<String, String>,
     total_matched: usize,
     entries: Vec<okm_core::translation::TranslationEntry>,
@@ -970,14 +972,48 @@ async fn query_translation_entries(
     let total_matched = matched.len();
     let lim = limit.clamp(1, 500);
     let page: Vec<_> = matched.drain(..).skip(offset).take(lim).collect();
+    let (default_src, default_tgt) = state.translation.get_default_langs();
+    let (effective_source_lang, effective_target_lang) =
+        translation_runtime::resolve_project_langs(&proj, &default_src, &default_tgt);
     Ok(TranslationEntriesPage {
         summary: proj.summary(),
         source_lang: proj.source_lang,
         target_lang: proj.target_lang,
+        effective_source_lang,
+        effective_target_lang,
         term_glossary: proj.term_glossary,
         total_matched,
         entries: page,
     })
+}
+
+#[tauri::command]
+async fn set_translation_project_langs(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    source_lang: String,
+    target_lang: String,
+) -> Result<(String, String), String> {
+    let _io = state.translation.project_io_lock.lock().await;
+    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
+        .map_err(|e| e.to_string())?;
+    proj.source_lang = source_lang.trim().to_string();
+    proj.target_lang = target_lang.trim().to_string();
+    proj.updated_at = okm_core::translation::now_unix_secs();
+    okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    let (default_src, default_tgt) = state.translation.get_default_langs();
+    let effective =
+        translation_runtime::resolve_project_langs(&proj, &default_src, &default_tgt);
+    state.translation.emit_project_updated(
+        &app,
+        &proj.project_id,
+        0,
+        0,
+        proj.entries.len(),
+    );
+    Ok(effective)
 }
 
 fn validate_extract_session_binding(
@@ -1726,6 +1762,7 @@ pub fn run() {
             list_translation_projects,
             delete_translation_project,
             query_translation_entries,
+            set_translation_project_langs,
             extract_game_text,
             clear_translation_project_entries,
             upsert_translation_entry,

@@ -266,10 +266,17 @@ pub fn project_has_japanese_source(project: &TranslationProject) -> bool {
     kana_count >= 3 || (project.entries.len() < 20 && kana_count >= 1)
 }
 
-pub fn project_targets_chinese(project: &TranslationProject) -> bool {
+pub fn project_targets_chinese_with_default(
+    project: &TranslationProject,
+    default_target_lang: &str,
+) -> bool {
     let tl = project.target_lang.trim().to_ascii_lowercase();
     if !tl.is_empty() {
         return tl.starts_with("zh");
+    }
+    let def_tl = default_target_lang.trim().to_ascii_lowercase();
+    if !def_tl.is_empty() {
+        return def_tl.starts_with("zh");
     }
     let zh_tr_count = project
         .entries
@@ -283,6 +290,10 @@ pub fn project_targets_chinese(project: &TranslationProject) -> bool {
         })
         .count();
     zh_tr_count >= 3
+}
+
+pub fn project_targets_chinese(project: &TranslationProject) -> bool {
+    project_targets_chinese_with_default(project, "")
 }
 
 pub fn is_already_target_chinese(raw: &str, project_is_japanese: bool) -> bool {

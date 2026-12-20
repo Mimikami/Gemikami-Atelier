@@ -11,7 +11,7 @@ use okm_core::session::SessionManager;
 use okm_core::translation::{
     is_already_target_chinese, is_translatable_text, load_or_create_project,
     load_or_create_project_in, merge_extracted_items, now_unix_secs, project_has_japanese_source,
-    project_targets_chinese, prune_polluted_single_char_entries, save_project_atomic,
+    project_targets_chinese_with_default, prune_polluted_single_char_entries, save_project_atomic,
     save_project_atomic_in, to_dictionary_map, TranslationBackflowMatcher, TranslationEntry,
     TranslationProject, TranslationStatus,
 };
@@ -299,6 +299,13 @@ impl TranslationRuntime {
         Ok(guard.to_public())
     }
 
+    pub fn get_default_langs(&self) -> (String, String) {
+        self.ai_store
+            .lock()
+            .map(|g| (g.default_source_lang.clone(), g.default_target_lang.clone()))
+            .unwrap_or_else(|_| ("auto".to_string(), "zh-CN".to_string()))
+    }
+
     pub fn resolve_provider_and_key(
         &self,
         provider_id: Option<&str>,
@@ -357,20 +364,8 @@ impl TranslationRuntime {
             let ctx = existing
                 .map(|e| e.context.clone())
                 .unwrap_or_default();
-            (
-                ctx,
-                proj.term_glossary.clone(),
-                if proj.source_lang.is_empty() {
-                    src_lang
-                } else {
-                    proj.source_lang
-                },
-                if proj.target_lang.is_empty() {
-                    tgt_lang
-                } else {
-                    proj.target_lang
-                },
-            )
+            let (eff_src, eff_tgt) = resolve_project_langs(&proj, &src_lang, &tgt_lang);
+            (ctx, proj.term_glossary.clone(), eff_src, eff_tgt)
         };
 
         let items = vec![BatchTranslateItem {
@@ -532,20 +527,8 @@ impl TranslationRuntime {
                     });
                 }
             }
-            (
-                items,
-                proj.term_glossary.clone(),
-                if proj.source_lang.is_empty() {
-                    default_src
-                } else {
-                    proj.source_lang
-                },
-                if proj.target_lang.is_empty() {
-                    default_tgt
-                } else {
-                    proj.target_lang
-                },
-            )
+            let (eff_src, eff_tgt) = resolve_project_langs(&proj, &default_src, &default_tgt);
+            (items, proj.term_glossary.clone(), eff_src, eff_tgt)
         };
 
         let total = items_to_translate.len();
@@ -1032,22 +1015,8 @@ impl TranslationRuntime {
                         let (terms, src_l, tgt_l) = {
                             let _io = runtime.project_io_lock.lock().await;
                             if let Ok(proj) = load_or_create_project(&project_id, &title) {
-                                (
-                                    proj.term_glossary,
-                                    if proj.source_lang.is_empty()
-                                        || (proj.source_lang.eq_ignore_ascii_case("ja")
-                                            && def_src.eq_ignore_ascii_case("auto"))
-                                    {
-                                        def_src
-                                    } else {
-                                        proj.source_lang
-                                    },
-                                    if proj.target_lang.is_empty() {
-                                        def_tgt
-                                    } else {
-                                        proj.target_lang
-                                    },
-                                )
+                                let (eff_src, eff_tgt) = resolve_project_langs(&proj, &def_src, &def_tgt);
+                                (proj.term_glossary, eff_src, eff_tgt)
                             } else {
                                 (HashMap::new(), def_src, def_tgt)
                             }
@@ -1313,9 +1282,13 @@ impl TranslationRuntime {
                                 let _io = runtime.project_io_lock.lock().await;
                                 match load_or_create_project(&project_id, &title) {
                                     Ok(mut proj) => {
+                                        let (_, default_tgt_lang) = runtime.get_default_langs();
                                         let matcher = TranslationBackflowMatcher::from_project(&proj);
                                         let proj_is_jp = project_has_japanese_source(&proj);
-                                        let target_is_zh = project_targets_chinese(&proj);
+                                        let target_is_zh = project_targets_chinese_with_default(
+                                            &proj,
+                                            &default_tgt_lang,
+                                        );
                                         newly_captured.retain(|(orig, _ctx)| {
                                             !matcher.matches_for_project(orig, proj_is_jp)
                                                 && !(target_is_zh
@@ -1419,6 +1392,28 @@ impl TranslationRuntime {
 const REALTIME_MAX_DIALOGUE_ITEMS: usize = 4;
 const REALTIME_MAX_UI_ITEMS: usize = 10;
 const REALTIME_MAX_BATCH_CHARS: usize = 600;
+
+pub fn resolve_project_langs(
+    proj: &TranslationProject,
+    default_src: &str,
+    default_tgt: &str,
+) -> (String, String) {
+    let src = if !proj.source_lang.trim().is_empty() {
+        proj.source_lang.trim().to_string()
+    } else if !default_src.trim().is_empty() {
+        default_src.trim().to_string()
+    } else {
+        "auto".to_string()
+    };
+    let tgt = if !proj.target_lang.trim().is_empty() {
+        proj.target_lang.trim().to_string()
+    } else if !default_tgt.trim().is_empty() {
+        default_tgt.trim().to_string()
+    } else {
+        "zh-CN".to_string()
+    };
+    (src, tgt)
+}
 
 fn apply_batch_chunk_and_save_in(
     base_dir: &std::path::Path,
@@ -2202,5 +2197,34 @@ mod tests {
         assert_eq!(secret.translated, "");
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn resolve_project_langs_inherits_global_and_preserves_explicit() {
+        let mut new_proj = TranslationProject::new("new_p", "New");
+        assert_eq!(new_proj.source_lang, "");
+        assert_eq!(new_proj.target_lang, "");
+        assert_eq!(
+            resolve_project_langs(&new_proj, "ja", "en"),
+            ("ja".to_string(), "en".to_string())
+        );
+        assert!(!project_targets_chinese_with_default(&new_proj, "en"));
+
+        // Explicit legacy project value stays intact even when global changes.
+        new_proj.source_lang = "ru".into();
+        new_proj.target_lang = "zh-CN".into();
+        assert_eq!(
+            resolve_project_langs(&new_proj, "ja", "en"),
+            ("ru".to_string(), "zh-CN".to_string())
+        );
+        assert!(project_targets_chinese_with_default(&new_proj, "en"));
+
+        // Clearing back to empty inherits global default again.
+        new_proj.source_lang.clear();
+        new_proj.target_lang.clear();
+        assert_eq!(
+            resolve_project_langs(&new_proj, "auto", "en"),
+            ("auto".to_string(), "en".to_string())
+        );
     }
 }

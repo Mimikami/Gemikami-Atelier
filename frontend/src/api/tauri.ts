@@ -615,6 +615,8 @@ export interface TranslationEntriesPage {
   summary: TranslationProjectSummary;
   sourceLang: string;
   targetLang: string;
+  effectiveSourceLang?: string;
+  effectiveTargetLang?: string;
   termGlossary: Record<string, string>;
   totalMatched: number;
   entries: TranslationEntry[];
@@ -764,6 +766,20 @@ export async function queryTranslationEntries(
     offset,
     limit,
     sortBy,
+  });
+}
+
+export async function setTranslationProjectLangs(
+  projectId: string,
+  title: string,
+  sourceLang: string,
+  targetLang: string
+): Promise<[string, string]> {
+  return invoke<[string, string]>("set_translation_project_langs", {
+    projectId,
+    title,
+    sourceLang,
+    targetLang,
   });
 }
 

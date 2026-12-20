@@ -35,9 +35,9 @@ pub struct TranslationEntry {
 pub struct TranslationProject {
     pub project_id: String,
     pub title: String,
-    #[serde(default = "default_auto")]
+    #[serde(default)]
     pub source_lang: String,
-    #[serde(default = "default_zh")]
+    #[serde(default)]
     pub target_lang: String,
     #[serde(default)]
     pub entries: Vec<TranslationEntry>,
@@ -45,14 +45,6 @@ pub struct TranslationProject {
     pub term_glossary: HashMap<String, String>,
     #[serde(default)]
     pub updated_at: u64,
-}
-
-fn default_auto() -> String {
-    "auto".to_string()
-}
-
-fn default_zh() -> String {
-    "zh-CN".to_string()
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -135,8 +127,8 @@ impl TranslationProject {
             } else {
                 title.trim().to_string()
             },
-            source_lang: default_auto(),
-            target_lang: default_zh(),
+            source_lang: String::new(),
+            target_lang: String::new(),
             entries: Vec::new(),
             term_glossary: HashMap::new(),
             updated_at: now_unix_secs(),

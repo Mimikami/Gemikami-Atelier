@@ -32,6 +32,7 @@ import {
   clearTranslationProjectEntries,
   queryTranslationEntries,
   saveTermGlossary,
+  setTranslationProjectLangs,
   startBatchTranslation,
   syncSessionTranslationDict,
   translateSingleEntry,
@@ -71,6 +72,9 @@ let loadSeq = 0;
 const showNewProj = ref(false);
 const newProjTitle = ref("");
 const confirmDeleteProj = ref(false);
+const showLangEditor = ref(false);
+const editSourceLang = ref("");
+const editTargetLang = ref("");
 let batchPollTimer: ReturnType<typeof setInterval> | null = null;
 let autoRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -406,6 +410,32 @@ watch(
     }
   }
 );
+
+async function handleSaveProjectLangs(useGlobal = false) {
+  errorMsg.value = null;
+  try {
+    const src = useGlobal ? "" : editSourceLang.value.trim();
+    const tgt = useGlobal ? "" : editTargetLang.value.trim();
+    await setTranslationProjectLangs(
+      currentProject.value.id,
+      currentProject.value.title,
+      src,
+      tgt
+    );
+    showLangEditor.value = false;
+    await loadEntries();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function toggleLangEditor() {
+  if (!showLangEditor.value && pageData.value) {
+    editSourceLang.value = pageData.value.sourceLang || "";
+    editTargetLang.value = pageData.value.targetLang || "";
+  }
+  showLangEditor.value = !showLangEditor.value;
+}
 
 async function handleCreateCustomProject() {
   const title = newProjTitle.value.trim();
@@ -813,11 +843,54 @@ async function handlePushToRunningGame() {
         </div>
 
         <div v-if="pageData" class="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+          <button
+            type="button"
+            class="rounded border border-slate-700 bg-slate-950/70 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-slate-800"
+            @click="toggleLangEditor"
+          >
+            {{ pageData.effectiveSourceLang || pageData.sourceLang || "auto" }}
+            →
+            {{ pageData.effectiveTargetLang || pageData.targetLang || "zh-CN" }}
+            <span class="ml-1 text-slate-500">
+              ({{ (pageData.sourceLang || pageData.targetLang) ? t("translation.langOverride") : t("translation.langFollowGlobal") }})
+            </span>
+          </button>
           <span>{{ t("translation.statTotal") }}: <strong class="text-white">{{ pageData.summary.total }}</strong></span>
           <span>{{ t("translation.statTranslated") }}: <strong class="text-emerald-300">{{ pageData.summary.translated }}</strong></span>
           <span>{{ t("translation.statUntranslated") }}: <strong class="text-amber-300">{{ pageData.summary.untranslated }}</strong></span>
           <span>{{ t("translation.statReviewed") }}: <strong class="text-indigo-300">{{ pageData.summary.reviewed }}</strong></span>
         </div>
+      </div>
+
+      <div v-if="showLangEditor && pageData" class="flex flex-wrap items-center gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2 text-xs">
+        <span class="text-slate-400">{{ t("translation.langOverrideLabel") }}:</span>
+        <input
+          v-model="editSourceLang"
+          type="text"
+          :placeholder="store.aiSettings?.defaultSourceLang || 'auto'"
+          class="w-24 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+        />
+        <span class="text-slate-500">→</span>
+        <input
+          v-model="editTargetLang"
+          type="text"
+          :placeholder="store.aiSettings?.defaultTargetLang || 'zh-CN'"
+          class="w-24 rounded border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-white"
+        />
+        <button
+          type="button"
+          class="rounded bg-indigo-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+          @click="handleSaveProjectLangs(false)"
+        >
+          {{ t("translation.saveLangsBtn") }}
+        </button>
+        <button
+          type="button"
+          class="rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800"
+          @click="handleSaveProjectLangs(true)"
+        >
+          {{ t("translation.langFollowGlobal") }}
+        </button>
       </div>
 
       <div v-if="showNewProj" class="flex items-center gap-2 pt-1">
