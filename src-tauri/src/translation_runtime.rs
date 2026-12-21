@@ -261,6 +261,29 @@ impl TranslationRuntime {
         );
     }
 
+    pub async fn rename_existing_project_title(
+        &self,
+        project_id: &str,
+        new_title: &str,
+    ) -> Result<bool, String> {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let _io = self.project_io_lock.lock().await;
+        if !okm_core::translation::project_path(project_id).is_file() {
+            return Ok(false);
+        }
+        let mut proj = load_or_create_project(project_id, trimmed).map_err(|e| e.to_string())?;
+        if proj.title == trimmed {
+            return Ok(false);
+        }
+        proj.title = trimmed.to_string();
+        proj.updated_at = now_unix_secs();
+        save_project_atomic(&proj).map_err(|e| e.to_string())?;
+        Ok(true)
+    }
+
     pub async fn build_merged_dictionary(
         &self,
         project_id: &str,

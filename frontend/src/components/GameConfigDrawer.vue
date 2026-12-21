@@ -28,6 +28,8 @@ function normalizeLaunchMode(m: LaunchMode): LaunchMode {
   return m === "pid" ? "oep" : m;
 }
 
+const titleDraft = ref(props.game.title);
+const titleError = ref<string | null>(null);
 const draft = ref<GameConfig>({
   ...props.game.config,
   launchMode: normalizeLaunchMode(props.game.config.launchMode),
@@ -49,6 +51,8 @@ async function refreshProxy() {
 watch(
   () => props.game,
   (g) => {
+    titleDraft.value = g.title;
+    titleError.value = null;
     draft.value = {
       ...g.config,
       launchMode: normalizeLaunchMode(g.config.launchMode),
@@ -71,12 +75,23 @@ async function handleUninstallProxy() {
 }
 
 async function handleSave() {
+  const nextTitle = titleDraft.value.trim();
+  if (!nextTitle) {
+    titleError.value = t("library.renameEmptyError");
+    return;
+  }
+  titleError.value = null;
   saving.value = true;
   try {
+    if (nextTitle !== props.game.title) {
+      await store.renameGame(props.game.id, nextTitle);
+    }
     await store.saveGameConfig(props.game.id, {
       ...draft.value,
     });
     emit("close");
+  } catch (err) {
+    titleError.value = err instanceof Error ? err.message : String(err);
   } finally {
     saving.value = false;
   }
@@ -103,6 +118,21 @@ async function handleSave() {
       </div>
 
       <div class="flex-1 space-y-5 overflow-y-auto p-5 text-sm">
+        <!-- Game Display Title -->
+        <div>
+          <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
+            {{ t("library.gameTitleLabel") }}
+          </label>
+          <input
+            v-model="titleDraft"
+            type="text"
+            maxlength="200"
+            :placeholder="t('library.gameTitlePlaceholder')"
+            class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-indigo-500"
+          />
+          <p v-if="titleError" class="mt-1 text-xs text-rose-400">{{ titleError }}</p>
+        </div>
+
         <!-- Launch Mode -->
         <div>
           <label class="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-400">

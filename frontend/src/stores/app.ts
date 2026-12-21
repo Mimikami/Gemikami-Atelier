@@ -29,6 +29,7 @@ import {
   previewGlossaryText,
   reloadCorruptedConfig,
   removeGameFromLibrary,
+  renameGameInLibrary,
   runIpcSelftest,
   startDemoSession,
   startLanWebUi,
@@ -323,6 +324,15 @@ export const useAppStore = defineStore("app", () => {
     const updated = await updateGameConfig(gameId, config);
     const idx = library.value.findIndex((g) => g.id === updated.id);
     if (idx >= 0) library.value[idx] = updated;
+  }
+
+  async function renameGame(gameId: string, title: string): Promise<GameEntry> {
+    const updated = await renameGameInLibrary(gameId, title);
+    const idx = library.value.findIndex((g) => g.id === updated.id);
+    if (idx >= 0) library.value[idx] = updated;
+    const proj = translationProjects.value.find((p) => p.projectId === updated.id);
+    if (proj) proj.title = updated.title;
+    return updated;
   }
 
   async function deleteGame(gameId: string) {
@@ -769,6 +779,7 @@ export const useAppStore = defineStore("app", () => {
     bootstrap,
     addGame,
     saveGameConfig,
+    renameGame,
     deleteGame,
     refreshProcesses,
     refreshSessions,

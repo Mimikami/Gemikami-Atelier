@@ -305,6 +305,11 @@ export async function updateGameConfig(gameId: string, config: GameConfig): Prom
   return invoke<GameEntry>("update_game_config", { gameId, config });
 }
 
+export async function renameGameInLibrary(gameId: string, title: string): Promise<GameEntry> {
+  if (!isTauriEnv()) throw new Error("Renaming game requires Tauri desktop host.");
+  return invoke<GameEntry>("rename_game_in_library", { gameId, title });
+}
+
 export async function removeGameFromLibrary(gameId: string): Promise<void> {
   if (!isTauriEnv()) return;
   return invoke<void>("remove_game_from_library", { gameId });

@@ -277,6 +277,37 @@ fn update_game_config(
 }
 
 #[tauri::command]
+async fn rename_game_in_library(
+    state: State<'_, AppState>,
+    game_id: String,
+    title: String,
+) -> Result<GameEntry, String> {
+    ensure_library_writable(&state)?;
+    let entry = {
+        let mut guard = state.library.lock().map_err(|e| e.to_string())?;
+        let updated = guard
+            .rename_game(&game_id, &title)
+            .map_err(|e| e.to_string())?;
+        guard
+            .save_atomic(&state.library_path)
+            .map_err(|e| e.to_string())?;
+        updated
+    };
+    if let Err(err) = state
+        .translation
+        .rename_existing_project_title(&game_id, &entry.title)
+        .await
+    {
+        okm_core::logging::append_default_log(
+            "warn",
+            "library",
+            &format!("Failed to sync translation project title for {game_id}: {err}"),
+        );
+    }
+    Ok(entry)
+}
+
+#[tauri::command]
 fn remove_game_from_library(state: State<'_, AppState>, game_id: String) -> Result<(), String> {
     ensure_library_writable(&state)?;
     let mut guard = state.library.lock().map_err(|e| e.to_string())?;
@@ -1841,6 +1872,7 @@ pub fn run() {
             list_library,
             add_game_to_library,
             update_game_config,
+            rename_game_in_library,
             remove_game_from_library,
             list_processes,
             inspect_proxy_status,

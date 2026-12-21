@@ -143,9 +143,61 @@ impl LibraryStore {
         Ok(entry.clone())
     }
 
+    pub fn rename_game(&mut self, id: &str, new_title: &str) -> Result<GameEntry, CoreError> {
+        let trimmed = new_title.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidConfig("game title cannot be empty".into()));
+        }
+        if trimmed.chars().count() > 200 {
+            return Err(CoreError::InvalidConfig("game title too long (max 200 chars)".into()));
+        }
+        let Some(entry) = self.games.iter_mut().find(|g| g.id == id) else {
+            return Err(CoreError::InvalidConfig(format!("game not found: {id}")));
+        };
+        entry.title = trimmed.to_string();
+        Ok(entry.clone())
+    }
+
     pub fn remove(&mut self, id: &str) -> bool {
         let before = self.games.len();
         self.games.retain(|g| g.id != id);
         self.games.len() != before
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use okm_protocol::LaunchMode;
+
+    fn sample_report(exe_path: &str, title: &str) -> DetectionReport {
+        DetectionReport {
+            exe_path: exe_path.to_string(),
+            work_dir: "D:\\Games\\Test".to_string(),
+            title_guess: title.to_string(),
+            arch: PeArch::X64,
+            is_dotnet: false,
+            packer: PackerKind::None,
+            engine_id: EngineId::RmMvmz,
+            engine_detail: Some("RPG Maker MZ".to_string()),
+            recommended_launch_mode: LaunchMode::Oep,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rename_game_trims_validates_and_persists_across_redetect() {
+        let mut store = LibraryStore::default();
+        let entry = store.upsert_from_detection(sample_report("D:\\Games\\Test\\Game.exe", "OldName"));
+
+        let renamed = store.rename_game(&entry.id, "  新游戏名称  ").unwrap();
+        assert_eq!(renamed.title, "新游戏名称");
+        assert!(store.rename_game(&entry.id, "   ").is_err());
+        assert!(store.rename_game("missing-id", "ABC").is_err());
+        assert!(store.rename_game(&entry.id, &"a".repeat(201)).is_err());
+
+        // Re-detecting same exe must preserve custom user title
+        let updated = store.upsert_from_detection(sample_report("D:\\Games\\Test\\Game.exe", "FolderName"));
+        assert_eq!(updated.title, "新游戏名称");
     }
 }

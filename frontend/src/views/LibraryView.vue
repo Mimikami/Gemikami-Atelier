@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from "vue";
+import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Upload, FolderOpen, SlidersHorizontal, Trash2, AlertTriangle, Play, Languages } from "lucide-vue-next";
+import { Upload, FolderOpen, SlidersHorizontal, Trash2, AlertTriangle, Play, Languages, Pencil, Check, X } from "lucide-vue-next";
 import { useAppStore } from "../stores/app";
 import { isTranslationSupportedEngine, pickGameExe, type GameEntry, type TranslationLaunchMode } from "../api/tauri";
 import GameConfigDrawer from "../components/GameConfigDrawer.vue";
@@ -12,7 +12,54 @@ const store = useAppStore();
 
 const editingGame = ref<GameEntry | null>(null);
 const picking = ref(false);
+const renamingId = ref<string | null>(null);
+const renameDraft = ref("");
+const renameSaving = ref(false);
+const renameError = ref<string | null>(null);
+const renameInputEl = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
 let unlistenDrag: (() => void) | null = null;
+
+async function startRename(game: GameEntry) {
+  renamingId.value = game.id;
+  renameDraft.value = game.title;
+  renameError.value = null;
+  await nextTick();
+  const el = Array.isArray(renameInputEl.value) ? renameInputEl.value[0] : renameInputEl.value;
+  el?.focus();
+  el?.select();
+}
+
+function cancelRename() {
+  renamingId.value = null;
+  renameDraft.value = "";
+  renameError.value = null;
+}
+
+async function commitRename(game: GameEntry) {
+  if (renameSaving.value || renamingId.value !== game.id) return;
+  const nextTitle = renameDraft.value.trim();
+  if (!nextTitle) {
+    renameError.value = t("library.renameEmptyError");
+    return;
+  }
+  if (nextTitle === game.title) {
+    cancelRename();
+    return;
+  }
+  renameSaving.value = true;
+  renameError.value = null;
+  try {
+    const updated = await store.renameGame(game.id, nextTitle);
+    if (editingGame.value?.id === updated.id) {
+      editingGame.value = updated;
+    }
+    cancelRename();
+  } catch (err) {
+    renameError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    renameSaving.value = false;
+  }
+}
 
 onMounted(async () => {
   if ("__TAURI_INTERNALS__" in window) {
@@ -111,8 +158,57 @@ async function setGameTranslationMode(game: GameEntry, mode: TranslationLaunchMo
       >
         <div>
           <div class="flex items-start justify-between gap-2">
-            <div class="min-w-0">
-              <div class="truncate text-sm font-semibold text-white">{{ game.title }}</div>
+            <div class="min-w-0 flex-1">
+              <div v-if="renamingId === game.id" class="space-y-1">
+                <div class="flex items-center gap-1">
+                  <input
+                    ref="renameInputEl"
+                    v-model="renameDraft"
+                    type="text"
+                    maxlength="200"
+                    :disabled="renameSaving"
+                    :placeholder="t('library.gameTitlePlaceholder')"
+                    class="min-w-0 flex-1 rounded-md border border-indigo-500/70 bg-slate-950/80 px-2 py-0.5 text-sm font-semibold text-white outline-none"
+                    @keydown.enter.prevent="commitRename(game)"
+                    @keydown.esc.prevent="cancelRename"
+                  />
+                  <button
+                    type="button"
+                    :disabled="renameSaving"
+                    class="shrink-0 rounded-md bg-indigo-600 p-1 text-white hover:bg-indigo-500 disabled:opacity-50"
+                    @click="commitRename(game)"
+                  >
+                    <Check class="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    :disabled="renameSaving"
+                    class="shrink-0 rounded-md border border-slate-700 p-1 text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                    @click="cancelRename"
+                  >
+                    <X class="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <p v-if="renameError" class="text-[11px] text-rose-400">{{ renameError }}</p>
+              </div>
+              <div v-else class="flex items-center gap-1.5 min-w-0">
+                <div
+                  class="truncate text-sm font-semibold text-white cursor-text"
+                  :title="game.title"
+                  @dblclick="startRename(game)"
+                >
+                  {{ game.title }}
+                </div>
+                <button
+                  type="button"
+                  :title="t('library.rename')"
+                  :aria-label="t('library.rename')"
+                  class="shrink-0 rounded p-0.5 text-slate-400 transition-colors hover:bg-slate-800 hover:text-indigo-300"
+                  @click="startRename(game)"
+                >
+                  <Pencil class="h-3 w-3" />
+                </button>
+              </div>
               <div class="mt-0.5 truncate font-mono text-[11px] text-slate-400">{{ game.exePath }}</div>
             </div>
             <span class="shrink-0 rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
