@@ -1,6 +1,6 @@
 # Gemikami Atelier（基米神工坊）系统架构设计
 
-> **文档状态**：已同步至 `v0.2.7`实际实现。
+> **文档状态**：已同步至 `v0.3.0` 实际实现。
 
 ---
 
@@ -12,8 +12,8 @@
 Vue 3 + TypeScript + Pinia + Tailwind v4（前端界面）
    │ Tauri v2 IPC（invoke / event）
    ▼
-src-tauri（AppState / 启动器 / 实时翻译调度）
-   └── okm-core（引擎探测 / 游戏库 / 会话管理 / 术语表 / 文本提取 / AI 翻译）
+src-tauri（AppState / 启动器 / 实时翻译调度 / 解压任务调度）
+   └── okm-core（引擎探测 / 游戏库 / 会话管理 / 术语表 / 文本提取 / AI 翻译 / 智能解压）
    │ 4 字节小端长度前缀 + JSON-RPC 2.0
    ├── Named Pipe：\\.\pipe\okm.<pid>.<nonce>（主通道）
    └── WebSocket：ws://127.0.0.1:<port>?token=<nonce>（V8 / WebView2 JS Agent 使用）
@@ -32,7 +32,7 @@ OpenKamiMod/
 ├── crates/
 │   ├── okm-protocol/          # 长度前缀帧协议、JSON-RPC 2.0 消息、能力位与 DTO
 │   ├── okm-hook-runtime/      # 原生 Hook 通信库（OVERLAPPED Named Pipe + WS 桥接，导出 C ABI）
-│   ├── okm-core/              # 引擎探测、游戏库、SessionManager、提取器、AI 客户端、词表与日志
+│   ├── okm-core/              # 引擎探测、游戏库、SessionManager、提取器、AI 客户端、词表、智能解压与日志
 │   ├── okm-injector/          # 四模式注入器（x86 / x64）
 │   ├── okm-proxy-dll/         # version.dll 被动代理（完整转发 17 个系统导出函数）
 │   └── okm-hook-rgss/         # RPG Maker XP / VX / VX Ace 无依赖 Rust Hook（兼容 x86/x64）
@@ -45,7 +45,7 @@ OpenKamiMod/
 │   ├── hook-krkr/             # KiriKiri 2/Z TVPGetFunctionExporter Hook
 │   └── hook-srpg/             # SRPG Studio IActiveScript/JScript Hook
 ├── agents/                    # mvmz-agent.js、tyrano-agent.js、renpy_agent.py、krkr-agent.tjs、srpg-agent.js
-├── src-tauri/                 # Tauri v2 桌面壳，管理进程生命周期与实时 AI 翻译队列
+├── src-tauri/                 # Tauri v2 桌面壳，管理进程生命周期、实时 AI 翻译队列与解压任务（unpacker_runtime）
 ├── frontend/                  # Vue 3 + Vite + Pinia + Tailwind CSS v4 前端
 ├── signatures/wolf/           # WOLF RPG 外部 JSON AOB 特征码库
 └── scripts/                   # build-phase1.ps1 等构建与打包脚本

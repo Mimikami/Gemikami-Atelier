@@ -70,10 +70,10 @@
           "alternateName": "基米神工坊",
           "applicationCategory": "UtilitiesApplication",
           "operatingSystem": "Windows 10, Windows 11",
-          "softwareVersion": "0.2.7",
+          "softwareVersion": "0.3.0",
           "license": "https://www.gnu.org/licenses/gpl-3.0.html",
           "url": "https://mimikami.github.io/Gemikami-Atelier/",
-          "downloadUrl": "https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.2.7/Gemikami-Atelier-v0.2.7-windows-x64.zip",
+          "downloadUrl": "https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.3.0/Gemikami-Atelier-v0.3.0-windows-x64.zip",
           "image": "https://mimikami.github.io/Gemikami-Atelier/assets/app-icon-512.png",
           "description": "Free open-source multi-engine game modifier and live AI translation tool."
         }
@@ -103,6 +103,7 @@
         <a href="#overview" data-i18n="nav.overview">概览</a>
         <a href="#modding" data-i18n="nav.modding">游戏修改</a>
         <a href="#translation" data-i18n="nav.translation">AI 翻译</a>
+        <a href="#unpacker" data-i18n="nav.unpacker">智能解压</a>
         <a href="#engines" data-i18n="nav.engines">支持引擎</a>
         <a href="#download" data-i18n="nav.download">下载</a>
       </nav>
@@ -148,6 +149,7 @@
       <a href="#overview" data-i18n="nav.overview">概览</a>
       <a href="#modding" data-i18n="nav.modding">游戏修改</a>
       <a href="#translation" data-i18n="nav.translation">AI 翻译</a>
+      <a href="#unpacker" data-i18n="nav.unpacker">智能解压</a>
       <a href="#engines" data-i18n="nav.engines">支持引擎</a>
       <a href="#download" data-i18n="nav.download">下载</a>
       <div class="mobile-drawer-controls">
@@ -179,7 +181,7 @@
           <div class="hero-badge-row">
             <span class="pill-badge gold">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1l2.7 7.8L22.5 11.5l-7.8 2.7L12 22l-2.7-7.8L1.5 11.5l7.8-2.7z"/></svg>
-              <span id="hero-version-badge" data-i18n="hero.badgeVersion">最新版本 v0.2.7</span>
+              <span id="hero-version-badge" data-i18n="hero.badgeVersion">最新版本 v0.3.0</span>
             </span>
             <span class="pill-badge" data-i18n="hero.badgeClean">免费开源 · GPL-3.0</span>
           </div>
@@ -190,14 +192,14 @@
           </h1>
 
           <p class="hero-subtitle" data-i18n="hero.subtitle">
-            一款免费开源的 Windows 便携工具。无需修改游戏原文件，即可在游玩时随时调整角色属性、道具与剧情开关，并自带日区防乱码与游戏内实时 AI 翻译。
+            一款免费开源的 Windows 便携工具。无需修改游戏原文件，即可在游玩时随时调整角色属性、道具与剧情开关，自带日区防乱码、游戏内实时 AI 翻译与多层智能解压。
           </p>
 
           <div class="hero-actions">
             <a
               id="hero-download-btn"
               class="btn btn-primary"
-              href="https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.2.7/Gemikami-Atelier-v0.2.7-windows-x64.zip"
+              href="https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.3.0/Gemikami-Atelier-v0.3.0-windows-x64.zip"
             >
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               <span data-i18n="hero.ctaDownload">下载 Windows 便携版</span>
@@ -271,7 +273,7 @@
             </div>
             <div class="showcase-pill cyan">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/></svg>
-              <span data-i18n="showcase.pill4">开源免费 · 解压即用</span>
+              <span data-i18n="showcase.pill4">多层智能解压 · 开箱即用</span>
             </div>
           </div>
         </aside>
@@ -353,7 +355,7 @@
             </div>
             <h3 class="card-title" data-i18n="mod.card6Title">内置日区防乱码与存档保护</h3>
             <p class="card-text" data-i18n="mod.card6Text">
-              无需额外转区工具即可兼容多数日区游戏，避免乱码或闪退；支持自动备份存档、退出自动断开及局域网手机遥控。
+              无需额外转区工具即可兼容多数日区游戏，避免乱码或闪退；支持自动备份存档、游戏库重命名及损坏配置恢复。
             </p>
           </article>
         </div>
@@ -427,6 +429,58 @@
             <h3 class="card-title" data-i18n="ai.feat2Title">修改器界面双语对照</h3>
             <p class="card-text" data-i18n="ai.feat2Text">
               支持加载外部翻译词库，在修改器界面里同步显示道具、技能与变量的双语名称，不改动游戏内剧情文本。
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <div class="container constellation-divider" aria-hidden="true">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 1l2.7 7.8L22.5 11.5l-7.8 2.7L12 22l-2.7-7.8L1.5 11.5l7.8-2.7z"/></svg>
+    </div>
+
+    <!-- Smart Archive Unpacker Section -->
+    <section id="unpacker" class="section reveal">
+      <div class="container">
+        <div class="section-header">
+          <div class="section-eyebrow">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 1l2.7 7.8L22.5 11.5l-7.8 2.7L12 22l-2.7-7.8L1.5 11.5l7.8-2.7z"/></svg>
+            <span data-i18n="unpack.eyebrow">智能解压</span>
+          </div>
+          <h2 class="section-title" data-i18n="unpack.title">拖入即解压，多层隐藏包也能一路贯穿</h2>
+          <p class="section-desc" data-i18n="unpack.desc">
+            专为常见分卷、伪装与加密压缩包设计，自动识别并逐层解开，解压后可直接扫描加入游戏库。
+          </p>
+        </div>
+
+        <div class="cards-grid-3">
+          <article class="card">
+            <div class="card-icon cyan">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>
+            </div>
+            <h3 class="card-title" data-i18n="unpack.card1Title">多层隐藏与分卷自动识别</h3>
+            <p class="card-text" data-i18n="unpack.card1Text">
+              支持图片/视频隐写、伪装后缀、常见混淆、加密 .enc 与分卷合并，自动逐层剥离并保护游戏本体文件不被误拆。
+            </p>
+          </article>
+
+          <article class="card gold-accent">
+            <div class="card-icon gold">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/></svg>
+            </div>
+            <h3 class="card-title" data-i18n="unpack.card2Title">密码字典与就地续解</h3>
+            <p class="card-text" data-i18n="unpack.card2Text">
+              内置本地密码字典（支持置顶与导入导出）；遇到未命中密码的内层加密包时会就地暂停，输入密码即可继续解进同一目录。
+            </p>
+          </article>
+
+          <article class="card">
+            <div class="card-icon amethyst">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><line x1="6" y1="12" x2="10" y2="12"/><line x1="8" y1="10" x2="8" y2="14"/><line x1="15" y1="13" x2="15.01" y2="13"/><line x1="18" y1="11" x2="18.01" y2="11"/><rect x="2" y="6" width="20" height="12" rx="2"/></svg>
+            </div>
+            <h3 class="card-title" data-i18n="unpack.card3Title">解压后一键入库</h3>
+            <p class="card-text" data-i18n="unpack.card3Text">
+              自动记录解压历史，可从结果卡片或历史记录一键扫描文件夹中的游戏主程序并直接加入游戏库。
             </p>
           </article>
         </div>
@@ -566,18 +620,18 @@
               <div class="download-meta-pills">
                 <span class="download-meta-pill">
                   <span data-i18n="dl.pillVersionPrefix">版本：</span>
-                  <strong id="dl-version-value">v0.2.7</strong>
+                  <strong id="dl-version-value">v0.3.0</strong>
                 </span>
                 <span class="download-meta-pill">
                   <span data-i18n="dl.pillSizePrefix">大小：</span>
-                  <strong id="dl-size-value" data-i18n="dl.pillSizeFallback">约 8.4 MB</strong>
+                  <strong id="dl-size-value" data-i18n="dl.pillSizeFallback">约 8.6 MB</strong>
                 </span>
                 <span class="download-meta-pill">
                   <span data-i18n="dl.pillDatePrefix">发布：</span>
-                  <strong id="dl-date-value">2026-12-15</strong>
+                  <strong id="dl-date-value">2026-12-21</strong>
                 </span>
                 <span class="download-meta-pill">
-                  <code id="dl-asset-name">Gemikami-Atelier-v0.2.7-windows-x64.zip</code>
+                  <code id="dl-asset-name">Gemikami-Atelier-v0.3.0-windows-x64.zip</code>
                 </span>
               </div>
             </div>
@@ -586,7 +640,7 @@
               <a
                 id="dl-primary-btn"
                 class="btn btn-primary"
-                href="https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.2.7/Gemikami-Atelier-v0.2.7-windows-x64.zip"
+                href="https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.3.0/Gemikami-Atelier-v0.3.0-windows-x64.zip"
               >
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 <span data-i18n="dl.btnPrimary">下载 Windows 便携压缩包</span>

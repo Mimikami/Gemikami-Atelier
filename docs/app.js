@@ -4,11 +4,11 @@
   const THEME_KEY = "gemikami.docs.theme";
   const LANG_KEY = "gemikami.docs.lang";
   const REPO_API_LATEST = "https://api.github.com/repos/Mimikami/Gemikami-Atelier/releases/latest";
-  const FALLBACK_VERSION = "v0.2.7";
+  const FALLBACK_VERSION = "v0.3.0";
   const FALLBACK_ZIP_URL =
-    "https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.2.7/Gemikami-Atelier-v0.2.7-windows-x64.zip";
-  const FALLBACK_ASSET_NAME = "Gemikami-Atelier-v0.2.7-windows-x64.zip";
-  const FALLBACK_DATE = "2026-12-15";
+    "https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.3.0/Gemikami-Atelier-v0.3.0-windows-x64.zip";
+  const FALLBACK_ASSET_NAME = "Gemikami-Atelier-v0.3.0-windows-x64.zip";
+  const FALLBACK_DATE = "2026-12-21";
 
   const I18N = {
     "zh-CN": {
@@ -22,6 +22,7 @@
       "nav.overview": "概览",
       "nav.modding": "游戏修改",
       "nav.translation": "AI 翻译",
+      "nav.unpacker": "智能解压",
       "nav.engines": "支持引擎",
       "nav.download": "下载",
       "nav.menuAria": "切换导航菜单",
@@ -31,12 +32,12 @@
       "theme.dark": "深色模式",
       "lang.aria": "切换界面语言",
 
-      "hero.badgeVersion": "最新版本 v0.2.7",
+      "hero.badgeVersion": "最新版本 v0.3.0",
       "hero.badgeClean": "免费开源 · GPL-3.0",
       "hero.titleLine1": "基米神工坊",
       "hero.titleAccent": "多引擎游戏修改 × 实时 AI 翻译",
       "hero.subtitle":
-        "一款免费开源的 Windows 便携工具。无需修改游戏原文件，即可在游玩时随时调整角色属性、道具与剧情开关，并自带日区防乱码与游戏内实时 AI 翻译。",
+        "一款免费开源的 Windows 便携工具。无需修改游戏原文件，即可在游玩时随时调整角色属性、道具与剧情开关，自带日区防乱码、游戏内实时 AI 翻译与多层智能解压。",
       "hero.ctaDownload": "下载 Windows 便携版",
       "hero.ctaGithub": "查看 GitHub 仓库",
       "hero.metaOs": "Windows 10 / 11（支持 32/64 位游戏）",
@@ -46,7 +47,7 @@
       "showcase.pill1": "7 款主流引擎修改",
       "showcase.pill2": "5 款引擎实时 AI 翻译",
       "showcase.pill3": "内置日区防乱码",
-      "showcase.pill4": "开源免费 · 解压即用",
+      "showcase.pill4": "多层智能解压 · 开箱即用",
 
       "mod.eyebrow": "游戏修改",
       "mod.title": "边玩边改，轻松掌控游戏进度",
@@ -69,7 +70,7 @@
         "支持浏览游戏实时数据，可将数值锁定为固定值、不低于下限或不高于上限，并保存为本地预设。",
       "mod.card6Title": "内置日区防乱码与存档保护",
       "mod.card6Text":
-        "无需额外转区工具即可兼容多数日区游戏，避免乱码或闪退；支持自动备份存档、退出自动断开及局域网手机遥控。",
+        "无需额外转区工具即可兼容多数日区游戏，避免乱码或闪退；支持自动备份存档、游戏库重命名及损坏配置恢复。",
 
       "ai.eyebrow": "实时 AI 翻译",
       "ai.title": "先批量精翻，游玩时再由 AI 实时补翻",
@@ -96,6 +97,20 @@
       "ai.feat2Title": "修改器界面双语对照",
       "ai.feat2Text":
         "支持加载外部翻译词库，在修改器界面里同步显示道具、技能与变量的双语名称，不改动游戏内剧情文本。",
+
+      "unpack.eyebrow": "智能解压",
+      "unpack.title": "拖入即解压，多层隐藏包也能一路贯穿",
+      "unpack.desc":
+        "专为常见分卷、伪装与加密压缩包设计，自动识别并逐层解开，解压后可直接扫描加入游戏库。",
+      "unpack.card1Title": "多层隐藏与分卷自动识别",
+      "unpack.card1Text":
+        "支持图片/视频隐写、伪装后缀、常见混淆、加密 .enc 与分卷合并，自动逐层剥离并保护游戏本体文件不被误拆。",
+      "unpack.card2Title": "密码字典与就地续解",
+      "unpack.card2Text":
+        "内置本地密码字典（支持置顶与导入导出）；遇到未命中密码的内层加密包时会就地暂停，输入密码即可继续解进同一目录。",
+      "unpack.card3Title": "解压后一键入库",
+      "unpack.card3Text":
+        "自动记录解压历史，可从结果卡片或历史记录一键扫描文件夹中的游戏主程序并直接加入游戏库。",
 
       "engines.eyebrow": "支持引擎",
       "engines.title": "7 款主流同人游戏引擎支持一览",
@@ -125,7 +140,7 @@
       "dl.btnRelease": "查看更新日志",
       "dl.pillVersionPrefix": "版本：",
       "dl.pillSizePrefix": "大小：",
-      "dl.pillSizeFallback": "约 8.4 MB",
+      "dl.pillSizeFallback": "约 8.6 MB",
       "dl.pillDatePrefix": "发布：",
       "dl.req": "运行环境：Windows 10 / 11（支持 32 位与 64 位游戏）· 请解压至普通可写文件夹（勿放在系统受保护目录）",
       "dl.step1Title": "下载并解压",
@@ -157,6 +172,7 @@
       "nav.overview": "Overview",
       "nav.modding": "Game Modding",
       "nav.translation": "AI Translation",
+      "nav.unpacker": "Unpacker",
       "nav.engines": "Engines",
       "nav.download": "Download",
       "nav.menuAria": "Toggle navigation menu",
@@ -166,12 +182,12 @@
       "theme.dark": "Dark",
       "lang.aria": "Switch language",
 
-      "hero.badgeVersion": "Latest Release v0.2.7",
+      "hero.badgeVersion": "Latest Release v0.3.0",
       "hero.badgeClean": "Free & Open Source · GPL-3.0",
       "hero.titleLine1": "Gemikami Atelier",
       "hero.titleAccent": "Multi-Engine Game Modding & Live AI Translation",
       "hero.subtitle":
-        "A free, open-source portable Windows tool. Adjust stats, items, and story switches while playing without altering original game files, complete with built-in Japanese garbled-text protection and live AI translation.",
+        "A free, open-source portable Windows tool. Adjust stats, items, and story switches while playing without altering original game files — with built-in JP locale fix, live AI translation, and multi-layer smart unpacking.",
       "hero.ctaDownload": "Download Windows Portable",
       "hero.ctaGithub": "View on GitHub",
       "hero.metaOs": "Windows 10 / 11 (32-bit & 64-bit games)",
@@ -181,7 +197,7 @@
       "showcase.pill1": "7 Engines for Modding",
       "showcase.pill2": "5 Engines for Live AI Translation",
       "showcase.pill3": "Built-in JP Locale Fix",
-      "showcase.pill4": "Free & Portable",
+      "showcase.pill4": "Smart Multi-Layer Unpacker",
 
       "mod.eyebrow": "Game Modding",
       "mod.title": "Mod While You Play, Effortlessly",
@@ -204,7 +220,7 @@
         "Browse live game data, freeze values as exact, minimum, or maximum bounds, and save reusable presets locally.",
       "mod.card6Title": "JP Locale Fix & Save Protection",
       "mod.card6Text":
-        "Handles most Japanese games automatically without extra locale emulators to prevent garbled text or crashes, plus save backups and optional LAN web control.",
+        "Handles most Japanese games automatically without extra locale emulators to prevent garbled text or crashes, plus save backups, game library renaming, and corrupted-config recovery.",
 
       "ai.eyebrow": "Live AI Translation",
       "ai.title": "Batch Pre-Translate First, Fill Unseen Lines Live",
@@ -231,6 +247,20 @@
       "ai.feat2Title": "Bilingual Modifier UI Assist",
       "ai.feat2Text":
         "Load an external translation dictionary to display bilingual item, skill, and variable names inside the modifier UI without changing in-game dialogue.",
+
+      "unpack.eyebrow": "Smart Unpacker",
+      "unpack.title": "Drop & Extract — Drill Through Hidden Layers",
+      "unpack.desc":
+        "Built for split volumes, disguised archives, and encrypted packages. Detects and extracts layer by layer, then scans extracted folders straight into your library.",
+      "unpack.card1Title": "Hidden Layers & Split Volumes",
+      "unpack.card1Text":
+        "Handles image/video steganography, disguised extensions, common obfuscation, encrypted .enc files, and split volumes while protecting game data files from accidental unpacking.",
+      "unpack.card2Title": "Password Dictionary & In-Place Resume",
+      "unpack.card2Text":
+        "Includes a local password dictionary with pinning and import/export. Encrypted inner layers pause in place so you can enter the password and keep extracting into the same folder.",
+      "unpack.card3Title": "One-Click Add to Library",
+      "unpack.card3Text":
+        "Tracks extraction history and lets you scan result cards or past folders to add discovered game executables directly into your library.",
 
       "engines.eyebrow": "Supported Engines",
       "engines.title": "7 Supported Indie Game Engines",
@@ -260,7 +290,7 @@
       "dl.btnRelease": "Release Notes",
       "dl.pillVersionPrefix": "Version: ",
       "dl.pillSizePrefix": "Size: ",
-      "dl.pillSizeFallback": "~8.4 MB",
+      "dl.pillSizeFallback": "~8.6 MB",
       "dl.pillDatePrefix": "Released: ",
       "dl.req": "Requirements: Windows 10 / 11 (32-bit & 64-bit games) · Extract to a normal writable folder (avoid protected system folders)",
       "dl.step1Title": "Download & Extract",
@@ -292,6 +322,7 @@
       "nav.overview": "概要",
       "nav.modding": "ゲーム改造",
       "nav.translation": "AI翻訳",
+      "nav.unpacker": "スマート解凍",
       "nav.engines": "対応エンジン",
       "nav.download": "ダウンロード",
       "nav.menuAria": "ナビゲーションメニューを切り替え",
@@ -301,12 +332,12 @@
       "theme.dark": "ダーク",
       "lang.aria": "言語を切り替え",
 
-      "hero.badgeVersion": "最新リリース v0.2.7",
+      "hero.badgeVersion": "最新リリース v0.3.0",
       "hero.badgeClean": "無料オープンソース · GPL-3.0",
       "hero.titleLine1": "基米神工坊",
       "hero.titleAccent": "マルチエンジン改造 × リアルタイムAI翻訳",
       "hero.subtitle":
-        "無料・オープンソースの Windows ポータブルツールです。ゲームの元ファイルを書き換えることなく、プレイ中にステータスや所持品、フラグを自在に調整でき、日本語文字化け対策とゲーム内リアルタイムAI翻訳も備えています。",
+        "無料・オープンソースの Windows ポータブルツールです。ゲームの元ファイルを書き換えずにステータスや所持品を調整でき、日本語文字化け対策・リアルタイムAI翻訳・多層スマート解凍を備えています。",
       "hero.ctaDownload": "Windows ポータブル版を入手",
       "hero.ctaGithub": "GitHub リポジトリ",
       "hero.metaOs": "Windows 10 / 11（32bit・64bit ゲーム対応）",
@@ -316,7 +347,7 @@
       "showcase.pill1": "7大エンジン改造対応",
       "showcase.pill2": "5大エンジンリアルタイムAI翻訳",
       "showcase.pill3": "文字化け防止機能内蔵",
-      "showcase.pill4": "無料・解凍してすぐ使える",
+      "showcase.pill4": "多層スマート解凍対応",
 
       "mod.eyebrow": "ゲーム改造",
       "mod.title": "プレイしながら手軽にゲームバランスを調整",
@@ -339,7 +370,7 @@
         "実行中のゲームデータを確認し、完全一致・下限・上限で数値をロックしたり、プリセットとしてローカル保存できます。",
       "mod.card6Title": "日本語文字化け対策＆セーブ保護",
       "mod.card6Text":
-        "外部ロケールツールなしでも多くの日本語ゲームの文字化けやクラッシュを防止。セーブバックアップやLANスマホリモコンにも対応します。",
+        "外部ロケールツールなしでも多くの日本語ゲームの文字化けやクラッシュを防止。セーブバックアップ、ライブラリ名変更、破損設定の復元に対応します。",
 
       "ai.eyebrow": "リアルタイムAI翻訳",
       "ai.title": "事前のまとめ翻訳 ＋ プレイ中のAIリアルタイム補完",
@@ -366,6 +397,20 @@
       "ai.feat2Title": "改造画面の二言語表示サポート",
       "ai.feat2Text":
         "外部翻訳辞書を読み込むことで、ゲーム本編を変えずに改造画面上のアイテム・スキル・変数名だけを二言語表示できます。",
+
+      "unpack.eyebrow": "スマート解凍",
+      "unpack.title": "ドラッグ＆ドロップで多層隠しアーカイブも一気貫通",
+      "unpack.desc":
+        "分割・偽装・暗号化ファイルに対応し、自動で各層を識別・展開。解凍後はそのままゲームライブラリへワンクリック登録できます。",
+      "unpack.card1Title": "隠し多層・分割アーカイブ自動識別",
+      "unpack.card1Text":
+        "画像/動画ステガノグラフィ、偽装拡張子、難読化、暗号化 .enc、分割結合に対応。ゲーム本体のデータファイルを誤展開から保護しながら貫通解凍します。",
+      "unpack.card2Title": "パスワード辞書＆その場で続行",
+      "unpack.card2Text":
+        "ピン留め・入出力対応のローカルパスワード辞書を内蔵。辞書にない暗号化内層に遭遇した際は一時停止し、パスワードを入力すれば同じフォルダへそのまま展開を続けられます。",
+      "unpack.card3Title": "解凍後にワンクリック登録",
+      "unpack.card3Text":
+        "解凍履歴を自動記録し、結果カードや履歴からフォルダ内のゲーム実行ファイルをスキャンしてライブラリへ直接追加できます。",
 
       "engines.eyebrow": "対応エンジン",
       "engines.title": "7大ゲームエンジン対応一覧",
@@ -395,7 +440,7 @@
       "dl.btnRelease": "更新履歴を見る",
       "dl.pillVersionPrefix": "バージョン: ",
       "dl.pillSizePrefix": "サイズ: ",
-      "dl.pillSizeFallback": "約 8.4 MB",
+      "dl.pillSizeFallback": "約 8.6 MB",
       "dl.pillDatePrefix": "公開日: ",
       "dl.req": "動作環境: Windows 10 / 11（32bit・64bit ゲーム対応）· 通常の書き込み可能なフォルダへ展開してください",
       "dl.step1Title": "ダウンロード＆解凍",
@@ -613,7 +658,7 @@
       window.__GEMIKAMI_RELEASE__ = release;
       renderReleaseInfo(release, document.documentElement.lang || "zh-CN");
     } catch {
-      // Keep static v0.2.7 fallback gracefully
+      // Keep static v0.3.0 fallback gracefully
     } finally {
       if (timer) window.clearTimeout(timer);
     }
