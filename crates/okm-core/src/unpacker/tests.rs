@@ -1,0 +1,525 @@
+use super::carve::{find_apate_payload, mp4_logical_end};
+use super::crypto::{crc32_ieee, hmac_sha1, pbkdf2_hmac_sha1, WinZipAesCtr};
+use super::detect::analyze_file;
+use super::dictionary::{ConflictPolicy, FolderNamingMode, UnpackPasswordStore, UnpackSettings};
+use super::enc::{
+    encrypt_aescrypt_v2, encrypt_fernet, encrypt_openssl_salted_pbkdf2, encrypt_penc_v1,
+};
+use super::engines::resolve_engines;
+use super::pipeline::{extract_universal, scan_games_in_dir, ExtractRequest};
+use super::volumes::discover_volumes;
+use super::zip_fast::{extract_zip_builtin, is_unsafe_archive_path, probe_zip_password_parallel, ZipProbeResult};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use uuid::Uuid;
+
+struct TempDir(PathBuf);
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("okm_unpack_test_{tag}_{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Builds a minimal valid Store-mode ZIP archive with optional ZipCrypto or WinZip-AES256 encryption.
+fn build_test_zip(entries: &[(&str, &[u8])], password: Option<&str>, use_aes256: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+
+    for &(name, data) in entries {
+        let lhoff = out.len() as u32;
+        let name_bytes = name.as_bytes();
+        let crc = crc32_ieee(data);
+        let flags: u16 = if password.is_some() { 0x0001 } else { 0x0000 } | 0x0800;
+        let mut method: u16 = 0; // Store
+        let mut extra = Vec::new();
+
+        let comp_data = if let Some(pw) = password {
+            if use_aes256 {
+                method = 99;
+                // WinZip AE-1 extra field (0x9901)
+                extra.extend_from_slice(&0x9901u16.to_le_bytes());
+                extra.extend_from_slice(&7u16.to_le_bytes());
+                extra.extend_from_slice(&1u16.to_le_bytes()); // AE-1
+                extra.extend_from_slice(b"AE");
+                extra.push(3u8); // AES-256
+                extra.extend_from_slice(&0u16.to_le_bytes()); // actual method Store
+
+                let salt = [0x11u8; 16];
+                let derived = pbkdf2_hmac_sha1(pw.as_bytes(), &salt, 1000, 2 * 32 + 2).unwrap();
+                let enc_key = &derived[..32];
+                let hmac_key = &derived[32..64];
+                let verify = &derived[64..66];
+                let mut ct = data.to_vec();
+                let mut ctr = WinZipAesCtr::new(enc_key).unwrap();
+                ctr.apply(&mut ct).unwrap();
+                let mac = hmac_sha1(hmac_key, &ct).unwrap();
+
+                let mut buf = Vec::new();
+                buf.extend_from_slice(&salt);
+                buf.extend_from_slice(verify);
+                buf.extend_from_slice(&ct);
+                buf.extend_from_slice(&mac[..10]);
+                buf
+            } else {
+                // ZipCrypto encryption
+                let mut k0 = 0x1234_5678u32;
+                let mut k1 = 0x2345_6789u32;
+                let mut k2 = 0x3456_7890u32;
+                let update = |k0: &mut u32, k1: &mut u32, k2: &mut u32, c: u8| {
+                    *k0 = super::crypto::CRC32_TABLE[((*k0 ^ c as u32) & 0xFF) as usize] ^ (*k0 >> 8);
+                    *k1 = k1.wrapping_add(*k0 & 0xFF).wrapping_mul(134_775_813).wrapping_add(1);
+                    *k2 = super::crypto::CRC32_TABLE[((*k2 ^ (*k1 >> 24)) & 0xFF) as usize] ^ (*k2 >> 8);
+                };
+                for &b in pw.as_bytes() {
+                    update(&mut k0, &mut k1, &mut k2, b);
+                }
+                let mut enc = |plain: u8| -> u8 {
+                    let temp = (k2 | 2) & 0xFFFF;
+                    let key_byte = ((temp.wrapping_mul(temp ^ 1)) >> 8) as u8;
+                    let c = plain ^ key_byte;
+                    update(&mut k0, &mut k1, &mut k2, plain);
+                    c
+                };
+                let mut buf = Vec::with_capacity(12 + data.len());
+                for i in 0..11u8 {
+                    buf.push(enc(i.wrapping_mul(17)));
+                }
+                buf.push(enc(((crc >> 24) & 0xFF) as u8));
+                for &b in data {
+                    buf.push(enc(b));
+                }
+                buf
+            }
+        } else {
+            data.to_vec()
+        };
+
+        // Local header
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // dos time
+        out.extend_from_slice(&0u16.to_le_bytes()); // dos date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(comp_data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&extra);
+        out.extend_from_slice(&comp_data);
+
+        // Central directory header
+        cd.extend_from_slice(b"PK\x01\x02");
+        cd.extend_from_slice(&20u16.to_le_bytes()); // ver made
+        cd.extend_from_slice(&20u16.to_le_bytes()); // ver needed
+        cd.extend_from_slice(&flags.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(comp_data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        cd.extend_from_slice(&0u16.to_le_bytes()); // disk
+        cd.extend_from_slice(&0u16.to_le_bytes()); // iattr
+        cd.extend_from_slice(&0u32.to_le_bytes()); // eattr
+        cd.extend_from_slice(&lhoff.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+        cd.extend_from_slice(&extra);
+    }
+
+    let cd_off = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn default_req(path: &Path, out_root: Option<&Path>) -> ExtractRequest {
+    ExtractRequest {
+        paths: vec![path.to_string_lossy().into_owned()],
+        out_root: out_root.map(|p| p.to_string_lossy().into_owned()),
+        subfolder: false,
+        manual_password: String::new(),
+        recursive: true,
+        max_depth: 5,
+        naming: FolderNamingMode::Same,
+        conflict: ConflictPolicy::Overwrite,
+        allow_package_unpack: false,
+    }
+}
+
+#[test]
+fn zipcrypto_and_winzip_aes256_verify_and_extract() {
+    let td = TempDir::new("zip_crypto");
+    let cancel = AtomicBool::new(false);
+
+    // 1) ZipCrypto
+    let zc_path = td.path().join("zc.zip");
+    let zc_bytes = build_test_zip(
+        &[("hello.txt", b"hello world!"), ("sub/data.txt", b"secret 123456")],
+        Some("baimi"),
+        false,
+    );
+    fs::write(&zc_path, zc_bytes).unwrap();
+    let dict = vec!["wrong1".into(), "wrong2".into(), "baimi".into()];
+    match probe_zip_password_parallel(&zc_path, &dict, &cancel).unwrap() {
+        ZipProbeResult::Matched(pw) => assert_eq!(pw, "baimi"),
+        other => panic!("expected Matched(baimi), got {other:?}"),
+    }
+    let stage1 = td.path().join("out_zc");
+    let rep1 = extract_zip_builtin(&zc_path, &stage1, "baimi", &cancel).unwrap();
+    assert_eq!(rep1.files_extracted, 2);
+    assert_eq!(fs::read_to_string(stage1.join("hello.txt")).unwrap(), "hello world!");
+
+    // 2) WinZip AES-256
+    let aes_path = td.path().join("aes.zip");
+    let aes_bytes = build_test_zip(
+        &[("aes.txt", b"AES-256 WinZip payload test data!")],
+        Some("test123"),
+        true,
+    );
+    fs::write(&aes_path, aes_bytes).unwrap();
+    let dict2 = vec!["nope".into(), "test123".into()];
+    match probe_zip_password_parallel(&aes_path, &dict2, &cancel).unwrap() {
+        ZipProbeResult::Matched(pw) => assert_eq!(pw, "test123"),
+        other => panic!("expected Matched(test123), got {other:?}"),
+    }
+    let stage2 = td.path().join("out_aes");
+    let rep2 = extract_zip_builtin(&aes_path, &stage2, "test123", &cancel).unwrap();
+    assert_eq!(rep2.files_extracted, 1);
+    assert_eq!(
+        fs::read_to_string(stage2.join("aes.txt")).unwrap(),
+        "AES-256 WinZip payload test data!"
+    );
+}
+
+#[test]
+fn strict_zip_slip_blocking_prevents_escape() {
+    let td = TempDir::new("zip_slip");
+    let cancel = AtomicBool::new(false);
+    let zip_path = td.path().join("slip.zip");
+    let bytes = build_test_zip(
+        &[
+            ("../../evil_escape.txt", b"pwned"),
+            ("safe.txt", b"ok"),
+            ("C:/abs_evil.txt", b"abs"),
+        ],
+        None,
+        false,
+    );
+    fs::write(&zip_path, bytes).unwrap();
+    assert!(is_unsafe_archive_path("../../evil_escape.txt"));
+    assert!(is_unsafe_archive_path("C:/abs_evil.txt"));
+
+    let out_dir = td.path().join("target").join("nested");
+    let req = default_req(&zip_path, Some(&out_dir));
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+    let res = extract_universal(&zip_path, &req, &settings, &engines, &[], 1, 1, "t1", &cancel, |_| {});
+    assert!(res.ok, "msg: {}", res.message);
+    assert_eq!(res.blocked_entries, 2);
+    assert!(out_dir.join("safe.txt").is_file());
+    assert!(!out_dir.join("evil_escape.txt").exists());
+    assert!(!td.path().join("evil_escape.txt").exists());
+    assert!(!td.path().join("target").join("evil_escape.txt").exists());
+}
+
+#[test]
+fn mp4_box_chain_ignores_fake_pk_in_mdat() {
+    let td = TempDir::new("mp4_stego");
+    let mut mp4 = Vec::new();
+    // ftyp box (16 bytes)
+    mp4.extend_from_slice(&16u32.to_be_bytes());
+    mp4.extend_from_slice(b"ftypisom");
+    mp4.extend_from_slice(&[0u8; 4]);
+    // mdat box (24 bytes) containing FAKE PK\x03\x04 inside!
+    mp4.extend_from_slice(&24u32.to_be_bytes());
+    mp4.extend_from_slice(b"mdat");
+    mp4.extend_from_slice(b"PK\x03\x04FAKE_INSIDE!");
+    let shell_end = mp4.len() as u64;
+
+    // Real appended zip
+    let real_zip = build_test_zip(&[("real.txt", b"true payload")], None, false);
+    mp4.extend_from_slice(&real_zip);
+
+    let p = td.path().join("video.mp4");
+    fs::write(&p, &mp4).unwrap();
+    assert_eq!(mp4_logical_end(&p, mp4.len() as u64), shell_end);
+
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+    let an = analyze_file(&p, &settings, &engines).unwrap();
+    assert_eq!(an.kind, "mp4_stego");
+    assert_eq!(an.payload_offset, shell_end);
+
+    let out = td.path().join("out");
+    let res = extract_universal(
+        &p,
+        &default_req(&p, Some(&out)),
+        &settings,
+        &engines,
+        &[],
+        1,
+        1,
+        "t",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(res.ok, "{}", res.message);
+    assert_eq!(res.layers, 2);
+    assert_eq!(fs::read_to_string(out.join("real.txt")).unwrap(), "true payload");
+}
+
+#[test]
+fn apate_and_xor_and_not_and_recursive_layers() {
+    let td = TempDir::new("special_formats");
+    let cancel = AtomicBool::new(false);
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+
+    // 1) Apate
+    let plain_zip = build_test_zip(&[("a.txt", b"apate ok")], None, false);
+    let fake_hdr = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let mut apate = Vec::new();
+    apate.extend_from_slice(fake_hdr);
+    apate.extend_from_slice(&plain_zip[16..]);
+    let mut rev = plain_zip[..16].to_vec();
+    rev.reverse();
+    apate.extend_from_slice(&rev);
+    apate.extend_from_slice(&(16u32).to_le_bytes());
+    apate.extend_from_slice(&(fake_hdr.len() as u32).to_le_bytes());
+    let ap_path = td.path().join("mask.png");
+    fs::write(&ap_path, &apate).unwrap();
+    assert!(find_apate_payload(&ap_path).is_some());
+    let out_ap = td.path().join("out_ap");
+    let r_ap = extract_universal(&ap_path, &default_req(&ap_path, Some(&out_ap)), &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+    assert!(r_ap.ok, "{}", r_ap.message);
+    assert_eq!(r_ap.layers, 2);
+    assert_eq!(fs::read_to_string(out_ap.join("a.txt")).unwrap(), "apate ok");
+
+    // 2) Single-byte XOR (0x5A) and bitwise NOT (0xFF)
+    for (name, key) in [("xored.bin", 0x5Au8), ("inverted.bin", 0xFFu8)] {
+        let p = td.path().join(name);
+        let x: Vec<u8> = plain_zip.iter().map(|b| b ^ key).collect();
+        fs::write(&p, x).unwrap();
+        let out_x = td.path().join(format!("out_{name}"));
+        let rx = extract_universal(&p, &default_req(&p, Some(&out_x)), &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+        assert!(rx.ok, "{name}: {}", rx.message);
+        assert_eq!(rx.layers, 2);
+        assert_eq!(fs::read_to_string(out_x.join("a.txt")).unwrap(), "apate ok");
+    }
+
+    // 3) 3-layer nested recursive ZIP
+    let inner = build_test_zip(&[("deep.txt", b"3-layers")], None, false);
+    let mid = build_test_zip(&[("inner.zip", &inner)], None, false);
+    let outer = build_test_zip(&[("mid.zip", &mid)], None, false);
+    let wrap_path = td.path().join("wrap.zip");
+    fs::write(&wrap_path, outer).unwrap();
+    let out_wrap = td.path().join("out_wrap");
+    let rw = extract_universal(&wrap_path, &default_req(&wrap_path, Some(&out_wrap)), &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+    assert!(rw.ok, "{}", rw.message);
+    assert_eq!(rw.layers, 3);
+    assert_eq!(fs::read_to_string(out_wrap.join("deep.txt")).unwrap(), "3-layers");
+    assert!(!out_wrap.join("inner.zip").exists());
+    assert!(!out_wrap.join("mid.zip").exists());
+}
+
+#[test]
+fn enc_containers_roundtrip_and_decrypt() {
+    let td = TempDir::new("enc_all");
+    let cancel = AtomicBool::new(false);
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+    let zip_bytes = build_test_zip(&[("inside.txt", b"decrypted secret!")], None, false);
+    let dict = vec!["wrong".to_string(), "pass42".to_string()];
+
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("a.penc", encrypt_penc_v1(&zip_bytes, "pass42", 1000).unwrap()),
+        ("b.enc", encrypt_openssl_salted_pbkdf2(&zip_bytes, "pass42").unwrap()),
+        ("c.aes", encrypt_aescrypt_v2(&zip_bytes, "pass42").unwrap()),
+        ("d.fernet", encrypt_fernet(&zip_bytes, "pass42").unwrap()),
+    ];
+
+    for (name, blob) in cases {
+        let p = td.path().join(name);
+        fs::write(&p, blob).unwrap();
+        let out = td.path().join(format!("out_{name}"));
+        let r = extract_universal(&p, &default_req(&p, Some(&out)), &settings, &engines, &dict, 1, 1, "t", &cancel, |_| {});
+        assert!(r.ok, "{name} failed: {}", r.message);
+        assert_eq!(r.layers, 2, "{name}");
+        assert_eq!(r.password_used, "pass42", "{name}");
+        assert_eq!(fs::read_to_string(out.join("inside.txt")).unwrap(), "decrypted secret!");
+    }
+}
+
+#[test]
+fn split_volume_missing_and_package_whitelist_and_conflicts() {
+    let td = TempDir::new("vols_pkg_conflict");
+    let cancel = AtomicBool::new(false);
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+
+    // 1) Missing volume diagnostic
+    fs::write(td.path().join("demo.zip.001"), b"1111").unwrap();
+    fs::write(td.path().join("demo.zip.003"), b"3333").unwrap();
+    let vs = discover_volumes(&td.path().join("demo.zip.001")).unwrap();
+    assert_eq!(vs.missing_indices, vec![2]);
+    assert!(vs.missing_message.unwrap().contains("缺少第 2 分卷"));
+
+    // 2) Old RAR missing head .rar
+    fs::write(td.path().join("old.r00"), b"aaaa").unwrap();
+    let vs2 = discover_volumes(&td.path().join("old.r00")).unwrap();
+    assert!(vs2.missing_message.unwrap().contains("缺少首卷"));
+
+    // 3) Package whitelist refuse + force allow
+    let pkg_path = td.path().join("fake.apk");
+    fs::write(&pkg_path, build_test_zip(&[("app.txt", b"apk")], None, false)).unwrap();
+    let out_pkg = td.path().join("out_pkg");
+    let r_refused = extract_universal(&pkg_path, &default_req(&pkg_path, Some(&out_pkg)), &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+    assert!(!r_refused.ok && r_refused.blocked_package);
+
+    let mut req_force = default_req(&pkg_path, Some(&out_pkg));
+    req_force.allow_package_unpack = true;
+    let r_forced = extract_universal(&pkg_path, &req_force, &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+    assert!(r_forced.ok, "{}", r_forced.message);
+
+    // 4) Conflict policies (skip / rename / overwrite)
+    let src = td.path().join("cf.zip");
+    fs::write(&src, build_test_zip(&[("note.txt", b"NEW")], None, false)).unwrap();
+    let out_cf = td.path().join("out_cf");
+    fs::create_dir_all(&out_cf).unwrap();
+    fs::write(out_cf.join("note.txt"), b"OLD").unwrap();
+
+    let mut req_skip = default_req(&src, Some(&out_cf));
+    req_skip.conflict = ConflictPolicy::Skip;
+    let r_skip = extract_universal(&src, &req_skip, &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+    assert!(r_skip.ok && r_skip.skipped_conflicts == 1);
+    assert_eq!(fs::read_to_string(out_cf.join("note.txt")).unwrap(), "OLD");
+
+    let mut req_ren = default_req(&src, Some(&out_cf));
+    req_ren.conflict = ConflictPolicy::Rename;
+    let r_ren = extract_universal(&src, &req_ren, &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+    assert!(r_ren.ok);
+    assert_eq!(fs::read_to_string(out_cf.join("note_2.txt")).unwrap(), "NEW");
+
+    let mut req_ow = default_req(&src, Some(&out_cf));
+    req_ow.conflict = ConflictPolicy::Overwrite;
+    let r_ow = extract_universal(&src, &req_ow, &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+    assert!(r_ow.ok);
+    assert_eq!(fs::read_to_string(out_cf.join("note.txt")).unwrap(), "NEW");
+}
+
+#[test]
+fn password_store_sorting_and_import_export() {
+    let mut store = UnpackPasswordStore::default();
+    store.upsert(None, "low", "", "", false).unwrap();
+    store.upsert(None, "hot", "", "", false).unwrap();
+    store.upsert(None, "pin", "", "", true).unwrap();
+    store.record_hit("hot", false);
+    store.record_hit("hot", false);
+    assert_eq!(store.ordered_passwords(), vec!["pin", "hot", "low"]);
+
+    let rep = store.import_text("# comment\nnew1\nhot\nnew2\r\n", false).unwrap();
+    assert_eq!(rep.added, 2);
+    assert_eq!(rep.skipped, 1);
+
+    let json_text = store.export_json().unwrap();
+    let mut store2 = UnpackPasswordStore::default();
+    let rep2 = store2.import_text(&json_text, true).unwrap();
+    assert_eq!(rep2.added, 5);
+}
+
+#[test]
+fn game_scanner_empty_dir_safe() {
+    let td = TempDir::new("scan_empty");
+    assert!(scan_games_in_dir(td.path()).is_empty());
+}
+
+#[test]
+fn cross_validate_auro_seed_samples_if_present() {
+    let seed_dir = Path::new(r"D:\Code\Harness\auro-reverse\refimpl\seed");
+    if !seed_dir.is_dir() || fs::File::open(seed_dir.join("plain.zip")).is_err() {
+        return;
+    }
+    let td = TempDir::new("auro_seed");
+    let cancel = AtomicBool::new(false);
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+    let dict = vec!["baimi".into(), "yaohu".into(), "test123".into()];
+
+    for (file, exp_layers, exp_pw) in [
+        ("plain.zip", 1usize, ""),
+        ("pw_dict.zip", 1, "baimi"),
+        ("pw_aes.zip", 1, "test123"),
+        ("wrap.zip", 3, ""),
+        ("stego.mp4", 2, ""),
+        ("stego.jpg", 2, ""),
+        ("multi.zip.001", 2, ""),
+        ("plain.tar", 1, ""),
+        ("single.gz", 1, ""),
+        ("single.zst", 1, ""),
+    ] {
+        let src = seed_dir.join(file);
+        if !src.is_file() {
+            continue;
+        }
+        let out = td.path().join(format!("out_{file}"));
+        let r = extract_universal(&src, &default_req(&src, Some(&out)), &settings, &engines, &dict, 1, 1, "seed", &cancel, |_| {});
+        assert!(r.ok, "seed {file} failed: {}", r.message);
+        assert_eq!(r.layers, exp_layers, "seed {file} layers mismatch");
+        if !exp_pw.is_empty() {
+            assert_eq!(r.password_used, exp_pw, "seed {file} password mismatch");
+        }
+    }
+
+    // pw_miss.zip must request password
+    let miss = seed_dir.join("pw_miss.zip");
+    if miss.is_file() {
+        let out = td.path().join("out_miss");
+        let r = extract_universal(&miss, &default_req(&miss, Some(&out)), &settings, &engines, &dict, 1, 1, "seed", &cancel, |_| {});
+        assert!(!r.ok && r.needs_password, "pw_miss should need password, got: {:?}", r.message);
+    }
+
+    // fake.apk must be refused
+    let apk = seed_dir.join("fake.apk");
+    if apk.is_file() {
+        let out = td.path().join("out_apk");
+        let r = extract_universal(&apk, &default_req(&apk, Some(&out)), &settings, &engines, &dict, 1, 1, "seed", &cancel, |_| {});
+        assert!(!r.ok && r.blocked_package);
+    }
+
+    // slip.zip must strictly block ../../evil_escape.txt
+    let slip = seed_dir.join("slip.zip");
+    if slip.is_file() {
+        let out = td.path().join("out_slip").join("sub");
+        let r = extract_universal(&slip, &default_req(&slip, Some(&out)), &settings, &engines, &dict, 1, 1, "seed", &cancel, |_| {});
+        assert!(r.ok, "slip.zip failed: {}", r.message);
+        assert!(r.blocked_entries >= 1, "slip.zip should block traversal entry");
+        assert!(!out.join("evil_escape.txt").exists());
+        assert!(!td.path().join("evil_escape.txt").exists());
+        assert!(!td.path().join("out_slip").join("evil_escape.txt").exists());
+    }
+}

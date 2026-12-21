@@ -56,7 +56,7 @@ import {
 } from "../api/tauri";
 import type { SupportedLocale } from "../i18n";
 
-export type NavTab = "library" | "session" | "glossary" | "settings";
+export type NavTab = "library" | "session" | "glossary" | "unpacker" | "settings";
 export type ThemeMode = "system" | "light" | "dark";
 
 const THEME_STORAGE_KEY = "gemikami.theme";

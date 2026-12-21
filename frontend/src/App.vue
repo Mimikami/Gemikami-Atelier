@@ -5,6 +5,7 @@ import {
   Gamepad2,
   Sliders,
   Languages,
+  PackageOpen,
   Settings,
   Monitor,
   Sun,
@@ -17,6 +18,7 @@ import type { SupportedLocale } from "./i18n";
 import LibraryView from "./views/LibraryView.vue";
 import SessionView from "./views/SessionView.vue";
 import GlossaryView from "./views/GlossaryView.vue";
+import UnpackerView from "./views/UnpackerView.vue";
 import SettingsView from "./views/SettingsView.vue";
 
 const store = useAppStore();
@@ -40,6 +42,7 @@ const navItems: { id: NavTab; labelKey: string; icon: unknown }[] = [
   { id: "library", labelKey: "nav.library", icon: Gamepad2 },
   { id: "session", labelKey: "nav.session", icon: Sliders },
   { id: "glossary", labelKey: "nav.glossary", icon: Languages },
+  { id: "unpacker", labelKey: "nav.unpacker", icon: PackageOpen },
   { id: "settings", labelKey: "nav.settings", icon: Settings },
 ];
 
@@ -204,6 +207,7 @@ const themeOptions: { id: ThemeMode; labelKey: string; icon: unknown }[] = [
         <LibraryView v-if="store.activeTab === 'library'" />
         <SessionView v-else-if="store.activeTab === 'session'" />
         <GlossaryView v-else-if="store.activeTab === 'glossary'" />
+        <UnpackerView v-else-if="store.activeTab === 'unpacker'" />
         <SettingsView v-else />
       </main>
     </div>

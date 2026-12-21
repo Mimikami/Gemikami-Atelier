@@ -1,5 +1,6 @@
 mod launcher;
 mod translation_runtime;
+mod unpacker_runtime;
 
 use launcher::{
     attach_running_process, launch_game_entry, LaunchLogEntry, LaunchResult,
@@ -38,6 +39,7 @@ pub struct AppState {
     boot_mappings: Arc<Mutex<Vec<BootConfigMapping>>>,
     launch_logs: Arc<Mutex<Vec<LaunchLogEntry>>>,
     translation: Arc<translation_runtime::TranslationRuntime>,
+    unpacker: Arc<unpacker_runtime::UnpackerRuntime>,
 }
 
 impl AppState {
@@ -73,6 +75,7 @@ impl AppState {
             boot_mappings: Arc::new(Mutex::new(Vec::new())),
             launch_logs: Arc::new(Mutex::new(Vec::new())),
             translation: Arc::new(translation_runtime::TranslationRuntime::new()),
+            unpacker: Arc::new(unpacker_runtime::UnpackerRuntime::new()),
         }
     }
 }
@@ -1901,9 +1904,219 @@ pub fn run() {
             set_session_translation,
             get_session_translation_status,
             sync_session_translation_dict,
+            unpack_get_settings,
+            unpack_save_settings,
+            unpack_list_engines,
+            unpack_analyze_paths,
+            unpack_list_passwords,
+            unpack_upsert_password,
+            unpack_delete_password,
+            unpack_toggle_pin_password,
+            unpack_import_passwords_file,
+            unpack_export_passwords_file,
+            unpack_list_history,
+            unpack_clear_history,
+            unpack_start,
+            unpack_cancel,
+            unpack_is_running,
+            unpack_scan_games,
+            unpack_open_dir,
+            pick_unpack_files,
+            pick_unpack_folder,
+            pick_tool_exe,
+            pick_open_password_dict,
+            pick_save_password_dict,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gemikami Atelier Tauri application");
+}
+
+#[tauri::command]
+fn unpack_get_settings(
+    state: State<'_, AppState>,
+) -> Result<okm_core::unpacker::UnpackSettings, String> {
+    state.unpacker.get_settings()
+}
+
+#[tauri::command]
+fn unpack_save_settings(
+    state: State<'_, AppState>,
+    settings: okm_core::unpacker::UnpackSettings,
+) -> Result<okm_core::unpacker::UnpackSettings, String> {
+    state.unpacker.save_settings(settings)
+}
+
+#[tauri::command]
+fn unpack_list_engines(
+    state: State<'_, AppState>,
+) -> Result<Vec<okm_core::unpacker::EngineInfo>, String> {
+    state.unpacker.list_engines()
+}
+
+#[tauri::command]
+async fn unpack_analyze_paths(
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<okm_core::unpacker::AnalysisReport>, String> {
+    let runtime = Arc::clone(&state.unpacker);
+    tokio::task::spawn_blocking(move || runtime.analyze_paths(paths))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn unpack_list_passwords(
+    state: State<'_, AppState>,
+) -> Result<Vec<okm_core::unpacker::UnpackPasswordEntry>, String> {
+    state.unpacker.list_passwords()
+}
+
+#[tauri::command]
+fn unpack_upsert_password(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    password: String,
+    label: String,
+    category: String,
+    pinned: bool,
+) -> Result<okm_core::unpacker::UnpackPasswordEntry, String> {
+    state
+        .unpacker
+        .upsert_password(id, password, label, category, pinned)
+}
+
+#[tauri::command]
+fn unpack_delete_password(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    state.unpacker.delete_password(id)
+}
+
+#[tauri::command]
+fn unpack_toggle_pin_password(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<okm_core::unpacker::UnpackPasswordEntry>, String> {
+    state.unpacker.toggle_pin_password(id)
+}
+
+#[tauri::command]
+fn unpack_import_passwords_file(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<okm_core::unpacker::PasswordImportReport, String> {
+    state.unpacker.import_passwords_file(file_path)
+}
+
+#[tauri::command]
+fn unpack_export_passwords_file(
+    state: State<'_, AppState>,
+    file_path: String,
+    format: String,
+) -> Result<(), String> {
+    state.unpacker.export_passwords_file(file_path, format)
+}
+
+#[tauri::command]
+fn unpack_list_history(
+    state: State<'_, AppState>,
+) -> Result<Vec<okm_core::unpacker::UnpackHistoryEntry>, String> {
+    state.unpacker.list_history()
+}
+
+#[tauri::command]
+fn unpack_clear_history(state: State<'_, AppState>) -> Result<(), String> {
+    state.unpacker.clear_history()
+}
+
+#[tauri::command]
+fn unpack_start(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    request: okm_core::unpacker::ExtractRequest,
+) -> Result<String, String> {
+    state.unpacker.start_extract(app, request)
+}
+
+#[tauri::command]
+fn unpack_cancel(state: State<'_, AppState>) -> bool {
+    state.unpacker.cancel_current()
+}
+
+#[tauri::command]
+fn unpack_is_running(state: State<'_, AppState>) -> bool {
+    state.unpacker.is_running()
+}
+
+#[tauri::command]
+async fn unpack_scan_games(
+    state: State<'_, AppState>,
+    dir_path: String,
+) -> Result<Vec<okm_core::unpacker::DetectedGameCandidate>, String> {
+    let runtime = Arc::clone(&state.unpacker);
+    tokio::task::spawn_blocking(move || runtime.scan_games(dir_path))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn unpack_open_dir(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.is_dir() {
+        return Err(format!("输出目录不存在：{}", p.display()));
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(p)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn pick_unpack_files() -> Result<Vec<String>, String> {
+    unpacker_runtime::pick_unpack_files_dialog().await
+}
+
+#[tauri::command]
+async fn pick_unpack_folder(title: Option<String>) -> Result<Option<String>, String> {
+    unpacker_runtime::pick_folder_dialog(title.unwrap_or_else(|| "选择文件夹".into())).await
+}
+
+#[tauri::command]
+async fn pick_tool_exe(title: Option<String>) -> Result<Option<String>, String> {
+    unpacker_runtime::pick_single_file_dialog(
+        false,
+        title.unwrap_or_else(|| "选择引擎可执行文件 (.exe)".into()),
+        "Executables (*.exe)\0*.exe\0All Files (*.*)\0*.*\0\0".into(),
+        String::new(),
+        "exe".into(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn pick_open_password_dict() -> Result<Option<String>, String> {
+    unpacker_runtime::pick_single_file_dialog(
+        false,
+        "导入密码字典 (JSON / TXT)".into(),
+        "Dictionary (*.json;*.txt)\0*.json;*.txt\0JSON (*.json)\0*.json\0Text (*.txt)\0*.txt\0All Files (*.*)\0*.*\0\0".into(),
+        String::new(),
+        String::new(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn pick_save_password_dict(default_name: String, default_ext: String) -> Result<Option<String>, String> {
+    unpacker_runtime::pick_single_file_dialog(
+        true,
+        "导出密码字典".into(),
+        "JSON (*.json)\0*.json\0Text (*.txt)\0*.txt\0All Files (*.*)\0*.*\0\0".into(),
+        default_name,
+        default_ext,
+    )
+    .await
 }
 
 #[cfg(test)]

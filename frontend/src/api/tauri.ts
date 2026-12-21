@@ -1039,3 +1039,305 @@ export async function applyGlossaryToRunningGames(): Promise<number> {
   if (!isTauriEnv()) return 0;
   return invoke<number>("apply_glossary_to_running_games");
 }
+
+// ---------- Smart Unpacker ----------
+
+export type UnpackConflictPolicy = "overwrite" | "skip" | "rename";
+export type UnpackFolderNamingMode = "same" | "unpacked" | "zh";
+export type UnpackEngineKind =
+  | "seven_zip"
+  | "un_rar"
+  | "win_rar"
+  | "bsdtar"
+  | "mkv_extract"
+  | "builtin_zip";
+
+export interface UnpackSettings {
+  autoSavePassword: boolean;
+  autoSubfolder: boolean;
+  folderNamingMode: UnpackFolderNamingMode;
+  conflictPolicy: UnpackConflictPolicy;
+  recursiveExtract: boolean;
+  maxDepth: number;
+  useCustomOutputDir: boolean;
+  customOutputDir: string;
+  allowPackageUnpack: boolean;
+  custom7zPath: string;
+  customUnrarPath: string;
+  customWinrarPath: string;
+  customMkvextractPath: string;
+}
+
+export interface UnpackEngineInfo {
+  id: string;
+  name: string;
+  kind: UnpackEngineKind;
+  path: string;
+  available: boolean;
+  source: string;
+  downloadUrl: string;
+}
+
+export interface UnpackXrayZone {
+  role: string;
+  label: string;
+  start: number;
+  end: number;
+  pct: number;
+}
+
+export interface UnpackVolumeInfo {
+  family: string;
+  stem: string;
+  foundCount: number;
+  indices: number[];
+  missingIndices: number[];
+  missingMessage: string | null;
+  volumePaths: string[];
+  isComplete: boolean;
+}
+
+export interface UnpackArchiveEntryPreview {
+  path: string;
+  size: number;
+  isDir: boolean;
+  encrypted: boolean;
+  unsafePath: boolean;
+}
+
+export interface UnpackAnalysisReport {
+  path: string;
+  fileName: string;
+  size: number;
+  kind: string;
+  realArchiveKind: string;
+  label: string;
+  detail: string;
+  isPackage: boolean;
+  packageBlocked: boolean;
+  extensionSpoofed: boolean;
+  encryptedHint: boolean;
+  payloadOffset: number;
+  shellEnd: number;
+  preps: string[];
+  volumeInfo: UnpackVolumeInfo | null;
+  zones: UnpackXrayZone[];
+  preview: UnpackArchiveEntryPreview[];
+  previewSkippedReason: string | null;
+  mkvAttachmentCount: number;
+  hasUnsafeEntries: boolean;
+}
+
+export interface UnpackPasswordEntry {
+  id: string;
+  password: string;
+  label: string;
+  category: string;
+  pinned: boolean;
+  order: number;
+  hit_count: number;
+  last_used_at: number;
+}
+
+export interface UnpackPasswordImportReport {
+  added: number;
+  skipped: number;
+  total: number;
+}
+
+export interface UnpackHistoryEntry {
+  id: string;
+  timestamp: number;
+  fileName: string;
+  srcPath: string;
+  outputDir: string;
+  ok: boolean;
+  layers: number;
+  files: number;
+  blockedEntries: number;
+  elapsedSec: number;
+  passwordUsed: string;
+  message: string;
+  engineUsed: string;
+}
+
+export interface UnpackExtractRequest {
+  paths: string[];
+  outRoot?: string | null;
+  subfolder: boolean;
+  manualPassword: string;
+  recursive: boolean;
+  maxDepth: number;
+  naming: UnpackFolderNamingMode;
+  conflict: UnpackConflictPolicy;
+  allowPackageUnpack: boolean;
+}
+
+export interface UnpackProgressEvent {
+  taskId: string;
+  itemIndex: number;
+  itemTotal: number;
+  fileName: string;
+  depth: number;
+  stage: string;
+  engine: string;
+  percent: number;
+  message: string;
+}
+
+export interface DetectedGameCandidate {
+  exePath: string;
+  title: string;
+  engineId: string;
+  engineDetail: string | null;
+  arch: string;
+  is64Bit: boolean;
+  recognized: boolean;
+}
+
+export interface SingleExtractResult {
+  srcPath: string;
+  fileName: string;
+  outputDir: string;
+  ok: boolean;
+  needsPassword: boolean;
+  blockedPackage: boolean;
+  cancelled: boolean;
+  layers: number;
+  files: number;
+  skippedConflicts: number;
+  blockedEntries: number;
+  elapsedSec: number;
+  passwordUsed: string;
+  engineUsed: string;
+  message: string;
+  logs: string[];
+  detectedGames: DetectedGameCandidate[];
+}
+
+export interface BatchExtractResult {
+  taskId: string;
+  succeeded: number;
+  failed: number;
+  cancelled: boolean;
+  results: SingleExtractResult[];
+}
+
+export async function unpackGetSettings(): Promise<UnpackSettings> {
+  return invoke<UnpackSettings>("unpack_get_settings");
+}
+
+export async function unpackSaveSettings(settings: UnpackSettings): Promise<UnpackSettings> {
+  return invoke<UnpackSettings>("unpack_save_settings", { settings });
+}
+
+export async function unpackListEngines(): Promise<UnpackEngineInfo[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<UnpackEngineInfo[]>("unpack_list_engines");
+}
+
+export async function unpackAnalyzePaths(paths: string[]): Promise<UnpackAnalysisReport[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<UnpackAnalysisReport[]>("unpack_analyze_paths", { paths });
+}
+
+export async function unpackListPasswords(): Promise<UnpackPasswordEntry[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<UnpackPasswordEntry[]>("unpack_list_passwords");
+}
+
+export async function unpackUpsertPassword(
+  id: string | null,
+  password: string,
+  label: string,
+  category: string,
+  pinned: boolean
+): Promise<UnpackPasswordEntry> {
+  return invoke<UnpackPasswordEntry>("unpack_upsert_password", {
+    id,
+    password,
+    label,
+    category,
+    pinned,
+  });
+}
+
+export async function unpackDeletePassword(id: string): Promise<boolean> {
+  return invoke<boolean>("unpack_delete_password", { id });
+}
+
+export async function unpackTogglePinPassword(id: string): Promise<UnpackPasswordEntry | null> {
+  return invoke<UnpackPasswordEntry | null>("unpack_toggle_pin_password", { id });
+}
+
+export async function unpackImportPasswordsFile(
+  filePath: string
+): Promise<UnpackPasswordImportReport> {
+  return invoke<UnpackPasswordImportReport>("unpack_import_passwords_file", { filePath });
+}
+
+export async function unpackExportPasswordsFile(
+  filePath: string,
+  format: "json" | "txt"
+): Promise<void> {
+  return invoke<void>("unpack_export_passwords_file", { filePath, format });
+}
+
+export async function unpackListHistory(): Promise<UnpackHistoryEntry[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<UnpackHistoryEntry[]>("unpack_list_history");
+}
+
+export async function unpackClearHistory(): Promise<void> {
+  return invoke<void>("unpack_clear_history");
+}
+
+export async function unpackStart(request: UnpackExtractRequest): Promise<string> {
+  return invoke<string>("unpack_start", { request });
+}
+
+export async function unpackCancel(): Promise<boolean> {
+  return invoke<boolean>("unpack_cancel");
+}
+
+export async function unpackIsRunning(): Promise<boolean> {
+  if (!isTauriEnv()) return false;
+  return invoke<boolean>("unpack_is_running");
+}
+
+export async function unpackScanGames(dirPath: string): Promise<DetectedGameCandidate[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<DetectedGameCandidate[]>("unpack_scan_games", { dirPath });
+}
+
+export async function unpackOpenDir(path: string): Promise<void> {
+  return invoke<void>("unpack_open_dir", { path });
+}
+
+export async function pickUnpackFiles(): Promise<string[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<string[]>("pick_unpack_files");
+}
+
+export async function pickUnpackFolder(title?: string): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<string | null>("pick_unpack_folder", { title: title ?? null });
+}
+
+export async function pickToolExe(title?: string): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<string | null>("pick_tool_exe", { title: title ?? null });
+}
+
+export async function pickOpenPasswordDict(): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<string | null>("pick_open_password_dict");
+}
+
+export async function pickSavePasswordDict(
+  defaultName: string,
+  defaultExt: "json" | "txt"
+): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<string | null>("pick_save_password_dict", { defaultName, defaultExt });
+}
