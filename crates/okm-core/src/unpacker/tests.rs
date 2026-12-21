@@ -168,6 +168,8 @@ fn default_req(path: &Path, out_root: Option<&Path>) -> ExtractRequest {
         naming: FolderNamingMode::Same,
         conflict: ConflictPolicy::Overwrite,
         allow_package_unpack: false,
+        reuse_exact_out_dir: false,
+        delete_source_on_success: false,
     }
 }
 
@@ -522,4 +524,171 @@ fn cross_validate_auro_seed_samples_if_present() {
         assert!(!td.path().join("evil_escape.txt").exists());
         assert!(!td.path().join("out_slip").join("evil_escape.txt").exists());
     }
+}
+
+#[test]
+fn mp4_stego_wrapping_encrypted_jpg_stego_full_penetration() {
+    let td = TempDir::new("mp4_jpg_nested");
+    let cancel = AtomicBool::new(false);
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+
+    // Build inner encrypted JPG stego: fake minimal JPEG + EOI + encrypted ZIP ("yejiang")
+    let inner_zip = build_test_zip(&[("final_game.txt", b"penetrated 4 layers!")], Some("yejiang"), false);
+    let mut inner_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    inner_jpg.extend_from_slice(&[0u8; 14]);
+    inner_jpg.extend_from_slice(&[0xFF, 0xD9]);
+    inner_jpg.extend_from_slice(&inner_zip);
+
+    // Wrap inner.jpg inside an unencrypted outer MP4 stego
+    let outer_zip = build_test_zip(&[("inner.jpg", &inner_jpg)], None, false);
+    let mut mp4 = Vec::new();
+    mp4.extend_from_slice(&16u32.to_be_bytes());
+    mp4.extend_from_slice(b"ftypisom");
+    mp4.extend_from_slice(&[0u8; 4]);
+    mp4.extend_from_slice(&outer_zip);
+
+    let mp4_path = td.path().join("outer.mp4");
+    fs::write(&mp4_path, &mp4).unwrap();
+
+    // Case 1: dictionary hit penetrates all 4 layers in one shot and deletes inner.jpg
+    let out1 = td.path().join("out_dict");
+    let dict = vec!["other".to_string(), "yejiang".to_string()];
+    let r1 = extract_universal(&mp4_path, &default_req(&mp4_path, Some(&out1)), &settings, &engines, &dict, 1, 1, "t1", &cancel, |_| {});
+    assert!(r1.ok, "case1 failed: {}", r1.message);
+    assert_eq!(r1.layers, 4);
+    assert_eq!(r1.password_used, "yejiang");
+    assert_eq!(fs::read_to_string(out1.join("final_game.txt")).unwrap(), "penetrated 4 layers!");
+    assert!(!out1.join("inner.jpg").exists());
+
+    // Case 2: pre-filled manual password skips unencrypted outer layer and unlocks inner layer
+    let out2 = td.path().join("out_manual");
+    let mut req2 = default_req(&mp4_path, Some(&out2));
+    req2.manual_password = "yejiang".into();
+    let r2 = extract_universal(&mp4_path, &req2, &settings, &engines, &[], 1, 1, "t2", &cancel, |_| {});
+    assert!(r2.ok, "case2 failed: {}", r2.message);
+    assert_eq!(r2.layers, 4);
+    assert_eq!(r2.password_used, "yejiang");
+    assert_eq!(fs::read_to_string(out2.join("final_game.txt")).unwrap(), "penetrated 4 layers!");
+    assert!(!out2.join("inner.jpg").exists());
+
+    // Case 3: dictionary miss pauses at inner.jpg, then in-place resume finishes inside same out_dir
+    let out3 = td.path().join("out_pause");
+    let r3 = extract_universal(&mp4_path, &default_req(&mp4_path, Some(&out3)), &settings, &engines, &[], 1, 1, "t3", &cancel, |_| {});
+    assert!(!r3.ok && r3.needs_password && r3.inner_paused, "case3 should pause: {:?}", r3.message);
+    assert_eq!(r3.layers, 2);
+    assert_eq!(r3.pending_password_paths.len(), 1);
+    assert!(out3.join("inner.jpg").is_file());
+
+    let mut resume_req = default_req(Path::new(&r3.pending_password_paths[0]), Some(&out3));
+    resume_req.manual_password = "yejiang".into();
+    resume_req.reuse_exact_out_dir = true;
+    resume_req.delete_source_on_success = true;
+    let r3_done = extract_universal(
+        Path::new(&r3.pending_password_paths[0]),
+        &resume_req,
+        &settings,
+        &engines,
+        &[],
+        1,
+        1,
+        "t3r",
+        &cancel,
+        |_| {},
+    );
+    assert!(r3_done.ok, "resume failed: {}", r3_done.message);
+    assert_eq!(r3_done.output_dir, out3.to_string_lossy());
+    assert_eq!(fs::read_to_string(out3.join("final_game.txt")).unwrap(), "penetrated 4 layers!");
+    assert!(!out3.join("inner.jpg").exists());
+    assert!(!td.path().join("out_pause_2").exists());
+}
+
+#[test]
+fn recursive_inner_png_stego_and_apate_and_xor() {
+    let td = TempDir::new("inner_disguised");
+    let cancel = AtomicBool::new(false);
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+
+    // Inner PNG stego
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(b"IEND");
+    png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+    png.extend_from_slice(&build_test_zip(&[("from_png.txt", b"png ok")], None, false));
+
+    // Inner Apate
+    let z_ap = build_test_zip(&[("from_apate.txt", b"apate ok")], None, false);
+    let fake_hdr = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    let mut ap = Vec::new();
+    ap.extend_from_slice(fake_hdr);
+    ap.extend_from_slice(&z_ap[16..]);
+    let mut rev = z_ap[..16].to_vec();
+    rev.reverse();
+    ap.extend_from_slice(&rev);
+    ap.extend_from_slice(&16u32.to_le_bytes());
+    ap.extend_from_slice(&(fake_hdr.len() as u32).to_le_bytes());
+
+    // Inner single-byte XOR (0x33)
+    let z_xor = build_test_zip(&[("from_xor.txt", b"xor ok")], None, false);
+    let xored: Vec<u8> = z_xor.iter().map(|b| b ^ 0x33).collect();
+
+    let outer = build_test_zip(
+        &[("a.png", &png), ("b.bin", &ap), ("c.dat", &xored)],
+        None,
+        false,
+    );
+    let outer_path = td.path().join("bundle.zip");
+    fs::write(&outer_path, outer).unwrap();
+    let out = td.path().join("out");
+    let r = extract_universal(&outer_path, &default_req(&outer_path, Some(&out)), &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(fs::read_to_string(out.join("from_png.txt")).unwrap(), "png ok");
+    assert_eq!(fs::read_to_string(out.join("from_apate.txt")).unwrap(), "apate ok");
+    assert_eq!(fs::read_to_string(out.join("from_xor.txt")).unwrap(), "xor ok");
+    assert!(!out.join("a.png").exists());
+    assert!(!out.join("b.bin").exists());
+    assert!(!out.join("c.dat").exists());
+}
+
+#[test]
+fn normal_game_images_and_exe_preserved_during_recursion() {
+    let td = TempDir::new("preserve_assets");
+    let cancel = AtomicBool::new(false);
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+
+    // Normal JPEG ending cleanly with FF D9
+    let normal_jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x11, 0x22, 0xFF, 0xD9];
+    // Normal PNG ending cleanly with IEND
+    let mut normal_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    normal_png.extend_from_slice(&0u32.to_be_bytes());
+    normal_png.extend_from_slice(b"IEND");
+    normal_png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+    // Minimal MZ header with appended zip disguised as Game.exe (must NOT be auto-unpacked)
+    let mut game_exe = vec![0u8; 0x80];
+    game_exe[0] = b'M';
+    game_exe[1] = b'Z';
+    game_exe.extend_from_slice(&build_test_zip(&[("fake.txt", b"no")], None, false));
+
+    let outer = build_test_zip(
+        &[
+            ("img/normal.jpg", &normal_jpg),
+            ("img/normal.png", &normal_png),
+            ("www/js/rpg_core.js", b"// rpg maker"),
+            ("Game.exe", &game_exe),
+        ],
+        None,
+        false,
+    );
+    let outer_path = td.path().join("game.zip");
+    fs::write(&outer_path, outer).unwrap();
+    let out = td.path().join("out");
+    let r = extract_universal(&outer_path, &default_req(&outer_path, Some(&out)), &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+    assert!(r.ok, "{}", r.message);
+    assert_eq!(r.layers, 1);
+    assert!(out.join("img/normal.jpg").is_file());
+    assert!(out.join("img/normal.png").is_file());
+    assert!(out.join("Game.exe").is_file());
+    assert!(!out.join("fake.txt").exists());
 }

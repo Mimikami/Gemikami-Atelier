@@ -1171,6 +1171,8 @@ export interface UnpackExtractRequest {
   naming: UnpackFolderNamingMode;
   conflict: UnpackConflictPolicy;
   allowPackageUnpack: boolean;
+  reuseExactOutDir?: boolean;
+  deleteSourceOnSuccess?: boolean;
 }
 
 export interface UnpackProgressEvent {
@@ -1201,6 +1203,8 @@ export interface SingleExtractResult {
   outputDir: string;
   ok: boolean;
   needsPassword: boolean;
+  innerPaused: boolean;
+  pendingPasswordPaths: string[];
   blockedPackage: boolean;
   cancelled: boolean;
   layers: number;

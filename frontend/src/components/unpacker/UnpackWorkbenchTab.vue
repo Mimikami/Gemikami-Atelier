@@ -87,6 +87,7 @@ const lastBatch = ref<BatchExtractResult | null>(null);
 const expandedPreviews = ref<Record<string, boolean>>({});
 const expandedLogs = ref<Record<string, boolean>>({});
 const addedExePaths = ref<Record<string, boolean>>({});
+const resumePasswords = ref<Record<string, string>>({});
 
 let unlistenDrag: (() => void) | null = null;
 let unlistenProgress: (() => void) | null = null;
@@ -219,8 +220,55 @@ async function startExtract(overridePaths?: string[]) {
   }
 }
 
+async function resumeResultWithPassword(r: BatchExtractResult["results"][number], pwOverride?: string) {
+  if (running.value) return;
+  const pw = (pwOverride ?? resumePasswords.value[r.srcPath] ?? manualPassword.value).trim();
+  if (!pw) return;
+  persistPrefs();
+  errorMsg.value = "";
+  progress.value = null;
+  running.value = true;
+  try {
+    if (r.innerPaused && r.pendingPasswordPaths.length > 0) {
+      await unpackStart({
+        paths: r.pendingPasswordPaths,
+        outRoot: r.outputDir,
+        subfolder: false,
+        manualPassword: pw,
+        recursive: recursive.value,
+        maxDepth: Math.max(1, Math.min(10, Number(maxDepth.value) || 5)),
+        naming: namingMode.value,
+        conflict: conflictPolicy.value,
+        allowPackageUnpack: allowPackage.value,
+        reuseExactOutDir: true,
+        deleteSourceOnSuccess: true,
+      });
+    } else {
+      await unpackStart({
+        paths: [r.srcPath],
+        outRoot: useCustomOut.value && customOutDir.value.trim() ? customOutDir.value.trim() : null,
+        subfolder: useCustomOut.value ? autoSubfolder.value : false,
+        manualPassword: pw,
+        recursive: recursive.value,
+        maxDepth: Math.max(1, Math.min(10, Number(maxDepth.value) || 5)),
+        naming: namingMode.value,
+        conflict: conflictPolicy.value,
+        allowPackageUnpack: allowPackage.value,
+      });
+    }
+  } catch (err) {
+    running.value = false;
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
 async function retryFailedWithPassword() {
   if (!lastBatch.value) return;
+  const firstPending = lastBatch.value.results.find((r) => r.needsPassword);
+  if (firstPending && firstPending.innerPaused && firstPending.pendingPasswordPaths.length > 0) {
+    await resumeResultWithPassword(firstPending, manualPassword.value);
+    return;
+  }
   const retryPaths = lastBatch.value.results.filter((r) => r.needsPassword).map((r) => r.srcPath);
   if (retryPaths.length > 0) {
     await startExtract(retryPaths);
@@ -636,15 +684,24 @@ onUnmounted(() => {
         :class="
           r.ok
             ? 'border-emerald-500/30 bg-emerald-950/20'
-            : 'border-rose-500/30 bg-rose-950/20'
+            : r.innerPaused
+              ? 'border-amber-500/40 bg-amber-950/25'
+              : 'border-rose-500/30 bg-rose-950/20'
         "
       >
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div class="min-w-0 space-y-1">
-            <div class="flex items-center gap-2">
+            <div class="flex flex-wrap items-center gap-2">
               <CheckCircle2 v-if="r.ok" class="h-4 w-4 shrink-0 text-emerald-400" />
+              <Lock v-else-if="r.innerPaused" class="h-4 w-4 shrink-0 text-amber-400" />
               <AlertTriangle v-else class="h-4 w-4 shrink-0 text-rose-400" />
               <span class="truncate text-sm font-semibold text-white">{{ r.fileName }}</span>
+              <span
+                v-if="r.innerPaused"
+                class="rounded bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-300"
+              >
+                {{ t("unpacker.workbench.innerPausedBadge") }}
+              </span>
               <span
                 v-if="r.passwordUsed"
                 class="rounded bg-amber-500/20 px-2 py-0.5 font-mono text-[11px] text-amber-300"
@@ -660,7 +717,7 @@ onUnmounted(() => {
               </span>
             </div>
             <p class="text-xs text-slate-300">{{ r.message }}</p>
-            <p v-if="r.ok" class="truncate font-mono text-[11px] text-slate-400">
+            <p v-if="r.ok || r.innerPaused" class="truncate font-mono text-[11px] text-slate-400">
               {{ r.outputDir }}
               <span v-if="r.engineUsed"> · {{ r.engineUsed }}</span>
               <span v-if="r.skippedConflicts > 0">
@@ -670,9 +727,14 @@ onUnmounted(() => {
           </div>
           <div class="flex shrink-0 items-center gap-2">
             <button
-              v-if="r.ok"
+              v-if="r.ok || r.innerPaused"
               type="button"
-              class="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 px-3 py-1.5 text-xs text-emerald-200 hover:bg-emerald-500/20"
+              class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs"
+              :class="
+                r.ok
+                  ? 'border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/20'
+                  : 'border-amber-500/40 text-amber-200 hover:bg-amber-500/20'
+              "
               @click="unpackOpenDir(r.outputDir)"
             >
               <FolderOpen class="h-3.5 w-3.5" />
@@ -687,6 +749,37 @@ onUnmounted(() => {
               {{ t("unpacker.workbench.toggleLogs") }}
             </button>
           </div>
+        </div>
+
+        <!-- Inline Password Resume Bar -->
+        <div
+          v-if="r.needsPassword && !running"
+          class="flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/30 bg-slate-950/50 px-3 py-2 text-xs"
+        >
+          <Lock class="h-3.5 w-3.5 shrink-0 text-amber-400" />
+          <input
+            v-model="resumePasswords[r.srcPath]"
+            type="text"
+            :placeholder="
+              r.innerPaused
+                ? t('unpacker.workbench.innerPasswordPlaceholder')
+                : t('unpacker.workbench.manualPasswordPlaceholder')
+            "
+            class="min-w-48 flex-1 rounded-md border border-amber-500/30 bg-slate-900 px-2.5 py-1 text-xs text-slate-100 outline-none"
+            @keydown.enter="resumeResultWithPassword(r)"
+          />
+          <button
+            type="button"
+            :disabled="!(resumePasswords[r.srcPath] || manualPassword)"
+            class="rounded-md bg-amber-600 px-3 py-1 font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+            @click="resumeResultWithPassword(r)"
+          >
+            {{
+              r.innerPaused
+                ? t("unpacker.workbench.resumeInnerBtn")
+                : t("unpacker.workbench.retryWithPassword")
+            }}
+          </button>
         </div>
 
         <div

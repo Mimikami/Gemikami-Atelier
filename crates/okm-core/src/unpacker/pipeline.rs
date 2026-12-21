@@ -1,6 +1,9 @@
 use crate::detector::detect_game;
 use crate::pe::sha256_file;
-use crate::unpacker::carve::{apate_restore, carve_tail, detect_mkv_attachments, find_apate_payload};
+use crate::unpacker::carve::{
+    apate_restore, carve_tail, detect_mkv_attachments, detect_xor_obfuscation, find_apate_payload,
+    find_appended_payload, find_pe_overlay_payload, logical_end,
+};
 use crate::unpacker::detect::{analyze_file, sniff_container_head, AnalysisReport, PrepStep};
 use crate::unpacker::dictionary::{
     ConflictPolicy, FolderNamingMode, UnpackPasswordStore, UnpackSettings,
@@ -49,6 +52,10 @@ pub struct ExtractRequest {
     pub conflict: ConflictPolicy,
     #[serde(default)]
     pub allow_package_unpack: bool,
+    #[serde(default)]
+    pub reuse_exact_out_dir: bool,
+    #[serde(default)]
+    pub delete_source_on_success: bool,
 }
 
 fn default_true() -> bool {
@@ -93,6 +100,10 @@ pub struct SingleExtractResult {
     pub output_dir: String,
     pub ok: bool,
     pub needs_password: bool,
+    #[serde(default)]
+    pub inner_paused: bool,
+    #[serde(default)]
+    pub pending_password_paths: Vec<String>,
     pub blocked_package: bool,
     pub cancelled: bool,
     pub layers: usize,
@@ -249,6 +260,7 @@ struct CommitStats {
     files_committed: usize,
     skipped_conflicts: usize,
     blocked_entries: usize,
+    committed_paths: Vec<PathBuf>,
 }
 
 /// Safely commits extracted files from `stage_dir` into `out_dir`:
@@ -271,6 +283,7 @@ fn commit_staged_files(
         files_committed: 0,
         skipped_conflicts: 0,
         blocked_entries: 0,
+        committed_paths: Vec::new(),
     };
     let mut total_bytes = 0u64;
     let safe_archive_size = archive_size.max(1);
@@ -364,6 +377,7 @@ fn commit_staged_files(
                 let _ = fs::remove_file(&src_path);
             }
             stats.files_committed += 1;
+            stats.committed_paths.push(dst_path);
         }
     }
 
@@ -406,83 +420,152 @@ fn file_fingerprint(path: &Path) -> Option<(u64, String)> {
     Some((size, hash))
 }
 
-fn find_inner_archives(root: &Path, exclude: &Path, seen: &HashSet<(u64, String)>) -> Vec<PathBuf> {
+fn is_protected_game_exe(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        name.as_str(),
+        "game.exe" | "gamepro.exe" | "setup.exe" | "uninstall.exe" | "unins000.exe"
+    ) {
+        return true;
+    }
+    if let Ok(report) = detect_game(path) {
+        if report.engine_id != EngineId::Unknown {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scans ONLY the files newly committed by the current layer for nested archives,
+/// split volumes, ENC wrappers, stego media (JPG/PNG/GIF/WebP/MP4/MKV), Apate, XOR/NOT,
+/// and (for small batches) PE SFX overlays / `#` deep stream payloads.
+fn find_inner_archives_in_files(
+    candidates: &[PathBuf],
+    exclude: &Path,
+    seen: &HashSet<(u64, String)>,
+    settings: &UnpackSettings,
+) -> Vec<PathBuf> {
     let exclude_canon = fs::canonicalize(exclude).ok();
+    let small_batch = candidates.len() <= 10;
     let mut found = Vec::new();
     let mut seen_vol_sets = HashSet::new();
-    let mut stack = vec![root.to_path_buf()];
 
-    while let Some(dir) = stack.pop() {
-        let rd = match fs::read_dir(&dir) {
-            Ok(r) => r,
+    for p in candidates {
+        let meta = match fs::symlink_metadata(p) {
+            Ok(m) => m,
             Err(_) => continue,
         };
-        for e in rd.flatten() {
-            let p = e.path();
-            let meta = match fs::symlink_metadata(&p) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            if is_symlink_or_reparse(&meta) {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push(p);
-                continue;
-            }
-            if let Some(ref exc) = exclude_canon {
-                if let Ok(c) = fs::canonicalize(&p) {
-                    if &c == exc {
-                        continue;
-                    }
-                }
-            }
-            if let Some(fp) = file_fingerprint(&p) {
-                if seen.contains(&fp) {
+        if !meta.is_file() || is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        let size = meta.len();
+        if size == 0 {
+            continue;
+        }
+        if let Some(ref exc) = exclude_canon {
+            if let Ok(c) = fs::canonicalize(p) {
+                if &c == exc {
                     continue;
                 }
             }
-            if let Some(vset) = discover_volumes(&p) {
-                let dir_key = p
-                    .parent()
-                    .map(|d| d.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
-                let key = format!("{dir_key}|{:?}|{}", vset.family, vset.stem.to_ascii_lowercase());
-                if vset.missing_indices.is_empty() && seen_vol_sets.insert(key) {
-                    if let Some((_, first)) = vset.entries.first() {
-                        found.push(first.clone());
-                    }
-                }
+        }
+        if let Some(fp) = file_fingerprint(p) {
+            if seen.contains(&fp) {
                 continue;
             }
-            if parse_volume_name(&p).is_some() {
-                continue;
-            }
-            let ext = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| format!(".{}", s.to_ascii_lowercase()))
-                .unwrap_or_default();
-            if matches!(
+        }
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{}", s.to_ascii_lowercase()))
+            .unwrap_or_default();
+        if !settings.allow_package_unpack
+            && matches!(
                 ext.as_str(),
-                ".apk" | ".aab" | ".ipa" | ".apkm" | ".docx" | ".xlsx" | ".pptx" | ".jar" | ".whl"
-            ) {
-                continue;
-            }
-            let mut head = [0u8; 512];
-            if let Ok(mut f) = fs::File::open(&p) {
-                use std::io::Read;
-                if let Ok(n) = f.read(&mut head) {
-                    let sn = sniff_container_head(&head[..n]);
-                    if matches!(
-                        sn,
-                        "zip" | "rar4" | "rar5" | "7z" | "gzip" | "bzip2" | "xz" | "zstd" | "cab"
-                            | "tar" | "penc" | "openssl_enc" | "aescrypt" | "fernet_enc"
-                    ) {
-                        found.push(p);
-                    }
+                ".apk" | ".aab" | ".ipa" | ".apkm" | ".docx" | ".xlsx" | ".pptx" | ".odt"
+                    | ".ods" | ".odp" | ".epub" | ".jar" | ".war" | ".xpi" | ".crx" | ".vsix"
+                    | ".nupkg" | ".whl"
+            )
+        {
+            continue;
+        }
+        // Protect game asset packs from accidental unpacking
+        if matches!(
+            ext.as_str(),
+            ".rpa" | ".xp3" | ".wolf" | ".rgssad" | ".rgss2a" | ".rgss3a" | ".dts" | ".rts"
+                | ".asar" | ".pak" | ".pck" | ".obb" | ".unity3d" | ".assets"
+        ) {
+            continue;
+        }
+        if let Some(vset) = discover_volumes(p) {
+            let dir_key = p
+                .parent()
+                .map(|d| d.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            let key = format!("{dir_key}|{:?}|{}", vset.family, vset.stem.to_ascii_lowercase());
+            if vset.missing_indices.is_empty() && seen_vol_sets.insert(key) {
+                if let Some((_, first)) = vset.entries.first() {
+                    found.push(first.clone());
                 }
             }
+            continue;
+        }
+        if parse_volume_name(p).is_some() {
+            continue;
+        }
+
+        let mut head = [0u8; 512];
+        let n = match fs::File::open(p).and_then(|mut f| {
+            use std::io::Read;
+            f.read(&mut head)
+        }) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        let sn = sniff_container_head(&head[..n]);
+        if matches!(
+            sn,
+            "zip" | "rar4" | "rar5" | "7z" | "gzip" | "bzip2" | "xz" | "zstd" | "cab" | "tar"
+                | "penc" | "openssl_enc" | "aescrypt" | "fernet_enc"
+        ) {
+            found.push(p.clone());
+            continue;
+        }
+        if matches!(sn, "jpeg" | "png" | "gif" | "riff" | "mp4" | "mkv") {
+            if sn == "mkv" && size >= 256 && !detect_mkv_attachments(p).is_empty() {
+                found.push(p.clone());
+                continue;
+            }
+            let end = logical_end(p, &head[..n], size, sn);
+            if end.saturating_add(16) < size && find_appended_payload(p, end, false).is_some() {
+                found.push(p.clone());
+                continue;
+            }
+            if find_apate_payload(p).is_some() {
+                found.push(p.clone());
+            }
+            continue;
+        }
+        if sn == "pe" {
+            if find_apate_payload(p).is_some() {
+                found.push(p.clone());
+                continue;
+            }
+            if small_batch && !is_protected_game_exe(p) && find_pe_overlay_payload(p).is_some() {
+                found.push(p.clone());
+            }
+            continue;
+        }
+        if find_apate_payload(p).is_some() || detect_xor_obfuscation(p).is_some() {
+            found.push(p.clone());
+            continue;
+        }
+        if small_batch && find_appended_payload(p, 1024, true).is_some() {
+            found.push(p.clone());
         }
     }
     found
@@ -600,6 +683,7 @@ struct LayerOutcome {
     message: String,
     logs: Vec<String>,
     consumed_volumes: Vec<PathBuf>,
+    committed_paths: Vec<PathBuf>,
 }
 
 fn extract_one_layer<F>(
@@ -639,6 +723,7 @@ where
         message: String::new(),
         logs: Vec::new(),
         consumed_volumes: Vec::new(),
+        committed_paths: Vec::new(),
     };
 
     if cancel.load(Ordering::Relaxed) {
@@ -769,6 +854,7 @@ where
                             out.skipped_conflicts = committed.skipped_conflicts;
                             out.blocked_entries = committed.blocked_entries;
                             out.engine_used = mkv_eng.name.clone();
+                            out.committed_paths = committed.committed_paths;
                             out.logs.push(format!("已提取 {cnt} 个 MKV 附件"));
                             return out;
                         }
@@ -936,6 +1022,7 @@ where
                                 out.skipped_conflicts = committed.skipped_conflicts;
                                 out.blocked_entries = committed.blocked_entries;
                                 out.engine_used = dec.scheme;
+                                out.committed_paths = committed.committed_paths;
                                 return out;
                             }
                         }
@@ -959,29 +1046,22 @@ where
         }
     }
 
-    // ---- Stage 4: Password resolution
+    // ---- Stage 4: Password resolution (always probe encryption first so manual_pw is never forced onto unencrypted layers)
     let is_zip = matches!(current_kind.as_str(), "zip" | "zip_empty" | "zip_spanned");
-    let chosen_password = if !manual_pw.is_empty() && out.password_used.is_empty() {
-        manual_pw.to_string()
-    } else if !out.password_used.is_empty() {
-        // ENC wrapper already decrypted; inner archive may still have no password or same password
-        let mut inner_cands = vec![out.password_used.clone()];
-        inner_cands.extend(dict_passwords.iter().cloned());
-        if is_zip {
-            match probe_zip_password_parallel(&working_path, &inner_cands, cancel) {
-                Ok(ZipProbeResult::NotEncrypted) => String::new(),
-                Ok(ZipProbeResult::Matched(pw)) => pw,
-                Ok(ZipProbeResult::NotFound) => {
-                    out.needs_password = true;
-                    out.message = "密码字典均未匹配此加密 ZIP，请手动输入密码".into();
-                    return out;
-                }
-                Err(_) => String::new(),
-            }
-        } else {
-            String::new()
+    let mut effective_candidates: Vec<String> = Vec::new();
+    if !manual_pw.is_empty() {
+        effective_candidates.push(manual_pw.to_string());
+    }
+    if !out.password_used.is_empty() && !effective_candidates.iter().any(|c| c == &out.password_used) {
+        effective_candidates.push(out.password_used.clone());
+    }
+    for pw in dict_passwords {
+        if !effective_candidates.iter().any(|c| c == pw) {
+            effective_candidates.push(pw.clone());
         }
-    } else if is_zip && analysis.volume_info.is_none() {
+    }
+
+    let chosen_password = if is_zip && analysis.volume_info.is_none() {
         on_progress(UnpackProgressEvent {
             task_id: task_id.into(),
             item_index,
@@ -993,7 +1073,7 @@ where
             percent: 25,
             message: "正在内存并发核验 ZIP 密码字典...".into(),
         });
-        match probe_zip_password_parallel(&working_path, dict_passwords, cancel) {
+        match probe_zip_password_parallel(&working_path, &effective_candidates, cancel) {
             Ok(ZipProbeResult::NotEncrypted) => String::new(),
             Ok(ZipProbeResult::Matched(pw)) => pw,
             Ok(ZipProbeResult::NotFound) => {
@@ -1002,13 +1082,17 @@ where
                     out.message = "用户已取消任务".into();
                 } else {
                     out.needs_password = true;
-                    out.message = "密码字典均未匹配此加密 ZIP，请手动输入密码".into();
+                    out.message = if !manual_pw.is_empty() {
+                        "密码错误，且密码字典均未匹配此加密 ZIP，请重新输入密码".into()
+                    } else {
+                        "密码字典均未匹配此加密 ZIP，请手动输入密码".into()
+                    };
                 }
                 return out;
             }
             Err(_) => {
                 // Carved/spanned ZIP might not be readable by standalone parser; fall through to engine
-                String::new()
+                manual_pw.to_string()
             }
         }
     } else if matches!(
@@ -1030,7 +1114,7 @@ where
             engines,
             &working_path,
             &current_kind,
-            dict_passwords,
+            &effective_candidates,
             cancel,
         ) {
             EngineProbeResult::NotEncrypted => String::new(),
@@ -1048,7 +1132,11 @@ where
                         "压缩包"
                     };
                     out.needs_password = true;
-                    out.message = format!("密码字典均未匹配此加密 {fmt_name}，请手动输入密码");
+                    out.message = if !manual_pw.is_empty() {
+                        format!("密码错误，且密码字典均未匹配此加密 {fmt_name}，请重新输入密码")
+                    } else {
+                        format!("密码字典均未匹配此加密 {fmt_name}，请手动输入密码")
+                    };
                 }
                 return out;
             }
@@ -1258,6 +1346,7 @@ where
             out.files_committed = stats.files_committed;
             out.skipped_conflicts = stats.skipped_conflicts;
             out.blocked_entries += stats.blocked_entries;
+            out.committed_paths = stats.committed_paths;
             if !chosen_password.is_empty() {
                 out.password_used = chosen_password;
             }
@@ -1306,7 +1395,7 @@ where
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     let mut out_dir = resolve_output_dir(src, out_root.as_deref(), req.naming, req.subfolder);
-    if out_root.is_none() || req.subfolder {
+    if !req.reuse_exact_out_dir && (out_root.is_none() || req.subfolder) {
         out_dir = unique_dir(out_dir);
     }
 
@@ -1316,6 +1405,8 @@ where
         output_dir: out_dir.to_string_lossy().into_owned(),
         ok: false,
         needs_password: false,
+        inner_paused: false,
+        pending_password_paths: Vec::new(),
         blocked_package: false,
         cancelled: false,
         layers: 0,
@@ -1334,6 +1425,7 @@ where
     let max_depth = req.max_depth.clamp(1, 10);
     let src_canon = fs::canonicalize(src).ok();
     let mut current = vec![src.to_path_buf()];
+    let mut layer_dict: Vec<String> = dict_passwords.to_vec();
     let mut seen_fingerprints: HashSet<(u64, String)> = HashSet::new();
     if let Some(fp) = file_fingerprint(src) {
         seen_fingerprints.insert(fp);
@@ -1347,6 +1439,7 @@ where
         }
         let mut progressed = false;
         let mut consumed_inner: Vec<PathBuf> = Vec::new();
+        let mut layer_committed_files: Vec<PathBuf> = Vec::new();
 
         for item in &current {
             if cancel.load(Ordering::Relaxed) {
@@ -1354,18 +1447,13 @@ where
                 result.message = "用户已取消任务".into();
                 break;
             }
-            let manual_for_layer = if depth == 1 {
-                req.manual_password.as_str()
-            } else {
-                ""
-            };
             let one = extract_one_layer(
                 item,
                 &out_dir,
                 &eff_settings,
                 engines,
-                dict_passwords,
-                manual_for_layer,
+                &layer_dict,
+                req.manual_password.as_str(),
                 req.conflict,
                 depth,
                 item_index,
@@ -1381,6 +1469,11 @@ where
             if !one.ok {
                 if depth == 1 {
                     result.needs_password = one.needs_password;
+                    if one.needs_password {
+                        result
+                            .pending_password_paths
+                            .push(src.to_string_lossy().into_owned());
+                    }
                     result.blocked_package = one.blocked_package;
                     result.cancelled = one.cancelled;
                     result.message = one.message;
@@ -1390,14 +1483,33 @@ where
                     }
                     return result;
                 }
-                result.logs.push(format!("内层归档跳过（{}）：{}", item.display(), one.message));
+                if one.needs_password {
+                    result.needs_password = true;
+                    result.inner_paused = true;
+                    result
+                        .pending_password_paths
+                        .push(item.to_string_lossy().into_owned());
+                    result
+                        .logs
+                        .push(format!("内层文件需要密码（等待续解）：{}", item.display()));
+                } else {
+                    result
+                        .logs
+                        .push(format!("内层归档跳过（{}）：{}", item.display(), one.message));
+                }
                 continue;
             }
 
             progressed = true;
             result.layers += one.layers;
-            if result.password_used.is_empty() && !one.password_used.is_empty() {
-                result.password_used = one.password_used;
+            layer_committed_files.extend(one.committed_paths);
+            if !one.password_used.is_empty() {
+                if result.password_used.is_empty() {
+                    result.password_used = one.password_used.clone();
+                }
+                if !layer_dict.iter().any(|p| p == &one.password_used) {
+                    layer_dict.insert(0, one.password_used);
+                }
             }
             if result.engine_used.is_empty() && !one.engine_used.is_empty() {
                 result.engine_used = one.engine_used;
@@ -1428,11 +1540,16 @@ where
             }
         }
 
-        if !req.recursive || depth == max_depth {
+        if !req.recursive || depth == max_depth || result.inner_paused {
             break;
         }
 
-        let next_round = find_inner_archives(&out_dir, src, &seen_fingerprints);
+        let next_round = find_inner_archives_in_files(
+            &layer_committed_files,
+            src,
+            &seen_fingerprints,
+            &eff_settings,
+        );
         if next_round.is_empty() {
             break;
         }
@@ -1444,17 +1561,43 @@ where
         current = next_round;
     }
 
-    result.ok = result.layers > 0 && !result.cancelled;
-    result.files = count_files_recursive(&out_dir);
     result.elapsed_sec = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
-    if result.ok {
+    if result.inner_paused {
+        result.ok = false;
+        result.files = count_files_recursive(&out_dir);
+        let names: Vec<String> = result
+            .pending_password_paths
+            .iter()
+            .filter_map(|p| Path::new(p).file_name().and_then(|s| s.to_str()).map(|s| s.to_string()))
+            .collect();
+        result.message = format!(
+            "已解开前 {} 层，但内层文件（{}）已加密且未命中密码字典，请输入密码继续贯穿解压",
+            result.layers,
+            names.join("、")
+        );
+    } else if result.layers > 0 && !result.cancelled {
+        result.ok = true;
+        if req.delete_source_on_success {
+            if let Some(vset) = discover_volumes(src) {
+                for (_, vp) in vset.entries {
+                    let _ = fs::remove_file(vp);
+                }
+            } else {
+                let _ = fs::remove_file(src);
+            }
+        }
+        result.files = count_files_recursive(&out_dir);
         result.message = format!(
             "共 {} 层，解出 {} 个文件，耗时 {:.2}s",
             result.layers, result.files, result.elapsed_sec
         );
         result.detected_games = scan_games_in_dir(&out_dir);
-    } else if created_out_dir && count_files_recursive(&out_dir) == 0 {
-        let _ = fs::remove_dir_all(&out_dir);
+    } else {
+        result.ok = false;
+        result.files = count_files_recursive(&out_dir);
+        if created_out_dir && result.files == 0 {
+            let _ = fs::remove_dir_all(&out_dir);
+        }
     }
 
     result
@@ -1510,11 +1653,11 @@ where
                 cancel,
                 &mut on_progress,
             );
+            if !r.password_used.is_empty() {
+                store.record_hit(&r.password_used, settings.auto_save_password);
+            }
             if r.ok {
                 succeeded += 1;
-                if !r.password_used.is_empty() {
-                    store.record_hit(&r.password_used, settings.auto_save_password);
-                }
             } else {
                 failed += 1;
             }
@@ -1542,11 +1685,11 @@ where
             cancel,
             &mut on_progress,
         );
+        if !r.password_used.is_empty() {
+            store.record_hit(&r.password_used, settings.auto_save_password);
+        }
         if r.ok {
             succeeded += 1;
-            if !r.password_used.is_empty() {
-                store.record_hit(&r.password_used, settings.auto_save_password);
-            }
         } else {
             failed += 1;
         }

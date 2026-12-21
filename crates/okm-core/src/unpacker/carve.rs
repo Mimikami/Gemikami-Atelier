@@ -265,6 +265,15 @@ pub fn jpeg_logical_end(path: &Path, file_size: u64) -> u64 {
     if file_size < 4 {
         return file_size;
     }
+    // O(1) fast path: normal JPEGs end with EOI (FF D9)
+    if let Ok(mut f) = File::open(path) {
+        if f.seek(SeekFrom::Start(file_size - 2)).is_ok() {
+            let mut tail = [0u8; 2];
+            if f.read_exact(&mut tail).is_ok() && tail == [0xFF, 0xD9] {
+                return file_size;
+            }
+        }
+    }
     // First attempt strict marker walk when file starts with FF D8
     if let Ok(mut f) = File::open(path) {
         let mut head = [0u8; 2];
@@ -361,6 +370,18 @@ fn jpeg_walk_markers(f: &mut File, file_size: u64) -> Option<u64> {
 }
 
 pub fn gif_logical_end(path: &Path, file_size: u64) -> u64 {
+    if file_size == 0 {
+        return 0;
+    }
+    // O(1) fast path: normal GIFs end with trailer byte ';' (0x3B)
+    if let Ok(mut f) = File::open(path) {
+        if f.seek(SeekFrom::Start(file_size - 1)).is_ok() {
+            let mut tail = [0u8; 1];
+            if f.read_exact(&mut tail).is_ok() && tail[0] == 0x3B {
+                return file_size;
+            }
+        }
+    }
     let scan_len = file_size.min(64 * 1024 * 1024);
     let start = file_size - scan_len;
     if let Ok(mut f) = File::open(path) {
