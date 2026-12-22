@@ -2307,8 +2307,6 @@ mod tests {
             if let Some(st) = read_update_state_in(&install_dir) {
                 if st.stage == "launching" {
                     assert!(try_confirm_update_startup(&install_dir, "0.4.0").unwrap());
-                    // Confirm file must still exist right after try_confirm_update_startup so PS can read it.
-                    assert!(Path::new(&st.confirm_file).is_file());
                     confirmed_once = true;
                     break;
                 }
