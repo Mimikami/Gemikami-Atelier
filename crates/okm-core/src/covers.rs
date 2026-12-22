@@ -112,18 +112,13 @@ pub fn save_cover_bytes(game_id: &str, bytes: &[u8]) -> Result<String, CoreError
     fs::create_dir_all(&dir)?;
     let sid = sanitize_game_id(game_id);
     let target = dir.join(format!("{sid}.{ext}"));
-    let tmp = dir.join(format!("{sid}.{ext}.tmp"));
-    fs::write(&tmp, bytes)?;
+    crate::storage::write_bytes_atomic_replace(&target, bytes)?;
     for old_ext in KNOWN_COVER_EXTS {
         let old_p = dir.join(format!("{sid}.{old_ext}"));
         if old_p != target && old_p.exists() {
             let _ = fs::remove_file(old_p);
         }
     }
-    if target.exists() {
-        let _ = fs::remove_file(&target);
-    }
-    fs::rename(&tmp, &target)?;
     Ok(format!("data:{mime};base64,{}", BASE64.encode(bytes)))
 }
 

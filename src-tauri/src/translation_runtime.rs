@@ -396,16 +396,20 @@ impl TranslationRuntime {
     ) -> Result<AiProviderSettingsPublic, String> {
         self.ensure_ai_config_writable()?;
         let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
-        guard.upsert_provider(input).map_err(|e| e.to_string())?;
-        guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
+        next.upsert_provider(input).map_err(|e| e.to_string())?;
+        next.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        *guard = next;
         Ok(guard.to_public())
     }
 
     pub fn delete_ai_provider(&self, id: &str) -> Result<AiProviderSettingsPublic, String> {
         self.ensure_ai_config_writable()?;
         let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
-        guard.delete_provider(id);
-        guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
+        next.delete_provider(id);
+        next.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        *guard = next;
         Ok(guard.to_public())
     }
 
@@ -415,8 +419,10 @@ impl TranslationRuntime {
     ) -> Result<AiProviderSettingsPublic, String> {
         self.ensure_ai_config_writable()?;
         let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
-        guard.active_provider_id = id.filter(|s| !s.trim().is_empty());
-        guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
+        next.active_provider_id = id.filter(|s| !s.trim().is_empty());
+        next.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        *guard = next;
         Ok(guard.to_public())
     }
 
@@ -430,20 +436,22 @@ impl TranslationRuntime {
     ) -> Result<AiProviderSettingsPublic, String> {
         self.ensure_ai_config_writable()?;
         let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
         if !default_source_lang.trim().is_empty() {
-            guard.default_source_lang = default_source_lang.trim().to_string();
+            next.default_source_lang = default_source_lang.trim().to_string();
         }
         if !default_target_lang.trim().is_empty() {
-            guard.default_target_lang = default_target_lang.trim().to_string();
+            next.default_target_lang = default_target_lang.trim().to_string();
         }
         if !prompt_preset.trim().is_empty() {
-            guard.prompt_preset = prompt_preset.trim().to_string();
+            next.prompt_preset = prompt_preset.trim().to_string();
         }
-        guard.custom_system_prompt = custom_system_prompt;
+        next.custom_system_prompt = custom_system_prompt;
         if let Some(preserve) = preserve_character_names {
-            guard.preserve_character_names = preserve;
+            next.preserve_character_names = preserve;
         }
-        guard.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        next.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
+        *guard = next;
         Ok(guard.to_public())
     }
 
@@ -3460,5 +3468,34 @@ mod tests {
         let _guard_a = lock_a1.lock().await;
         assert!(lock_a2.try_lock().is_err(), "same session must serialize");
         assert!(lock_b.try_lock().is_ok(), "different session must not block");
+    }
+
+    #[test]
+    fn ai_config_mutations_do_not_mutate_memory_when_save_fails() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_test_ai_swap_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg_path = base.join("ai_providers.json");
+        let rt = TranslationRuntime::new_with_path(cfg_path.clone());
+        rt.save_ai_global_prefs("ja".into(), "zh-CN".into(), "galgame".into(), String::new(), None)
+            .unwrap();
+        // Replace target file with a directory to force save_atomic failure.
+        std::fs::remove_file(&cfg_path).unwrap();
+        std::fs::create_dir_all(&cfg_path).unwrap();
+
+        assert!(rt
+            .save_ai_global_prefs("en".into(), "en".into(), "general".into(), "x".into(), Some(false))
+            .is_err());
+        assert_eq!(rt.get_default_langs(), ("ja".to_string(), "zh-CN".to_string()));
+        assert!(rt.set_active_ai_provider(Some("nonexistent".into())).is_err());
+        assert!(rt.get_ai_settings_public().unwrap().active_provider_id.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

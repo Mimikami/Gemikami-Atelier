@@ -305,10 +305,13 @@ fn replace_file_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
     let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     let mut last_err = std::io::Error::last_os_error();
-    for delay_ms in [0u64, 10, 30] {
+    for delay_ms in [0u64, 15, 45, 90] {
         if delay_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
@@ -323,7 +326,12 @@ fn replace_file_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         last_err = std::io::Error::last_os_error();
-        if last_err.kind() != std::io::ErrorKind::PermissionDenied {
+        let retryable = last_err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(
+                last_err.raw_os_error(),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            );
+        if !retryable {
             break;
         }
     }
@@ -465,5 +473,30 @@ mod tests {
 
         write_bytes_atomic_replace(&target, b"NEW_BYTES").unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"NEW_BYTES");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_bytes_atomic_replace_retries_transient_sharing_violation() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new("storage_replace_retry");
+        let target = dir.0.join("state.json");
+        fs::write(&target, b"BEFORE").unwrap();
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            drop(lock);
+        });
+
+        write_bytes_atomic_replace(&target, b"AFTER_RETRY").unwrap();
+        releaser.join().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"AFTER_RETRY");
     }
 }

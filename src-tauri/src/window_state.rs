@@ -249,13 +249,41 @@ struct DebouncedWriterState {
     flush_requested: bool,
     in_flight: bool,
     shutdown: bool,
+    shutdown_flushed: bool,
+    exited: bool,
+}
+
+struct WriterHandleInner {
+    shared: Arc<(Mutex<DebouncedWriterState>, Condvar)>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for WriterHandleInner {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.shared;
+            let mut st = match lock.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            st.shutdown = true;
+            st.deadline = None;
+            cvar.notify_all();
+        }
+        if let Ok(mut wg) = self.worker.lock() {
+            if let Some(handle) = wg.take() {
+                let _ = handle.join();
+            }
+        }
+    }
 }
 
 /// Single long-lived debounced serial writer for `window_state.json`.
-/// Never spawns a thread per resize/move event and only clears the dirty flag after disk write succeeds.
+/// Never spawns a thread per resize/move event, only clears the dirty flag after disk write succeeds,
+/// and cleanly flushes and joins its worker thread when the last handle drops.
 #[derive(Clone)]
 pub struct DebouncedWindowStateWriter {
-    shared: Arc<(Mutex<DebouncedWriterState>, Condvar)>,
+    inner: Arc<WriterHandleInner>,
 }
 
 impl DebouncedWindowStateWriter {
@@ -270,11 +298,13 @@ impl DebouncedWindowStateWriter {
                 flush_requested: false,
                 in_flight: false,
                 shutdown: false,
+                shutdown_flushed: false,
+                exited: false,
             }),
             Condvar::new(),
         ));
         let worker_shared = Arc::clone(&shared);
-        let _ = std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("okm-window-state".into())
             .spawn(move || {
                 let (lock, cvar) = &*worker_shared;
@@ -297,6 +327,15 @@ impl DebouncedWindowStateWriter {
                                 st.flush_requested = false;
                                 cvar.notify_all();
                             }
+                            if st.shutdown {
+                                if st.tracker.is_dirty() && !st.shutdown_flushed {
+                                    st.shutdown_flushed = true;
+                                    st.deadline = None;
+                                    st.in_flight = true;
+                                    break Some((st.tracker.snapshot(), st.dirty_gen, true));
+                                }
+                                break None;
+                            }
                             if let Some(dl) = st.deadline {
                                 let now = Instant::now();
                                 if now >= dl {
@@ -313,8 +352,6 @@ impl DebouncedWindowStateWriter {
                                     Err(e) => e.into_inner(),
                                 };
                                 st = g;
-                            } else if st.shutdown {
-                                break None;
                             } else {
                                 st = match cvar.wait(st) {
                                     Ok(g) => g,
@@ -354,8 +391,20 @@ impl DebouncedWindowStateWriter {
                     }
                     cvar.notify_all();
                 }
-            });
-        Self { shared }
+                let mut st = match lock.lock() {
+                    Ok(g) => g,
+                    Err(e) => e.into_inner(),
+                };
+                st.exited = true;
+                cvar.notify_all();
+            })
+            .ok();
+        Self {
+            inner: Arc::new(WriterHandleInner {
+                shared,
+                worker: Mutex::new(worker),
+            }),
+        }
     }
 
     pub fn schedule_snapshot(
@@ -365,7 +414,7 @@ impl DebouncedWindowStateWriter {
         inner_size: Option<(u32, u32)>,
         outer_pos: Option<(i32, i32)>,
     ) -> bool {
-        let (lock, cvar) = &*self.shared;
+        let (lock, cvar) = &*self.inner.shared;
         let mut st = match lock.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -380,7 +429,7 @@ impl DebouncedWindowStateWriter {
     }
 
     pub fn flush_blocking(&self, timeout: Duration) {
-        let (lock, cvar) = &*self.shared;
+        let (lock, cvar) = &*self.inner.shared;
         let mut st = match lock.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -404,8 +453,13 @@ impl DebouncedWindowStateWriter {
 
     #[cfg(test)]
     fn is_dirty(&self) -> bool {
-        let (lock, _) = &*self.shared;
+        let (lock, _) = &*self.inner.shared;
         lock.lock().map(|st| st.tracker.is_dirty()).unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    fn shared_state(&self) -> Arc<(Mutex<DebouncedWriterState>, Condvar)> {
+        Arc::clone(&self.inner.shared)
     }
 }
 
@@ -812,6 +866,45 @@ mod tests {
         writer.flush_blocking(Duration::from_secs(2));
         assert!(!writer.is_dirty(), "dirty flag should clear after retry succeeds");
         assert_eq!(WindowState::load(&path).unwrap().width, 1440);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn debounced_writer_shuts_down_cleanly_and_flushes_immediately_on_last_drop() {
+        let path = unique_temp_path("shutdown_drop");
+        let writer = DebouncedWindowStateWriter::spawn(
+            WindowState {
+                width: 1000,
+                height: 700,
+                x: Some(10),
+                y: Some(20),
+                maximized: false,
+            },
+            path.clone(),
+        );
+        let shared = writer.shared_state();
+        let clone = writer.clone();
+
+        // Schedule a dirty state with a 400ms debounce deadline.
+        writer.schedule_snapshot(false, false, Some((1366, 768)), Some((80, 90)));
+
+        // Dropping first clone must keep worker alive.
+        drop(clone);
+        assert!(!shared.0.lock().unwrap().exited);
+
+        // Dropping last handle must flush dirty state immediately (without sleeping 400ms) and join worker.
+        let t0 = Instant::now();
+        drop(writer);
+        let elapsed = t0.elapsed();
+
+        assert!(shared.0.lock().unwrap().exited, "worker thread must exit when last handle drops");
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "shutdown should not wait for 400ms debounce timer (took {:?})",
+            elapsed
+        );
+        let saved = WindowState::load(&path).unwrap();
+        assert_eq!((saved.width, saved.height, saved.x, saved.y), (1366, 768, Some(80), Some(90)));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

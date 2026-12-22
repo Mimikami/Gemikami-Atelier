@@ -17,19 +17,8 @@ fn now_unix_secs() -> u64 {
 }
 
 fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4().simple()));
     let bytes = serde_json::to_vec_pretty(value)?;
-    fs::write(&tmp, bytes)?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(path);
-        if let Err(_e2) = fs::rename(&tmp, path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-    }
+    crate::storage::write_bytes_atomic_replace(path, &bytes)?;
     Ok(())
 }
 

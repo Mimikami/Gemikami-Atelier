@@ -329,9 +329,11 @@ impl UnpackerRuntime {
 
     pub fn clear_history(&self) -> Result<(), String> {
         let mut g = self.history.lock().map_err(|e| e.to_string())?;
-        g.clear();
-        g.save_atomic(&self.history_path)
+        let mut next = g.clone();
+        next.clear();
+        next.save_atomic(&self.history_path)
             .map_err(|e| e.to_string())?;
+        *g = next;
         Ok(())
     }
 
