@@ -1241,9 +1241,11 @@ if (typeof global.__okmKrkrInstalled == "undefined") {
                     var dKeysA = __okmDictKeys(st["dict"]);
                     res = %["ok" => 1, "aborted" => 1, "dictSize" => dKeysA.count];
                 } else if (params["staged"] || params["commit"]) {
-                    if (params["replace"] || st["staged"] === void || st["staged"] === null) {
+                    if (params["replace"]) {
                         st["staged"] = %["txId" => txId, "dict" => %[], "outputs" => %[]];
-                    } else if (txId != "" && st["staged"]["txId"] != "" && st["staged"]["txId"] != txId) {
+                    } else if (st["staged"] === void || st["staged"] === null) {
+                        throw new Exception("translation.setEntries staged transaction not initialized");
+                    } else if (st["staged"]["txId"] != txId) {
                         throw new Exception("translation.setEntries staged txId mismatch");
                     }
                     var stBuf = st["staged"];

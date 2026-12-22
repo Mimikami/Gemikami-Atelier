@@ -869,6 +869,9 @@ mod tests {
             assert!(script.contains("def self.set_item_count"));
             assert!(script.contains("item_container"));
             assert!(script.contains("fallbackUsed"));
+            assert!(script.contains("@trans_staged"));
+            assert!(script.contains("staged transaction not initialized"));
+            assert!(script.contains("staged txId mismatch"));
         }
     }
 }

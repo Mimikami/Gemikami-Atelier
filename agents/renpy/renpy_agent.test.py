@@ -740,6 +740,16 @@ rp_ab = call_rpc("translation.setEntries", {"entries": {}, "abort": True, "txId"
 assert rp_ab["aborted"] is True
 assert rp_ab["dictSize"] == 1
 assert renpy_agent._TRANS["staged"] is None
+uninit_raw = renpy_agent.__okm_renpy_dispatch("translation.setEntries", json.dumps({
+    "entries": {"Orphan": "孤"},
+    "replace": False,
+    "staged": True,
+    "commit": True,
+    "txId": "rp-orphan",
+}))
+uninit_parsed = json.loads(uninit_raw)
+assert uninit_parsed["ok"] is False and "not initialized" in uninit_parsed["message"], uninit_parsed
+assert "Old Line" in renpy_agent._TRANS["dict"] and len(renpy_agent._TRANS["dict"]) == 1
 call_rpc("translation.setEntries", {
     "entries": {"New Line 1": "新行1"},
     "replace": True,
@@ -756,6 +766,14 @@ bad_raw = renpy_agent.__okm_renpy_dispatch("translation.setEntries", json.dumps(
 }))
 bad_parsed = json.loads(bad_raw)
 assert bad_parsed["ok"] is False and "txId mismatch" in bad_parsed["message"], bad_parsed
+empty_tx_raw = renpy_agent.__okm_renpy_dispatch("translation.setEntries", json.dumps({
+    "entries": {"NoTx": "无"},
+    "replace": False,
+    "staged": True,
+    "commit": True,
+}))
+empty_tx_parsed = json.loads(empty_tx_raw)
+assert empty_tx_parsed["ok"] is False and "txId mismatch" in empty_tx_parsed["message"], empty_tx_parsed
 rp_commit = call_rpc("translation.setEntries", {
     "entries": {"New Line 2": "新行2"},
     "replace": False,

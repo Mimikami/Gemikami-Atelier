@@ -108,6 +108,8 @@ const requiredAnchors = [
   'params["commit"]',
   'params["abort"]',
   'params["txId"]',
+  'staged transaction not initialized',
+  'staged txId mismatch',
 ];
 for (const anchor of requiredAnchors) {
   assert.ok(tjsSource.includes(anchor), `Missing expected anchor in krkr-agent.tjs: ${anchor}`);

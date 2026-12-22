@@ -327,6 +327,10 @@ assert.equal(tyrSt1.dictSize, 1);
 const tyrAb = handleRpc("translation.setEntries", { entries: {}, abort: true, txId: "tyr-1" });
 assert.equal(tyrAb.aborted, true);
 assert.equal(tyrAb.dictSize, 1);
+assert.throws(
+  () => handleRpc("translation.setEntries", { entries: { "x": "y" }, replace: false, staged: true, commit: true, txId: "tyr-orphan" }),
+  /not initialized/
+);
 handleRpc("translation.setEntries", {
   entries: { "新台詞1": "新台词1" },
   replace: true,
@@ -336,6 +340,10 @@ handleRpc("translation.setEntries", {
 });
 assert.throws(
   () => handleRpc("translation.setEntries", { entries: { "x": "y" }, staged: true, commit: true, txId: "tyr-bad" }),
+  /txId mismatch/
+);
+assert.throws(
+  () => handleRpc("translation.setEntries", { entries: { "x": "y" }, staged: true, commit: true }),
   /txId mismatch/
 );
 const tyrCommit = handleRpc("translation.setEntries", {

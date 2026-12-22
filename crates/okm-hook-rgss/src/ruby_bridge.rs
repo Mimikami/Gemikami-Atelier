@@ -1588,14 +1588,16 @@ module OkmRgss
       end
       incoming = p['entries'].is_a?(Hash) ? p['entries'] : {{}}
       if p['staged'] || p['commit']
-        if p['replace'] || @trans_staged.nil?
+        if p['replace']
           @trans_staged = {{
             'tx_id' => tx_id,
             'dict' => {{}},
             'num_tpl' => {{}},
             'outputs' => {{}}
           }}
-        elsif !tx_id.empty? && !@trans_staged['tx_id'].empty? && @trans_staged['tx_id'] != tx_id
+        elsif @trans_staged.nil?
+          raise 'translation.setEntries staged transaction not initialized'
+        elsif @trans_staged['tx_id'] != tx_id
           raise 'translation.setEntries staged txId mismatch'
         end
         st_added = 0

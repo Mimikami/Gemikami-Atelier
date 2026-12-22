@@ -2265,7 +2265,7 @@ def __okm_renpy_dispatch(method, params_json):
                     "dictSize": len(_TRANS["dict"]),
                 }
             elif params.get("staged") or params.get("commit"):
-                if params.get("replace") or _TRANS.get("staged") is None:
+                if params.get("replace"):
                     _TRANS["staged"] = {
                         "tx_id": tx_id,
                         "dict": {},
@@ -2274,7 +2274,9 @@ def __okm_renpy_dispatch(method, params_json):
                         "interp_output_res": [],
                         "interp_output_seen": set(),
                     }
-                elif tx_id and _TRANS["staged"].get("tx_id") and _TRANS["staged"]["tx_id"] != tx_id:
+                elif _TRANS.get("staged") is None:
+                    raise RuntimeError("translation.setEntries staged transaction not initialized")
+                elif _TRANS["staged"].get("tx_id") != tx_id:
                     raise RuntimeError("translation.setEntries staged txId mismatch")
                 st_buf = _TRANS["staged"]
                 incoming = params.get("entries") or {}

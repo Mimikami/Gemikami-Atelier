@@ -724,9 +724,11 @@
           for (var dka in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dka)) dAbort++; }
           res = { ok: true, aborted: true, dictSize: dAbort };
         } else if (params.staged || params.commit) {
-          if (params.replace || !transState.staged) {
+          if (params.replace) {
             transState.staged = { txId: txId, dict: {}, numTemplates: {}, outputs: {} };
-          } else if (txId && transState.staged.txId && transState.staged.txId !== txId) {
+          } else if (!transState.staged) {
+            throw new Error("translation.setEntries staged transaction not initialized");
+          } else if (transState.staged.txId !== txId) {
             throw new Error("translation.setEntries staged txId mismatch");
           }
           var stIncoming = params.entries || {};

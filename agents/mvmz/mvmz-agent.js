@@ -2577,14 +2577,16 @@
       var incoming = params.entries || {};
       var keys = Object.keys(incoming);
       if (params.staged || params.commit) {
-        if (params.replace || !transState.staged) {
+        if (params.replace) {
           transState.staged = {
             txId: txId,
             dict: Object.create(null),
             numTemplates: Object.create(null),
             outputs: Object.create(null),
           };
-        } else if (txId && transState.staged.txId && transState.staged.txId !== txId) {
+        } else if (!transState.staged) {
+          throw new Error("translation.setEntries staged transaction not initialized");
+        } else if (transState.staged.txId !== txId) {
           throw new Error("translation.setEntries staged txId mismatch");
         }
         var stCount = 0;

@@ -282,6 +282,17 @@ assert.equal(srpgSt.dictSize, 1);
 const srpgAb = callRpc("translation.setEntries", { entries: {}, abort: true, txId: "srpg-1" });
 assert.equal(srpgAb.aborted, true);
 assert.equal(srpgAb.dictSize, 1);
+const srpgUninit = JSON.parse(
+  globalThis.__okmSrpgDispatch("translation.setEntries", JSON.stringify({
+    entries: { "Rogue": "孤" },
+    replace: false,
+    staged: true,
+    commit: true,
+    txId: "srpg-orphan",
+  }))
+);
+assert.equal(srpgUninit.ok, false);
+assert.match(srpgUninit.message, /not initialized/);
 callRpc("translation.setEntries", {
   entries: { "New Axe": "新斧" },
   replace: true,
@@ -289,6 +300,17 @@ callRpc("translation.setEntries", {
   commit: false,
   txId: "srpg-2",
 });
+const srpgBadTx = JSON.parse(
+  globalThis.__okmSrpgDispatch("translation.setEntries", JSON.stringify({
+    entries: { "Bad": "错" },
+    replace: false,
+    staged: true,
+    commit: true,
+    txId: "srpg-wrong",
+  }))
+);
+assert.equal(srpgBadTx.ok, false);
+assert.match(srpgBadTx.message, /txId mismatch/);
 const srpgCommit = callRpc("translation.setEntries", {
   entries: { "New Bow": "新弓" },
   replace: false,

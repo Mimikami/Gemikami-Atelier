@@ -543,6 +543,15 @@ async function runTest() {
       assert.equal(stAbort.result.aborted, true);
       assert.equal(stAbort.result.dictSize, 1);
 
+      const stUninit = await rpc(380, "translation.setEntries", {
+        entries: { "孤立": "孤" },
+        replace: false,
+        staged: true,
+        commit: true,
+        txId: "tx-orphan",
+      });
+      assert.ok(stUninit.error, "uninitialized staged commit must fail and preserve active dict");
+
       const stc1 = await rpc(39, "translation.setEntries", {
         entries: { "新しいA": "新A" },
         replace: true,
@@ -560,6 +569,13 @@ async function runTest() {
         txId: "tx-wrong",
       });
       assert.ok(stBadTx.error, "mismatched txId must fail");
+      const stEmptyTx = await rpc(400, "translation.setEntries", {
+        entries: { "無番号": "无号" },
+        replace: false,
+        staged: true,
+        commit: true,
+      });
+      assert.ok(stEmptyTx.error, "missing txId for active staged tx must fail");
       const stc2 = await rpc(41, "translation.setEntries", {
         entries: { "新しいB": "新B" },
         replace: false,
@@ -570,7 +586,7 @@ async function runTest() {
       assert.equal(stc2.result.committed, true);
       assert.equal(stc2.result.dictSize, 2);
 
-      console.log("mvmz-agent E2E test passed (41/41 RPCs + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
+      console.log("mvmz-agent E2E test passed (43/43 RPCs + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
       transport.close();
       server.close();
     })().catch((err) => {
