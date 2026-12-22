@@ -40,6 +40,7 @@ const store = useAppStore();
 const history = ref<UnpackHistoryEntry[]>([]);
 const scannedByHistory = ref<Record<string, DetectedGameCandidate[]>>({});
 const addedExes = ref<Record<string, boolean>>({});
+const errorMsg = ref("");
 
 async function loadHistory() {
   try {
@@ -88,8 +89,13 @@ async function handleScanHistoryDir(entry: UnpackHistoryEntry) {
 }
 
 async function handleAddGame(exePath: string) {
-  await store.addGame(exePath);
-  addedExes.value[exePath] = true;
+  errorMsg.value = "";
+  const added = await store.addGame(exePath);
+  if (added) {
+    addedExes.value[exePath] = true;
+  } else {
+    errorMsg.value = store.libraryError || "添加到游戏库失败";
+  }
 }
 
 function formatTime(unixSecs: number): string {
@@ -104,6 +110,12 @@ onMounted(() => {
 
 <template>
   <div class="space-y-6">
+    <div
+      v-if="errorMsg"
+      class="rounded-xl border border-rose-500/40 bg-rose-950/40 px-3.5 py-2 text-xs text-rose-200"
+    >
+      {{ errorMsg }}
+    </div>
     <!-- Engines -->
     <section class="space-y-3">
       <div class="flex items-center justify-between">

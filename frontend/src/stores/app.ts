@@ -469,7 +469,7 @@ export const useAppStore = defineStore("app", () => {
     }
   }
 
-  async function addGame(exePath: string) {
+  async function addGame(exePath: string): Promise<GameEntry | null> {
     libraryError.value = null;
     try {
       const entry = await addGameToLibrary(exePath.trim());
@@ -482,8 +482,10 @@ export const useAppStore = defineStore("app", () => {
       } else {
         void autoFetchCover(entry.id, false);
       }
+      return entry;
     } catch (err) {
       libraryError.value = err instanceof Error ? err.message : String(err);
+      return null;
     }
   }
 

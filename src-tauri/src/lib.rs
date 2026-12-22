@@ -250,16 +250,24 @@ fn list_library(state: State<'_, AppState>) -> Result<Vec<GameEntry>, String> {
     Ok(guard.games.clone())
 }
 
+fn upsert_and_save_library(
+    store: &mut LibraryStore,
+    path: &Path,
+    report: DetectionReport,
+) -> Result<GameEntry, String> {
+    let mut next = store.clone();
+    let entry = next.upsert_from_detection(report);
+    next.save_atomic(path).map_err(|e| e.to_string())?;
+    *store = next;
+    Ok(entry)
+}
+
 #[tauri::command]
 fn add_game_to_library(state: State<'_, AppState>, exe_path: String) -> Result<GameEntry, String> {
     ensure_library_writable(&state)?;
     let report = core_detect_game(Path::new(&exe_path)).map_err(|e| e.to_string())?;
     let mut guard = state.library.lock().map_err(|e| e.to_string())?;
-    let entry = guard.upsert_from_detection(report);
-    guard
-        .save_atomic(&state.library_path)
-        .map_err(|e| e.to_string())?;
-    Ok(entry)
+    upsert_and_save_library(&mut guard, &state.library_path, report)
 }
 
 #[tauri::command]
@@ -270,12 +278,13 @@ fn update_game_config(
 ) -> Result<GameEntry, String> {
     ensure_library_writable(&state)?;
     let mut guard = state.library.lock().map_err(|e| e.to_string())?;
-    let mut entry = guard
+    let mut next = guard.clone();
+    let mut entry = next
         .update_config(&game_id, config)
         .map_err(|e| e.to_string())?;
-    guard
-        .save_atomic(&state.library_path)
+    next.save_atomic(&state.library_path)
         .map_err(|e| e.to_string())?;
+    *guard = next;
     entry.exe_exists = Path::new(&entry.exe_path).is_file();
     Ok(entry)
 }
@@ -289,12 +298,13 @@ async fn rename_game_in_library(
     ensure_library_writable(&state)?;
     let mut entry = {
         let mut guard = state.library.lock().map_err(|e| e.to_string())?;
-        let updated = guard
+        let mut next = guard.clone();
+        let updated = next
             .rename_game(&game_id, &title)
             .map_err(|e| e.to_string())?;
-        guard
-            .save_atomic(&state.library_path)
+        next.save_atomic(&state.library_path)
             .map_err(|e| e.to_string())?;
+        *guard = next;
         updated
     };
     entry.exe_exists = Path::new(&entry.exe_path).is_file();
@@ -325,12 +335,13 @@ fn relocate_game_in_library(
     }
     let report = core_detect_game(target).map_err(|e| e.to_string())?;
     let mut guard = state.library.lock().map_err(|e| e.to_string())?;
-    let entry = guard
+    let mut next = guard.clone();
+    let entry = next
         .relocate_game(&game_id, report)
         .map_err(|e| e.to_string())?;
-    guard
-        .save_atomic(&state.library_path)
+    next.save_atomic(&state.library_path)
         .map_err(|e| e.to_string())?;
+    *guard = next;
     Ok(entry)
 }
 
@@ -338,10 +349,11 @@ fn relocate_game_in_library(
 fn remove_game_from_library(state: State<'_, AppState>, game_id: String) -> Result<(), String> {
     ensure_library_writable(&state)?;
     let mut guard = state.library.lock().map_err(|e| e.to_string())?;
-    guard.remove(&game_id);
-    guard
-        .save_atomic(&state.library_path)
+    let mut next = guard.clone();
+    next.remove(&game_id);
+    next.save_atomic(&state.library_path)
         .map_err(|e| e.to_string())?;
+    *guard = next;
     let _ = okm_core::covers::delete_cached_cover(&game_id);
     Ok(())
 }
@@ -2519,5 +2531,38 @@ mod tests {
         assert!(validate_single_active_session(0).is_ok());
         assert!(validate_single_active_session(1).is_err());
         assert!(validate_single_active_session(2).is_err());
+    }
+
+    #[test]
+    fn library_upsert_rolls_back_in_memory_when_save_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "okm_test_lib_rb_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lib_path = dir.join("library.json");
+        // Block atomic temp file creation by making library.json.tmp a directory
+        std::fs::create_dir_all(lib_path.with_extension("json.tmp")).unwrap();
+
+        let mut store = LibraryStore::default();
+        let report = DetectionReport {
+            exe_path: r"D:\Games\Rollback\Game.exe".into(),
+            work_dir: r"D:\Games\Rollback".into(),
+            title_guess: "Rollback".into(),
+            engine_id: EngineId::Unknown,
+            engine_detail: None,
+            arch: okm_protocol::PeArch::X64,
+            is_dotnet: false,
+            packer: okm_protocol::PackerKind::None,
+            recommended_launch_mode: okm_protocol::LaunchMode::Oep,
+            warnings: Vec::new(),
+        };
+        assert!(upsert_and_save_library(&mut store, &lib_path, report).is_err());
+        assert!(store.games.is_empty(), "failed save must not mutate in-memory library");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -280,8 +280,13 @@ async function handleCancel() {
 }
 
 async function handleAddGame(exePath: string) {
-  await store.addGame(exePath);
-  addedExePaths.value[exePath] = true;
+  errorMsg.value = "";
+  const added = await store.addGame(exePath);
+  if (added) {
+    addedExePaths.value[exePath] = true;
+  } else {
+    errorMsg.value = store.libraryError || "添加到游戏库失败";
+  }
 }
 
 onMounted(async () => {
