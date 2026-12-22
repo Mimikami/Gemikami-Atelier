@@ -58,7 +58,7 @@
 <details>
 <summary>展开查看完整构建与测试命令</summary>
 
-前置环境：**Rust** `1.80+`（含 `x86_64-pc-windows-msvc` 与 `i686-pc-windows-msvc`）、**Node.js** `20+` + **pnpm**、**Visual Studio 2022 Build Tools**（C++ 桌面开发 + CMake）。
+前置环境：**Rust** `1.92+`（含 `x86_64-pc-windows-msvc` 与 `i686-pc-windows-msvc`）、**Node.js** `20+` + **pnpm**、**Visual Studio 2022 Build Tools**（C++ 桌面开发 + CMake）。
 
 在 **x64 Native Tools Command Prompt for VS 2022** 中执行：
 

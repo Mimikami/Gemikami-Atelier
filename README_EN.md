@@ -58,7 +58,7 @@
 <details>
 <summary>Expand full build and test commands</summary>
 
-Prerequisites: **Rust** `1.80+` (`x86_64-pc-windows-msvc` and `i686-pc-windows-msvc`), **Node.js** `20+` + **pnpm**, and **Visual Studio 2022 Build Tools** (Desktop C++ + CMake).
+Prerequisites: **Rust** `1.92+` (`x86_64-pc-windows-msvc` and `i686-pc-windows-msvc`), **Node.js** `20+` + **pnpm**, and **Visual Studio 2022 Build Tools** (Desktop C++ + CMake).
 
 From **x64 Native Tools Command Prompt for VS 2022**:
 

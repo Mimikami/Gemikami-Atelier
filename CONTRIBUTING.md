@@ -9,7 +9,7 @@
 ## 2. 本地开发环境与正确构建顺序
 
 前置工具（Windows）：
-- **Rust** `1.80+`（需安装 `x86_64-pc-windows-msvc`；构建 32 位游戏 Hook 时需安装 `i686-pc-windows-msvc`）
+- **Rust** `1.92+`（需安装 `x86_64-pc-windows-msvc`；构建 32 位游戏 Hook 时需安装 `i686-pc-windows-msvc`）
 - **Node.js** `20+` 与 **pnpm**
 - **Visual Studio 2022 Build Tools**（Desktop development with C++ + CMake）
 
