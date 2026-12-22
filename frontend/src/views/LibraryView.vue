@@ -145,6 +145,10 @@ async function setGameTranslationMode(game: GameEntry, mode: TranslationLaunchMo
 function isConnectedGame(game: GameEntry): boolean {
   return store.hasActiveSession && store.connectedGameId === game.id;
 }
+
+function hasFullBleedCover(game: GameEntry): boolean {
+  return Boolean(store.coverDataMap[game.id]) && game.coverSource !== "exe_icon";
+}
 </script>
 
 <template>
@@ -271,7 +275,7 @@ function isConnectedGame(game: GameEntry): boolean {
       <div
         v-for="game in store.library"
         :key="game.id"
-        class="group flex flex-col justify-between overflow-hidden rounded-xl border bg-slate-900/60"
+        class="group relative flex flex-col justify-between overflow-hidden rounded-xl border bg-slate-900/60"
         :class="
           isConnectedGame(game)
             ? store.activeSession
@@ -282,17 +286,27 @@ function isConnectedGame(game: GameEntry): boolean {
               : 'border-slate-800'
         "
       >
-        <!-- Top Banner Cover (144px) -->
-        <div class="relative h-36 w-full shrink-0 overflow-hidden cover-placeholder border-b border-slate-800/60">
+        <!-- Full-bleed cover backdrop when available (non-icon covers) -->
+        <img
+          v-if="hasFullBleedCover(game)"
+          :src="store.coverDataMap[game.id]"
+          :alt="game.title"
+          class="pointer-events-none absolute inset-0 h-full w-full object-cover object-center transition duration-500 group-hover:scale-[1.03]"
+        />
+
+        <!-- Top Cover Showcase Window (144px) -->
+        <div
+          class="relative z-10 h-36 w-full shrink-0 overflow-hidden"
+          :class="hasFullBleedCover(game) ? '' : 'cover-placeholder border-b border-slate-800/60'"
+        >
           <img
-            v-if="store.coverDataMap[game.id]"
+            v-if="store.coverDataMap[game.id] && game.coverSource === 'exe_icon'"
             :src="store.coverDataMap[game.id]"
             :alt="game.title"
-            class="h-full w-full transition duration-300 group-hover:scale-[1.02]"
-            :class="game.coverSource === 'exe_icon' ? 'object-contain p-7 drop-shadow-lg' : 'object-cover object-center'"
+            class="h-full w-full object-contain p-7 drop-shadow-lg transition duration-300 group-hover:scale-[1.04]"
           />
           <div
-            v-else
+            v-else-if="!hasFullBleedCover(game)"
             class="flex h-full w-full items-center justify-center"
           >
             <Loader2 v-if="store.fetchingCoverIds[game.id]" class="h-6 w-6 animate-spin text-indigo-400" />
@@ -300,8 +314,12 @@ function isConnectedGame(game: GameEntry): boolean {
           </div>
 
           <div
-            v-if="store.coverDataMap[game.id] && game.coverSource !== 'exe_icon'"
-            class="pointer-events-none absolute inset-x-0 top-0 h-14 bg-gradient-to-b from-black/60 to-transparent"
+            v-if="hasFullBleedCover(game)"
+            class="pointer-events-none absolute inset-x-0 top-0 h-14 bg-gradient-to-b from-black/55 via-black/15 to-transparent"
+          />
+          <div
+            v-if="hasFullBleedCover(game)"
+            class="cover-seam-fade pointer-events-none absolute inset-x-0 bottom-0 h-8"
           />
 
           <!-- Top-left arch & status badges -->
@@ -342,7 +360,10 @@ function isConnectedGame(game: GameEntry): boolean {
           </button>
         </div>
 
-        <div class="flex flex-1 flex-col justify-between p-4">
+        <div
+          class="relative z-10 flex flex-1 flex-col justify-between p-4"
+          :class="hasFullBleedCover(game) ? 'cover-glass-panel' : ''"
+        >
         <div>
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0 flex-1">
@@ -381,6 +402,7 @@ function isConnectedGame(game: GameEntry): boolean {
               <div v-else class="flex items-center gap-1.5 min-w-0">
                 <div
                   class="truncate text-sm font-semibold text-white cursor-text"
+                  :class="hasFullBleedCover(game) ? 'cover-glass-title' : ''"
                   :title="game.title"
                   @dblclick="startRename(game)"
                 >
@@ -398,7 +420,13 @@ function isConnectedGame(game: GameEntry): boolean {
               </div>
               <div
                 class="mt-0.5 truncate font-mono text-[11px]"
-                :class="isMissingGame(game) ? 'text-rose-300/80 line-through' : 'text-slate-400'"
+                :class="
+                  isMissingGame(game)
+                    ? 'text-rose-300/80 line-through'
+                    : hasFullBleedCover(game)
+                      ? 'cover-glass-sub'
+                      : 'text-slate-400'
+                "
                 :title="game.exePath"
               >
                 {{ game.exePath }}
@@ -439,7 +467,8 @@ function isConnectedGame(game: GameEntry): boolean {
 
           <div
             v-if="isRuntimeTransSupported(game)"
-            class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/90 bg-slate-950/60 px-2.5 py-1.5"
+            class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/90 px-2.5 py-1.5"
+            :class="hasFullBleedCover(game) ? 'cover-glass-chip border-white/10' : 'bg-slate-950/60'"
           >
             <span class="flex items-center gap-1 text-[11px] text-slate-400">
               <Languages class="h-3.5 w-3.5 text-indigo-400" />
@@ -468,7 +497,10 @@ function isConnectedGame(game: GameEntry): boolean {
           </div>
         </div>
 
-        <div class="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-slate-800/80 pt-3">
+        <div
+          class="mt-4 flex flex-wrap items-center justify-end gap-2 border-t pt-3"
+          :class="hasFullBleedCover(game) ? 'cover-glass-divider border-slate-800/60' : 'border-slate-800/80'"
+        >
           <template v-if="isConnectedGame(game)">
             <button
               type="button"
@@ -511,6 +543,7 @@ function isConnectedGame(game: GameEntry): boolean {
           <button
             type="button"
             class="flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1 text-xs text-slate-200 hover:bg-slate-800"
+            :class="hasFullBleedCover(game) ? 'cover-glass-chip border-white/15' : ''"
             @click="editingGame = game"
           >
             <SlidersHorizontal class="h-3.5 w-3.5" />
