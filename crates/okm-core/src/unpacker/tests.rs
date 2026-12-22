@@ -1311,3 +1311,82 @@ fn seven_zip_tech_list_parser_counts_over_50000_and_tracks_truncation_and_encryp
     assert_eq!(overflow_enc.size, 42);
     assert!(overflow_enc.path.ends_with(&format!("file_{:06}.bin", MAX_TECH_LIST_ENTRIES + 2)));
 }
+
+#[test]
+fn volume_group_protected_relocation_preserves_rar_part_zip_old_and_numeric_split_sets() {
+    use super::pipeline::{commit_staged_files, norm_file_key};
+    use super::volumes::{discover_volumes, VolumeFamily};
+    use std::collections::HashSet;
+
+    let td = TempDir::new("vol_group_reloc");
+
+    // 1) RarPart: part.part1.rar + part.part2.rar colliding with active inputs
+    let out1 = td.path().join("out_rar");
+    let stg1 = td.path().join("stg_rar");
+    fs::create_dir_all(&out1).unwrap();
+    fs::create_dir_all(&stg1).unwrap();
+    fs::write(out1.join("part.part1.rar"), b"active1").unwrap();
+    fs::write(out1.join("part.part2.rar"), b"active2").unwrap();
+    fs::write(stg1.join("part.part1.rar"), b"inner1").unwrap();
+    fs::write(stg1.join("part.part2.rar"), b"inner2").unwrap();
+    let prot1 = HashSet::from([
+        norm_file_key(&out1.join("part.part1.rar")),
+        norm_file_key(&out1.join("part.part2.rar")),
+    ]);
+    let mut logs1 = Vec::new();
+    let c1 = commit_staged_files(&stg1, &out1, ConflictPolicy::Overwrite, 1024, &prot1, &mut logs1).unwrap();
+    assert_eq!(c1.files_committed, 2);
+    assert_eq!(fs::read(out1.join("part.part1.rar")).unwrap(), b"active1");
+    assert_eq!(fs::read(out1.join("part_2.part1.rar")).unwrap(), b"inner1");
+    assert_eq!(fs::read(out1.join("part_2.part2.rar")).unwrap(), b"inner2");
+    let vset1 = discover_volumes(&out1.join("part_2.part1.rar")).expect("relocated RarPart must stay discoverable");
+    assert_eq!(vset1.family, VolumeFamily::RarPart);
+    assert!(vset1.missing_indices.is_empty());
+    assert_eq!(vset1.entries.len(), 2);
+
+    // 2) ZipOld: ONLY part.zip is protected (e.g. outer single zip extracted a split zip+z01 with same stem)
+    let out2 = td.path().join("out_zipold");
+    let stg2 = td.path().join("stg_zipold");
+    fs::create_dir_all(&out2).unwrap();
+    fs::create_dir_all(&stg2).unwrap();
+    fs::write(out2.join("part.zip"), b"active-single").unwrap();
+    fs::write(stg2.join("part.zip"), b"inner-head").unwrap();
+    fs::write(stg2.join("part.z01"), b"inner-vol1").unwrap();
+    let prot2 = HashSet::from([norm_file_key(&out2.join("part.zip"))]);
+    let mut logs2 = Vec::new();
+    let c2 = commit_staged_files(&stg2, &out2, ConflictPolicy::Overwrite, 1024, &prot2, &mut logs2).unwrap();
+    assert_eq!(c2.files_committed, 2);
+    assert_eq!(fs::read(out2.join("part.zip")).unwrap(), b"active-single");
+    assert!(!out2.join("part.z01").exists(), "sibling .z01 must relocate together with protected .zip");
+    assert_eq!(fs::read(out2.join("part_2.zip")).unwrap(), b"inner-head");
+    assert_eq!(fs::read(out2.join("part_2.z01")).unwrap(), b"inner-vol1");
+    let vset2 = discover_volumes(&out2.join("part_2.zip")).expect("relocated ZipOld must stay discoverable");
+    assert_eq!(vset2.family, VolumeFamily::ZipOld);
+    assert!(vset2.missing_indices.is_empty());
+    assert_eq!(vset2.entries.len(), 2);
+
+    // 3) NumericSplit: part.zip.001 + .002 when part_2.zip.001 already exists -> both advance to _3 together
+    let out3 = td.path().join("out_num");
+    let stg3 = td.path().join("stg_num");
+    fs::create_dir_all(&out3).unwrap();
+    fs::create_dir_all(&stg3).unwrap();
+    fs::write(out3.join("part.zip.001"), b"active-001").unwrap();
+    fs::write(out3.join("part.zip.002"), b"active-002").unwrap();
+    fs::write(out3.join("part_2.zip.001"), b"preexisting-2").unwrap();
+    fs::write(stg3.join("part.zip.001"), b"inner-001").unwrap();
+    fs::write(stg3.join("part.zip.002"), b"inner-002").unwrap();
+    let prot3 = HashSet::from([
+        norm_file_key(&out3.join("part.zip.001")),
+        norm_file_key(&out3.join("part.zip.002")),
+    ]);
+    let mut logs3 = Vec::new();
+    let c3 = commit_staged_files(&stg3, &out3, ConflictPolicy::Overwrite, 1024, &prot3, &mut logs3).unwrap();
+    assert_eq!(c3.files_committed, 2);
+    assert_eq!(fs::read(out3.join("part_2.zip.001")).unwrap(), b"preexisting-2");
+    assert_eq!(fs::read(out3.join("part_3.zip.001")).unwrap(), b"inner-001");
+    assert_eq!(fs::read(out3.join("part_3.zip.002")).unwrap(), b"inner-002");
+    let vset3 = discover_volumes(&out3.join("part_3.zip.001")).expect("relocated NumericSplit must stay discoverable");
+    assert_eq!(vset3.family, VolumeFamily::NumericSplit);
+    assert!(vset3.missing_indices.is_empty());
+    assert_eq!(vset3.entries.len(), 2);
+}

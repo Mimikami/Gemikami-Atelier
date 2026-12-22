@@ -16,7 +16,7 @@ use crate::unpacker::engines::{
 };
 use crate::unpacker::volumes::{
     aggregate_input_paths, assemble_volumes_zero_copy, discover_volumes, parse_volume_name,
-    probe_renamed_encrypted_volumes, volume_stem,
+    probe_renamed_encrypted_volumes, volume_stem, VolumeFamily,
 };
 use crate::unpacker::zip_fast::{
     extract_zip_builtin, is_unsafe_archive_path, probe_zip_password_parallel, ZipProbeResult,
@@ -218,21 +218,134 @@ pub fn unique_dir(base: PathBuf) -> PathBuf {
     base
 }
 
+fn split_relocation_stem_and_suffix(name: &str) -> (String, String) {
+    if let Some(parsed) = parse_volume_name(Path::new(name)) {
+        if parsed.family == VolumeFamily::NumericSplit {
+            let stem_lower = parsed.stem.to_ascii_lowercase();
+            for suf in [".zip", ".7z", ".rar", ".tar"] {
+                if stem_lower.ends_with(suf) && parsed.stem.len() > suf.len() {
+                    let base_len = parsed.stem.len() - suf.len();
+                    return (name[..base_len].to_string(), name[base_len..].to_string());
+                }
+            }
+        }
+        let base_len = parsed.stem.len();
+        if base_len > 0 && base_len < name.len() {
+            return (name[..base_len].to_string(), name[base_len..].to_string());
+        }
+    }
+    let lower = name.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if lower.ends_with(compound) && name.len() > compound.len() {
+            let base_len = name.len() - compound.len();
+            return (name[..base_len].to_string(), name[base_len..].to_string());
+        }
+    }
+    let p = Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    match p.extension().and_then(|s| s.to_str()) {
+        Some(ext) if !ext.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (stem.to_string(), String::new()),
+    }
+}
+
 fn unique_file_path_not_in(target: &Path, protected_paths: &HashSet<String>) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
-    let ext = target.extension().and_then(|s| s.to_str());
+    let file_name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let (base, suffix) = split_relocation_stem_and_suffix(file_name);
     for n in 2..100_000u32 {
-        let name = match ext {
-            Some(e) if !e.is_empty() => format!("{stem}_{n}.{e}"),
-            _ => format!("{stem}_{n}"),
-        };
-        let candidate = parent.join(name);
+        let candidate = parent.join(format!("{base}_{n}{suffix}"));
         if !candidate.exists() && !protected_paths.contains(&norm_file_key(&candidate)) {
             return candidate;
         }
     }
     target.to_path_buf()
+}
+
+fn compute_volume_group_relocations(
+    dir_files: &[(PathBuf, PathBuf)],
+    policy: ConflictPolicy,
+    protected_paths: &HashSet<String>,
+) -> HashMap<usize, (PathBuf, bool)> {
+    let mut groups: HashMap<(VolumeFamily, String), Vec<usize>> = HashMap::new();
+    for (idx, (_, dst_path)) in dir_files.iter().enumerate() {
+        if let Some(pv) = parse_volume_name(dst_path) {
+            groups
+                .entry((pv.family, pv.stem.to_ascii_lowercase()))
+                .or_default()
+                .push(idx);
+        }
+    }
+    if groups.is_empty() {
+        return HashMap::new();
+    }
+    // Attach `.rar` / `.zip` head volumes to matching RarOld / ZipOld sibling groups in the same directory.
+    for (idx, (_, dst_path)) in dir_files.iter().enumerate() {
+        if parse_volume_name(dst_path).is_some() {
+            continue;
+        }
+        let Some(name) = dst_path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if let Some(stem_lower) = lower.strip_suffix(".rar") {
+            if let Some(members) = groups.get_mut(&(VolumeFamily::RarOld, stem_lower.to_string())) {
+                members.push(idx);
+            }
+        } else if let Some(stem_lower) = lower.strip_suffix(".zip") {
+            if let Some(members) = groups.get_mut(&(VolumeFamily::ZipOld, stem_lower.to_string())) {
+                members.push(idx);
+            }
+        }
+    }
+
+    let mut overrides: HashMap<usize, (PathBuf, bool)> = HashMap::new();
+    let mut reserved_keys: HashSet<String> = HashSet::new();
+    for members in groups.into_values() {
+        let any_protected = members
+            .iter()
+            .any(|&idx| protected_paths.contains(&norm_file_key(&dir_files[idx].1)));
+        let any_rename_conflict = policy == ConflictPolicy::Rename
+            && members.iter().any(|&idx| dir_files[idx].1.exists());
+        if !any_protected && !any_rename_conflict {
+            continue;
+        }
+        let mut chosen_n: Option<u32> = None;
+        for n in 2..100_000u32 {
+            let mut all_free = true;
+            for &idx in &members {
+                let dst = &dir_files[idx].1;
+                let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+                let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                let (base, suffix) = split_relocation_stem_and_suffix(fname);
+                let cand = parent.join(format!("{base}_{n}{suffix}"));
+                let ck = norm_file_key(&cand);
+                if cand.exists() || protected_paths.contains(&ck) || reserved_keys.contains(&ck) {
+                    all_free = false;
+                    break;
+                }
+            }
+            if all_free {
+                chosen_n = Some(n);
+                break;
+            }
+        }
+        if let Some(n) = chosen_n {
+            for &idx in &members {
+                let dst = &dir_files[idx].1;
+                let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+                let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+                let (base, suffix) = split_relocation_stem_and_suffix(fname);
+                let cand = parent.join(format!("{base}_{n}{suffix}"));
+                reserved_keys.insert(norm_file_key(&cand));
+                overrides.insert(idx, (cand, any_protected));
+            }
+        }
+    }
+    overrides
 }
 
 fn clear_readonly(path: &Path) {
@@ -260,18 +373,18 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     false
 }
 
-struct CommitStats {
-    files_committed: usize,
-    skipped_conflicts: usize,
-    blocked_entries: usize,
-    committed_paths: Vec<PathBuf>,
+pub(super) struct CommitStats {
+    pub(super) files_committed: usize,
+    pub(super) skipped_conflicts: usize,
+    pub(super) blocked_entries: usize,
+    pub(super) committed_paths: Vec<PathBuf>,
 }
 
 /// Safely commits extracted files from `stage_dir` into `out_dir`:
 /// - strictly blocks symlinks/reparse points and any path escaping `stage_dir` / `out_dir`
 /// - applies conflict policy (`overwrite` / `skip` / `rename`)
 /// - clears read-only attribute before overwriting
-fn commit_staged_files(
+pub(super) fn commit_staged_files(
     stage_dir: &Path,
     out_dir: &Path,
     policy: ConflictPolicy,
@@ -298,6 +411,7 @@ fn commit_staged_files(
             Ok(r) => r,
             Err(_) => continue,
         };
+        let mut dir_files: Vec<(PathBuf, PathBuf)> = Vec::new();
         for entry in rd.flatten() {
             let src_path = entry.path();
             let meta = match fs::symlink_metadata(&src_path) {
@@ -340,7 +454,7 @@ fn commit_staged_files(
             }
 
             total_bytes = total_bytes.saturating_add(meta.len());
-            if stats.files_committed >= MAX_FILE_COUNT {
+            if stats.files_committed + dir_files.len() >= MAX_FILE_COUNT {
                 return Err(CoreError::InvalidConfig("解压文件数超过安全上限".into()));
             }
             if total_bytes > MAX_TOTAL_BYTES
@@ -349,7 +463,7 @@ fn commit_staged_files(
                 return Err(CoreError::InvalidConfig("检测到疑似压缩炸弹，已中止解压".into()));
             }
 
-            let mut dst_path = out_dir.join(rel);
+            let dst_path = out_dir.join(rel);
             if let Some(parent) = dst_path.parent() {
                 fs::create_dir_all(parent)?;
                 if let Ok(canon_parent) = fs::canonicalize(parent) {
@@ -360,28 +474,43 @@ fn commit_staged_files(
                     }
                 }
             }
+            dir_files.push((src_path, dst_path));
+        }
 
-            let dst_key = norm_file_key(&dst_path);
-            if protected_paths.contains(&dst_key) {
-                let relocated = unique_file_path_not_in(&dst_path, protected_paths);
-                logs.push(format!(
-                    "检测到与活动输入归档同名的输出，已独立落盘保护：{} -> {}",
-                    dst_path.display(),
-                    relocated.display()
-                ));
-                dst_path = relocated;
-            } else if dst_path.exists() {
-                match policy {
-                    ConflictPolicy::Skip => {
-                        stats.skipped_conflicts += 1;
-                        continue;
-                    }
-                    ConflictPolicy::Rename => {
-                        dst_path = unique_file_path_not_in(&dst_path, protected_paths);
-                    }
-                    ConflictPolicy::Overwrite => {
-                        clear_readonly(&dst_path);
-                        let _ = fs::remove_file(&dst_path);
+        let vol_overrides = compute_volume_group_relocations(&dir_files, policy, protected_paths);
+        for (idx, (src_path, mut dst_path)) in dir_files.into_iter().enumerate() {
+            if let Some((relocated, was_protected)) = vol_overrides.get(&idx) {
+                if *was_protected {
+                    logs.push(format!(
+                        "检测到与活动输入归档同名的分卷输出，已成组独立落盘保护：{} -> {}",
+                        dst_path.display(),
+                        relocated.display()
+                    ));
+                }
+                dst_path = relocated.clone();
+            } else {
+                let dst_key = norm_file_key(&dst_path);
+                if protected_paths.contains(&dst_key) {
+                    let relocated = unique_file_path_not_in(&dst_path, protected_paths);
+                    logs.push(format!(
+                        "检测到与活动输入归档同名的输出，已独立落盘保护：{} -> {}",
+                        dst_path.display(),
+                        relocated.display()
+                    ));
+                    dst_path = relocated;
+                } else if dst_path.exists() {
+                    match policy {
+                        ConflictPolicy::Skip => {
+                            stats.skipped_conflicts += 1;
+                            continue;
+                        }
+                        ConflictPolicy::Rename => {
+                            dst_path = unique_file_path_not_in(&dst_path, protected_paths);
+                        }
+                        ConflictPolicy::Overwrite => {
+                            clear_readonly(&dst_path);
+                            let _ = fs::remove_file(&dst_path);
+                        }
                     }
                 }
             }
@@ -617,7 +746,7 @@ fn should_skip_game_exe(path: &Path) -> bool {
         || path_low.contains("\\directx\\")
 }
 
-fn norm_file_key(path: &Path) -> String {
+pub(super) fn norm_file_key(path: &Path) -> String {
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
         if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
             if let Ok(cp) = fs::canonicalize(parent) {
