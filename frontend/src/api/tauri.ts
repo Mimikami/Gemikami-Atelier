@@ -682,6 +682,7 @@ export interface RealtimeTranslationStatus {
   providerId: string | null;
   providerName?: string | null;
   aiPaused?: boolean;
+  needsResync?: boolean;
   dictSize: number;
   hitCount: number;
   missCount: number;

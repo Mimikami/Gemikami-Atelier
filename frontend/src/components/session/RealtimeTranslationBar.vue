@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { Languages, RefreshCw, ExternalLink, Sparkles } from "lucide-vue-next";
+import { Languages, RefreshCw, ExternalLink, Sparkles, AlertTriangle } from "lucide-vue-next";
 import { useAppStore } from "../../stores/app";
 import {
   extractGameText,
@@ -29,6 +29,7 @@ const noticeMsg = ref<string | null>(null);
 const errorMsg = ref<string | null>(null);
 
 const liveStatus = computed(() => store.realtimeStatusMap[props.sessionId] ?? null);
+const needsResync = computed(() => Boolean(liveStatus.value?.needsResync));
 
 const maskedLibraryIds = computed(
   () =>
@@ -132,7 +133,11 @@ async function applyMode(nextMode: RealtimeMode) {
     store.realtimeStatusMap = { ...store.realtimeStatusMap, [props.sessionId]: res };
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
-    const prev = liveStatus.value;
+    const refreshed = await getSessionTranslationStatus(props.sessionId).catch(() => null);
+    if (refreshed) {
+      store.realtimeStatusMap = { ...store.realtimeStatusMap, [props.sessionId]: refreshed };
+    }
+    const prev = refreshed ?? liveStatus.value;
     syncingFromLive.value = true;
     mode.value = prev?.mode ?? "off";
     if (prev) {
@@ -196,10 +201,20 @@ async function handleExtractInGame() {
 async function handleSyncDict() {
   busy.value = true;
   errorMsg.value = null;
+  noticeMsg.value = null;
   try {
-    await syncSessionTranslationDict(props.sessionId, projectId.value, selectedTitle.value);
+    const count = await syncSessionTranslationDict(props.sessionId, projectId.value, selectedTitle.value);
+    const refreshed = await getSessionTranslationStatus(props.sessionId).catch(() => null);
+    if (refreshed) {
+      store.realtimeStatusMap = { ...store.realtimeStatusMap, [props.sessionId]: refreshed };
+    }
+    noticeMsg.value = t("translation.pushedToGame", { count });
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
+    const refreshed = await getSessionTranslationStatus(props.sessionId).catch(() => null);
+    if (refreshed) {
+      store.realtimeStatusMap = { ...store.realtimeStatusMap, [props.sessionId]: refreshed };
+    }
   } finally {
     busy.value = false;
   }
@@ -212,7 +227,14 @@ function openWorkbench() {
 </script>
 
 <template>
-  <div class="rounded-xl border border-indigo-500/25 bg-slate-900/70 px-4 py-3 space-y-2.5">
+  <div
+    class="rounded-xl border px-4 py-3 space-y-2.5 transition-colors"
+    :class="
+      needsResync
+        ? 'border-rose-500/60 bg-rose-950/20'
+        : 'border-indigo-500/25 bg-slate-900/70'
+    "
+  >
     <div class="flex flex-wrap items-center justify-between gap-2.5">
       <div class="flex items-center gap-2 text-xs font-medium text-indigo-200">
         <Languages class="h-4 w-4 text-indigo-400" />
@@ -271,6 +293,15 @@ function openWorkbench() {
         >
           {{ t("translation.aiPausedBadge") }}
         </span>
+
+        <span
+          v-if="needsResync"
+          role="alert"
+          class="inline-flex items-center gap-1 rounded border border-rose-500/50 bg-rose-500/25 px-2 py-0.5 text-[11px] font-semibold text-rose-200"
+        >
+          <AlertTriangle class="h-3.5 w-3.5 text-rose-400" />
+          {{ t("translation.needsResyncBadge") }}
+        </span>
       </div>
 
       <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-400">
@@ -284,14 +315,19 @@ function openWorkbench() {
         </template>
 
         <button
-          v-if="mode !== 'off'"
+          v-if="mode !== 'off' || needsResync"
           type="button"
           :disabled="busy"
-          class="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+          class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-xs transition-colors disabled:opacity-50"
+          :class="
+            needsResync
+              ? 'border-rose-400 bg-rose-600 font-semibold text-white hover:bg-rose-500 shadow-sm shadow-rose-500/30'
+              : 'border-slate-700 text-slate-200 hover:bg-slate-800'
+          "
           @click="handleSyncDict"
         >
           <RefreshCw class="h-3.5 w-3.5" />
-          {{ t("translation.syncDict") }}
+          {{ needsResync ? t("translation.resyncNow") : t("translation.syncDict") }}
         </button>
 
         <button
@@ -315,6 +351,14 @@ function openWorkbench() {
       </div>
     </div>
 
+    <p
+      v-if="needsResync"
+      role="status"
+      class="flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-950/35 px-2.5 py-1.5 text-[11px] text-rose-200"
+    >
+      <AlertTriangle class="h-3.5 w-3.5 shrink-0 text-rose-400" />
+      <span>{{ t("translation.needsResyncHint") }}</span>
+    </p>
     <p v-if="noticeMsg" class="text-[11px] text-emerald-300">{{ noticeMsg }}</p>
     <p v-if="errorMsg || liveStatus?.lastError" class="font-mono text-[11px] text-rose-400">
       {{ errorMsg || liveStatus?.lastError }}

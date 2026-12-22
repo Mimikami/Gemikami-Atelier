@@ -2132,6 +2132,7 @@ async fn get_session_translation_status(
 
 #[tauri::command]
 async fn sync_session_translation_dict(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     project_id: String,
@@ -2156,7 +2157,8 @@ async fn sync_session_translation_dict(
         });
     state
         .translation
-        .sync_session_dict(
+        .sync_session_dict_with_app(
+            Some(&app),
             &state.sessions,
             &session_id,
             &project_id,
