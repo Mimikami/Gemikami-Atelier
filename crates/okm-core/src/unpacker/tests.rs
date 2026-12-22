@@ -845,3 +845,122 @@ fn encrypted_7z_chinese_filename_and_large_prefix_probe() {
     assert_eq!(extracted_bytes.len(), data.len());
     assert_eq!(extracted_bytes, data);
 }
+
+fn audit_zip_engines() -> Vec<super::engines::EngineInfo> {
+    resolve_engines(&UnpackSettings::default())
+        .into_iter()
+        .filter(|e| e.kind == super::engines::EngineKind::BuiltinZip)
+        .collect()
+}
+
+#[test]
+fn audit_resume_does_not_discard_skipped_content() {
+    let td = TempDir::new("skip_on_resume");
+    let dir = td.path();
+    let src = dir.join("inner.zip");
+    let archive = build_test_zip(&[("note.txt", b"NEW")], None, false);
+    fs::write(&src, &archive).unwrap();
+    fs::write(dir.join("note.txt"), b"OLD").unwrap();
+    let mut req = default_req(&src, Some(dir));
+    req.reuse_exact_out_dir = true;
+    req.delete_source_on_success = true;
+    req.conflict = ConflictPolicy::Skip;
+    let res = extract_universal(
+        &src,
+        &req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "audit",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(res.skipped_conflicts, 1, "{res:?}");
+    assert_eq!(fs::read(dir.join("note.txt")).unwrap(), b"OLD");
+    assert!(src.is_file(), "the skipped content was discarded: {res:?}");
+    assert_eq!(fs::read(src).unwrap(), archive);
+}
+
+#[test]
+fn resume_partial_skip_and_recursive_skip_preserve_archives_while_clean_deletes() {
+    let td = TempDir::new("partial_skip");
+    let dir = td.path();
+    let partial_src = dir.join("partial.zip");
+    let partial_zip = build_test_zip(&[("keep.txt", b"NEW"), ("fresh.txt", b"ADD")], None, false);
+    fs::write(&partial_src, &partial_zip).unwrap();
+    fs::write(dir.join("keep.txt"), b"OLD").unwrap();
+    let mut req = default_req(&partial_src, Some(dir));
+    req.reuse_exact_out_dir = true;
+    req.delete_source_on_success = true;
+    req.conflict = ConflictPolicy::Skip;
+    let res = extract_universal(
+        &partial_src,
+        &req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "p_skip",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(res.skipped_conflicts, 1);
+    assert!(partial_src.is_file(), "partial skip must keep source archive");
+    assert_eq!(fs::read(dir.join("fresh.txt")).unwrap(), b"ADD");
+
+    // Clean resume without conflicts deletes source archive
+    let clean_out = td.path().join("clean_out");
+    fs::create_dir_all(&clean_out).unwrap();
+    let clean_src = td.path().join("clean.zip");
+    fs::write(&clean_src, build_test_zip(&[("ok.txt", b"OK")], None, false)).unwrap();
+    let mut clean_req = default_req(&clean_src, Some(&clean_out));
+    clean_req.reuse_exact_out_dir = true;
+    clean_req.delete_source_on_success = true;
+    clean_req.conflict = ConflictPolicy::Skip;
+    let clean_res = extract_universal(
+        &clean_src,
+        &clean_req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "p_clean",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(clean_res.ok);
+    assert_eq!(clean_res.skipped_conflicts, 0);
+    assert!(!clean_src.exists(), "clean resume should remove source archive");
+
+    // Recursive inner archive with skipped conflict must be preserved
+    let rec_out = td.path().join("rec_out");
+    fs::create_dir_all(&rec_out).unwrap();
+    fs::write(rec_out.join("conflict.txt"), b"OLD").unwrap();
+    let inner_bytes = build_test_zip(&[("conflict.txt", b"INNER_NEW")], None, false);
+    let outer_bytes = build_test_zip(&[("inner.zip", &inner_bytes)], None, false);
+    let outer_src = td.path().join("outer.zip");
+    fs::write(&outer_src, outer_bytes).unwrap();
+    let mut rec_req = default_req(&outer_src, Some(&rec_out));
+    rec_req.reuse_exact_out_dir = true;
+    rec_req.recursive = true;
+    rec_req.conflict = ConflictPolicy::Skip;
+    let rec_res = extract_universal(
+        &outer_src,
+        &rec_req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "p_rec",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(rec_res.ok);
+    assert_eq!(rec_res.skipped_conflicts, 1);
+    assert!(rec_out.join("inner.zip").is_file(), "inner archive with conflict must be preserved");
+}

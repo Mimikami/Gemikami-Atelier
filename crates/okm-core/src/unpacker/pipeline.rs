@@ -1539,12 +1539,21 @@ where
                 result.engine_used = one.engine_used;
             }
 
-            // Schedule ONLY inner archives (never the original external source!) for cleanup
+            // Schedule ONLY cleanly extracted inner archives (no skipped conflicts or blocked entries)
             if depth > 1 {
-                if !one.consumed_volumes.is_empty() {
-                    consumed_inner.extend(one.consumed_volumes);
+                if one.ok && !one.cancelled && one.skipped_conflicts == 0 && one.blocked_entries == 0 {
+                    if !one.consumed_volumes.is_empty() {
+                        consumed_inner.extend(one.consumed_volumes);
+                    } else {
+                        consumed_inner.push(item.clone());
+                    }
                 } else {
-                    consumed_inner.push(item.clone());
+                    result.logs.push(format!(
+                        "保留内层原包（{}）：跳过冲突 {} 项，拦截 {} 项",
+                        item.display(),
+                        one.skipped_conflicts,
+                        one.blocked_entries
+                    ));
                 }
             }
         }
@@ -1601,19 +1610,36 @@ where
         );
     } else if result.layers > 0 && !result.cancelled {
         result.ok = true;
+        let can_delete_source = result.skipped_conflicts == 0 && result.blocked_entries == 0;
         if req.delete_source_on_success {
-            if let Some(vset) = discover_volumes(src) {
-                for (_, vp) in vset.entries {
-                    let _ = fs::remove_file(vp);
+            if can_delete_source {
+                if let Some(vset) = discover_volumes(src) {
+                    for (_, vp) in vset.entries {
+                        let _ = fs::remove_file(vp);
+                    }
+                } else {
+                    let _ = fs::remove_file(src);
                 }
             } else {
-                let _ = fs::remove_file(src);
+                result.logs.push(format!(
+                    "已保留原压缩包（{}）：跳过冲突 {} 项，拦截 {} 项",
+                    src.display(),
+                    result.skipped_conflicts,
+                    result.blocked_entries
+                ));
             }
         }
         result.files = count_files_recursive(&out_dir);
         result.message = format!(
-            "共 {} 层，解出 {} 个文件，耗时 {:.2}s",
-            result.layers, result.files, result.elapsed_sec
+            "共 {} 层，解出 {} 个文件，耗时 {:.2}s{}",
+            result.layers,
+            result.files,
+            result.elapsed_sec,
+            if req.delete_source_on_success && !can_delete_source {
+                "（存在跳过冲突或拦截项，已保留原压缩包）"
+            } else {
+                ""
+            }
         );
         result.detected_games = scan_games_in_dir(&out_dir);
     } else {
