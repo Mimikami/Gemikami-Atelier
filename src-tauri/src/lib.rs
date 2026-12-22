@@ -1392,6 +1392,90 @@ async fn clear_translation_project_entries(
     })
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn entry_matches_query(
+    entry: &okm_core::translation::TranslationEntry,
+    status_filter: &str,
+    needle_lower: &str,
+) -> bool {
+    let status_ok = match status_filter {
+        "untranslated" => entry.translated.trim().is_empty(),
+        "machine" => {
+            entry.status == okm_core::translation::TranslationStatus::Machine
+                && !entry.translated.trim().is_empty()
+        }
+        "reviewed" => entry.status == okm_core::translation::TranslationStatus::Reviewed,
+        "warning" => entry.warning.is_some(),
+        _ => true,
+    };
+    if !status_ok {
+        return false;
+    }
+    if needle_lower.is_empty() {
+        return true;
+    }
+    contains_ascii_ignore_case(&entry.original, needle_lower)
+        || contains_ascii_ignore_case(&entry.translated, needle_lower)
+        || contains_ascii_ignore_case(&entry.context, needle_lower)
+}
+
+fn paginate_project_entries(
+    entries: &[okm_core::translation::TranslationEntry],
+    query: &str,
+    status_filter: &str,
+    offset: usize,
+    limit: usize,
+    sort_by: Option<&str>,
+) -> (usize, Vec<okm_core::translation::TranslationEntry>) {
+    let needle_lower = query.trim().to_ascii_lowercase();
+    let lim = limit.clamp(1, 500);
+
+    if sort_by == Some("recent") {
+        let mut matched_indices: Vec<(usize, u64)> = entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                entry_matches_query(entry, status_filter, &needle_lower)
+                    .then_some((idx, entry.updated_at))
+            })
+            .collect();
+        let total_matched = matched_indices.len();
+        matched_indices.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let page = matched_indices
+            .into_iter()
+            .skip(offset)
+            .take(lim)
+            .map(|(idx, _)| entries[idx].clone())
+            .collect();
+        return (total_matched, page);
+    }
+
+    // Default order: single-pass count + clone only the requested page slice.
+    let mut total_matched = 0usize;
+    let mut page = Vec::with_capacity(lim);
+    for entry in entries {
+        if !entry_matches_query(entry, status_filter, &needle_lower) {
+            continue;
+        }
+        if total_matched >= offset && page.len() < lim {
+            page.push(entry.clone());
+        }
+        total_matched += 1;
+    }
+    (total_matched, page)
+}
+
 #[tauri::command]
 async fn query_translation_entries(
     state: State<'_, AppState>,
@@ -1404,44 +1488,16 @@ async fn query_translation_entries(
     sort_by: Option<String>,
 ) -> Result<TranslationEntriesPage, String> {
     let _io = state.translation.project_io_lock.lock().await;
-    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
+    let proj = okm_core::translation::load_or_create_project(&project_id, &title)
         .map_err(|e| e.to_string())?;
-    if okm_core::translation::prune_polluted_single_char_entries(&mut proj) > 0 {
-        let _ = okm_core::translation::save_project_atomic(&proj);
-    }
-    let q = query.trim().to_ascii_lowercase();
-    let mut matched: Vec<okm_core::translation::TranslationEntry> = proj
-        .entries
-        .iter()
-        .filter(|e| {
-            let status_ok = match status_filter.as_str() {
-                "untranslated" => e.translated.trim().is_empty(),
-                "machine" => {
-                    e.status == okm_core::translation::TranslationStatus::Machine
-                        && !e.translated.trim().is_empty()
-                }
-                "reviewed" => e.status == okm_core::translation::TranslationStatus::Reviewed,
-                "warning" => e.warning.is_some(),
-                _ => true,
-            };
-            if !status_ok {
-                return false;
-            }
-            if q.is_empty() {
-                return true;
-            }
-            e.original.to_ascii_lowercase().contains(&q)
-                || e.translated.to_ascii_lowercase().contains(&q)
-                || e.context.to_ascii_lowercase().contains(&q)
-        })
-        .cloned()
-        .collect();
-    if sort_by.as_deref() == Some("recent") {
-        matched.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    }
-    let total_matched = matched.len();
-    let lim = limit.clamp(1, 500);
-    let page: Vec<_> = matched.drain(..).skip(offset).take(lim).collect();
+    let (total_matched, page) = paginate_project_entries(
+        &proj.entries,
+        &query,
+        status_filter.as_str(),
+        offset,
+        limit,
+        sort_by.as_deref(),
+    );
     let (default_src, default_tgt) = state.translation.get_default_langs();
     let (effective_source_lang, effective_target_lang) =
         translation_runtime::resolve_project_langs(&proj, &default_src, &default_tgt);
@@ -1852,8 +1908,9 @@ async fn import_translation_file(
         add_missing,
     )
     .map_err(|e| e.to_string())?;
+    let pruned = okm_core::translation::prune_polluted_single_char_entries(&mut proj);
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
-    if rep.added > 0 || rep.updated > 0 {
+    if rep.added > 0 || rep.updated > 0 || pruned > 0 {
         state.translation.emit_project_updated(
             &app,
             &proj.project_id,
@@ -1887,8 +1944,9 @@ async fn import_translation_raw(
         add_missing,
     )
     .map_err(|e| e.to_string())?;
+    let pruned = okm_core::translation::prune_polluted_single_char_entries(&mut proj);
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
-    if rep.added > 0 || rep.updated > 0 {
+    if rep.added > 0 || rep.updated > 0 || pruned > 0 {
         state.translation.emit_project_updated(
             &app,
             &proj.project_id,
@@ -2681,6 +2739,66 @@ mod tests {
         let t2 = mk("t2", r"D:\Games\Shared\Two.exe", r"D:\Games\Shared");
         assert!(
             match_library_game_for_process(&[t1, t2], r"D:\Games\Shared\helper.exe").is_none()
+        );
+    }
+
+    #[test]
+    fn paginate_project_entries_handles_default_recent_filters_and_case_insensitive_search() {
+        use okm_core::translation::{TranslationEntry, TranslationStatus};
+        let mk = |orig: &str, tr: &str, ctx: &str, st: TranslationStatus, warn: Option<&str>, ts: u64| {
+            TranslationEntry {
+                original: orig.into(),
+                translated: tr.into(),
+                context: ctx.into(),
+                status: st,
+                locked: false,
+                warning: warn.map(str::to_string),
+                updated_at: ts,
+            }
+        };
+        let entries = vec![
+            mk("Alpha Sword", "阿尔法之剑", "item", TranslationStatus::Reviewed, None, 10),
+            mk("Beta Potion", "", "item", TranslationStatus::Untranslated, None, 30),
+            mk("Gamma Shield", "伽马盾", "equip", TranslationStatus::Machine, Some("tag"), 20),
+            mk("ALPHA Bow", "阿尔法弓", "weapon", TranslationStatus::Machine, None, 20),
+            mk("こんにちは世界", "你好世界", "dialogue", TranslationStatus::Reviewed, None, 5),
+        ];
+
+        // Default order single-pass pagination
+        let (tot, p1) = paginate_project_entries(&entries, "", "all", 1, 2, None);
+        assert_eq!(tot, 5);
+        assert_eq!(p1.len(), 2);
+        assert_eq!(p1[0].original, "Beta Potion");
+        assert_eq!(p1[1].original, "Gamma Shield");
+
+        // Offset past end returns empty slice with exact total count
+        let (tot_oob, p_oob) = paginate_project_entries(&entries, "", "all", 99, 10, None);
+        assert_eq!((tot_oob, p_oob.len()), (5, 0));
+
+        // Case-insensitive ASCII + CJK search
+        let (tot_a, p_a) = paginate_project_entries(&entries, "  alpha ", "all", 0, 10, None);
+        assert_eq!(tot_a, 2);
+        assert_eq!(p_a[0].original, "Alpha Sword");
+        assert_eq!(p_a[1].original, "ALPHA Bow");
+
+        let (tot_jp, p_jp) = paginate_project_entries(&entries, "こんにちは", "all", 0, 10, None);
+        assert_eq!(tot_jp, 1);
+        assert_eq!(p_jp[0].translated, "你好世界");
+
+        // Status filters
+        let (tot_m, p_m) = paginate_project_entries(&entries, "", "machine", 0, 10, None);
+        assert_eq!(tot_m, 2);
+        assert_eq!(p_m[0].original, "Gamma Shield");
+        assert_eq!(p_m[1].original, "ALPHA Bow");
+        let (tot_w, p_w) = paginate_project_entries(&entries, "", "warning", 0, 10, None);
+        assert_eq!((tot_w, p_w[0].original.as_str()), (1, "Gamma Shield"));
+
+        // Recent sort order: descending updated_at with stable original order on ties
+        let (tot_r, p_r) = paginate_project_entries(&entries, "", "all", 0, 3, Some("recent"));
+        assert_eq!(tot_r, 5);
+        assert_eq!(
+            p_r.iter().map(|e| e.original.as_str()).collect::<Vec<_>>(),
+            vec!["Beta Potion", "Gamma Shield", "ALPHA Bow"]
         );
     }
 }
