@@ -16,7 +16,7 @@ pub struct UpdaterRuntime {
     cancel: Arc<AtomicBool>,
     downloading: Arc<AtomicBool>,
     applying: Arc<AtomicBool>,
-    startup_confirmed: AtomicBool,
+    startup_confirmed: Mutex<bool>,
     staged: Mutex<Option<StagedUpdateInfo>>,
 }
 
@@ -30,20 +30,33 @@ impl UpdaterRuntime {
             cancel: Arc::new(AtomicBool::new(false)),
             downloading: Arc::new(AtomicBool::new(false)),
             applying: Arc::new(AtomicBool::new(false)),
-            startup_confirmed: AtomicBool::new(false),
+            startup_confirmed: Mutex::new(false),
             staged: Mutex::new(None),
         }
     }
 
-    pub fn confirm_startup(&self) -> Result<bool, String> {
-        if self.startup_confirmed.load(Ordering::Acquire) {
+    fn confirm_startup_in(
+        dir: &Path,
+        current_version: &str,
+        startup_confirmed: &Mutex<bool>,
+    ) -> Result<bool, String> {
+        let mut confirmed_guard = match startup_confirmed.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if *confirmed_guard {
             return Ok(false);
         }
-        let dir = install_dir();
-        match try_confirm_update_startup(&dir, env!("CARGO_PKG_VERSION")) {
+        match try_confirm_update_startup(dir, current_version) {
             Ok(confirmed) => {
-                cleanup_stale_update_artifacts(&dir);
-                self.startup_confirmed.store(true, Ordering::Release);
+                // When `confirmed == true`, this launch just wrote `$confirmFile` for the
+                // still-running `apply_update.ps1` poller. Defer removing `stage_dir` and any
+                // leftover `$confirmFile` until a subsequent launch (`confirmed == false`) so
+                // PowerShell never observes a missing ack file and triggers a false rollback.
+                if !confirmed {
+                    cleanup_stale_update_artifacts(dir);
+                }
+                *confirmed_guard = true;
                 Ok(confirmed)
             }
             Err(e) => {
@@ -55,6 +68,11 @@ impl UpdaterRuntime {
                 Err(e.to_string())
             }
         }
+    }
+
+    pub fn confirm_startup(&self) -> Result<bool, String> {
+        let dir = install_dir();
+        Self::confirm_startup_in(&dir, env!("CARGO_PKG_VERSION"), &self.startup_confirmed)
     }
 
     pub fn get_settings(&self) -> Result<UpdateSettings, String> {
@@ -190,5 +208,67 @@ impl UpdaterRuntime {
             std::process::exit(0);
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use okm_core::updater::UpdateTaskState;
+
+    #[test]
+    fn confirm_startup_preserves_ack_on_update_launch_and_cleans_stage_on_next_launch() {
+        let root = std::env::temp_dir().join(format!(
+            "okm_upd_rt_confirm_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let backup = root.join(".okm_update_backup_11223344");
+        let stage = root.join(".okm_update_stage_0.4.0_1122");
+        let extracted = stage.join("extracted");
+        let ack = root.join("data").join("update_confirmed_id42.txt");
+        let state_path = root.join("data").join("update_state.json");
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::create_dir_all(&extracted).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::write(backup.join("prev.txt"), b"old").unwrap();
+        std::fs::write(stage.join("apply_update.ps1"), b"# running script").unwrap();
+        let initial_state = UpdateTaskState {
+            update_id: "id42".into(),
+            version: "0.4.0".into(),
+            stage: "launching".into(),
+            backup_dir: backup.display().to_string(),
+            stage_dir: stage.display().to_string(),
+            confirm_file: ack.display().to_string(),
+            updated_at: "1".into(),
+        };
+        std::fs::write(&state_path, serde_json::to_vec_pretty(&initial_state).unwrap()).unwrap();
+
+        // First launch (the freshly updated process): confirms startup, removes backup & extracted,
+        // but MUST keep confirm_file and stage_dir intact for the polling apply_update.ps1 script.
+        let first_flag = Mutex::new(false);
+        assert!(UpdaterRuntime::confirm_startup_in(&root, "0.4.0", &first_flag).unwrap());
+        let after_state: UpdateTaskState =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(after_state.stage, "confirmed");
+        assert!(!backup.exists());
+        assert!(!extracted.exists());
+        assert!(ack.is_file(), "confirm_file must survive initial confirm so PS sees it");
+        assert!(stage.join("apply_update.ps1").is_file(), "stage_dir must survive initial confirm");
+
+        // Repeated call in same process is a no-op and still leaves confirm_file intact.
+        assert!(!UpdaterRuntime::confirm_startup_in(&root, "0.4.0", &first_flag).unwrap());
+        assert!(ack.is_file());
+
+        // Subsequent launch (fresh process): state is already confirmed, so stale stage_dir & ack are cleaned.
+        let next_flag = Mutex::new(false);
+        assert!(!UpdaterRuntime::confirm_startup_in(&root, "0.4.0", &next_flag).unwrap());
+        assert!(!stage.exists(), "stage_dir should be cleaned on subsequent startup");
+        assert!(!ack.exists(), "leftover confirm_file should be cleaned on subsequent startup");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

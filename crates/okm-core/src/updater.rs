@@ -219,15 +219,20 @@ pub fn try_confirm_update_startup(
     let matches_env = env_id
         .as_deref()
         .is_some_and(|id| state.as_ref().is_some_and(|s| s.update_id == id && is_pending(s)));
-    let matches_pending_version = state.as_ref().is_some_and(|s| {
-        is_pending(s) && compare_versions(current_version, &s.version) == Ordering::Equal
-    });
+    let matches_pending_version = env_id.is_none()
+        && state.as_ref().is_some_and(|s| {
+            is_pending(s) && compare_versions(current_version, &s.version) == Ordering::Equal
+        });
 
     if !matches_env && !matches_pending_version {
         if let Some(st) = state.as_ref() {
-            if st.stage == "confirmed"
-                || st.stage == "rollback_complete"
-                || st.stage == "rollback_incomplete"
+            let same_or_no_env = env_id
+                .as_deref()
+                .is_none_or(|id| st.update_id == id);
+            if same_or_no_env
+                && (st.stage == "confirmed"
+                    || st.stage == "rollback_complete"
+                    || st.stage == "rollback_incomplete")
             {
                 return Ok(false);
             }
@@ -1072,16 +1077,25 @@ function Write-UpdateState([string]$stage) {
   }
 }
 
-function Test-UpdateConfirmed([string]$confirmFile, [string]$expectedId) {
-  if (-not $confirmFile -or -not $expectedId) { return $false }
-  if (-not [System.IO.File]::Exists($confirmFile)) { return $false }
-  try {
-    $txt = [System.IO.File]::ReadAllText($confirmFile, (New-Object System.Text.UTF8Encoding($false)))
-    $val = $txt.TrimStart([char]0xFEFF).Trim()
-    return ($val -eq $expectedId)
-  } catch {
-    return $false
+function Test-UpdateConfirmed([string]$confirmFile, [string]$expectedId, [string]$stateFile) {
+  if (-not $expectedId) { return $false }
+  if ($confirmFile -and [System.IO.File]::Exists($confirmFile)) {
+    try {
+      $txt = [System.IO.File]::ReadAllText($confirmFile, (New-Object System.Text.UTF8Encoding($false)))
+      $val = $txt.TrimStart([char]0xFEFF).Trim()
+      if ($val -eq $expectedId) { return $true }
+    } catch {}
   }
+  if ($stateFile -and [System.IO.File]::Exists($stateFile)) {
+    try {
+      $raw = [System.IO.File]::ReadAllText($stateFile, (New-Object System.Text.UTF8Encoding($false)))
+      $st = $raw.TrimStart([char]0xFEFF) | ConvertFrom-Json
+      if ([string]$st.updateId -eq $expectedId -and [string]$st.stage -eq 'confirmed') {
+        return $true
+      }
+    } catch {}
+  }
+  return $false
 }
 
 try {
@@ -1216,15 +1230,16 @@ try {
     throw "Failed to start new version process: Process.Start returned null"
   }
 
+  $stateFile = [string]$m.stateFile
   $confirmed = $false
   $confirmDeadline = (Get-Date).AddMilliseconds($confirmTimeoutMs)
   while ($true) {
-    if (Test-UpdateConfirmed $confirmFile $updateId) {
+    if (Test-UpdateConfirmed $confirmFile $updateId $stateFile) {
       $confirmed = $true
       break
     }
     if ($newProc.HasExited) {
-      if (Test-UpdateConfirmed $confirmFile $updateId) {
+      if (Test-UpdateConfirmed $confirmFile $updateId $stateFile) {
         $confirmed = $true
         break
       }
@@ -2238,5 +2253,92 @@ mod tests {
         assert!(!backup.exists());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_updater_confirm_followed_by_quick_exit_does_not_rollback() {
+        use std::time::{Duration, Instant};
+
+        let sys_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+        let whoami = sys_root.join("System32").join("whoami.exe");
+        let ps_exe = resolve_windows_powershell();
+        assert!(whoami.is_file() && ps_exe.is_file());
+
+        let install_dir = std::env::temp_dir().join(format!("okm_upd_e2e_quickexit_{}", Uuid::new_v4().simple()));
+        let stage_dir = install_dir.join(".okm_update_stage_0.4.0_qe");
+        let extracted_dir = stage_dir.join("extracted");
+        let payload_dir = extracted_dir.join("pkg");
+        fs::create_dir_all(install_dir.join("data")).unwrap();
+        fs::create_dir_all(&payload_dir).unwrap();
+
+        fs::copy(&whoami, install_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(install_dir.join("README.md"), b"old").unwrap();
+
+        fs::copy(&ps_exe, payload_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(payload_dir.join("README.md"), b"new-quick").unwrap();
+        fs::write(payload_dir.join("added_new.txt"), b"keep-me").unwrap();
+
+        let staged = StagedUpdateInfo {
+            version: "0.4.0".into(),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            payload_dir: payload_dir.to_string_lossy().into_owned(),
+            sha256: "0".repeat(64),
+            file_count: 3,
+        };
+
+        // New process exits quickly (~400ms) right after startup confirmation is persisted.
+        prepare_and_spawn_updater_with_options(
+            &staged,
+            &install_dir,
+            999_999_999,
+            2,
+            50,
+            6000,
+            true,
+            Some("-NoLogo -NoProfile -NonInteractive -Command \"Start-Sleep -Milliseconds 400\""),
+        )
+        .unwrap();
+
+        let log_path = install_dir.join("logs").join("okm-update.log");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut confirmed_once = false;
+        while Instant::now() < deadline {
+            if let Some(st) = read_update_state_in(&install_dir) {
+                if st.stage == "launching" {
+                    assert!(try_confirm_update_startup(&install_dir, "0.4.0").unwrap());
+                    // Confirm file must still exist right after try_confirm_update_startup so PS can read it.
+                    assert!(Path::new(&st.confirm_file).is_file());
+                    confirmed_once = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(confirmed_once, "updater never reached launching state");
+
+        let mut succeeded = false;
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&log_path) {
+                if text.contains("confirmed and applied successfully") {
+                    succeeded = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let log_contents = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(succeeded, "expected clean confirmation despite quick exit:\n{log_contents}");
+        assert!(!log_contents.contains("Update FAILED"), "must not roll back after confirm:\n{log_contents}");
+        assert_eq!(fs::read_to_string(install_dir.join("README.md")).unwrap(), "new-quick");
+        assert_eq!(fs::read_to_string(install_dir.join("added_new.txt")).unwrap(), "keep-me");
+        assert!(!install_dir.join("data").join("update_last_error.json").exists());
+        assert_eq!(read_update_state_in(&install_dir).unwrap().stage, "confirmed");
+
+        // Next app launch cleans up remaining stage_dir cleanly.
+        cleanup_stale_update_artifacts(&install_dir);
+        assert!(!stage_dir.exists());
+
+        let _ = fs::remove_dir_all(&install_dir);
     }
 }
