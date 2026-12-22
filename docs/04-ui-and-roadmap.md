@@ -1,6 +1,6 @@
 # 前端界面架构与开发路线
 
-> **文档状态**：已同步至 `v0.3.1` 实际实现。
+> **文档状态**：已同步至 `v0.3.2` 实际实现。
 
 ---
 
@@ -12,7 +12,7 @@
   - 完整支持 **简体中文（`zh-CN`）/ English（`en`）/ 日本語（`ja`）** 三语切换，覆盖设置、游戏库、翻译工作台及全部修改会话标签页。
 
 ### 五大核心视图
-1. **游戏库（`LibraryView`）**：添加/拖拽 `.exe`、自动探测引擎与架构（x86/x64）、卡片行内及配置抽屉双入口重命名游戏（同步关联翻译工程名称）、损坏配置恢复提示、配置启动/注入模式（`oep` / `proxy` / `pid` / `wait_external`）、绑定外部词表与启动翻译模式（玩原文 / 本地译文 / 本地 + 实时 AI）。
+1. **游戏库（`LibraryView`）**：添加/拖拽 `.exe`、自动探测引擎与架构（x86/x64）、四层降级自动封面获取（DLsite/Steam/本地标题图含 RPGMVP/RGSSAD/RPA/ASAR/VNDB/EXE 图标）与重磨砂毛玻璃多列定宽卡片（390–480px）、封面选择弹窗（含可选同步官方标题）、文件缺失警示与一键重新定位、单游戏专注模式、重命名（同步关联翻译工程名称）、损坏配置恢复提示、配置启动/注入模式（`oep` / `proxy` / `pid` / `wait_external`）、绑定外部词表与启动翻译模式。
 2. **修改工作台（`SessionView`）**：
    - 支持多会话切换，每个标签页以 `sessionId` 为基准通过 `:key` 绑定独立实例与 `SessionMeta`，防止切换会话或游戏时状态串线。
    - 按后端上报的 `capabilities` 动态展示标签页：概览与战斗（`OverviewBattleTab`）、背包（`InventoryTab`）、角色（`ActorsTab`）、开关与变量（`SwitchesVarsTab`，支持每页 50/100/200 条分页与筛选）、事件（`MapEventsTab` / `CommonEventsTab`）、数据检查器（`DataInspectorTab`）、WOLF 数据库（`WolfDbTab`）与锁定规则（`LocksTab`，支持预设保存/加载）。
