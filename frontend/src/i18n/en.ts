@@ -465,6 +465,7 @@ export default {
     updateDownloading: "Downloading update...",
     updateCancel: "Cancel Download",
     updateRestartApply: "Restart & Apply Update",
+    updateRestarting: "Restarting to apply update...",
     updateOpenReleases: "Open Releases Page",
     updateCloseGameFirst: "An active game session is still attached. Close or disconnect the game before restarting to update.",
     updateLastErrorTitle: "Last update to v{version} failed and was rolled back automatically",

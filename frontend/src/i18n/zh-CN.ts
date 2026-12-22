@@ -465,6 +465,7 @@ export default {
     updateDownloading: "正在下载更新包...",
     updateCancel: "取消下载",
     updateRestartApply: "重启并应用更新",
+    updateRestarting: "正在重启并应用更新...",
     updateOpenReleases: "打开 Releases 页面",
     updateCloseGameFirst: "检测到当前有已挂载的游戏会话，请先关闭或断开游戏后再重启更新（防止 DLL 被占用）。",
     updateLastErrorTitle: "上次更新到 v{version} 失败，已自动回滚到原版本",

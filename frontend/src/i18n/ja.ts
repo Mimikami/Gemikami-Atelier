@@ -465,6 +465,7 @@ export default {
     updateDownloading: "更新パッケージをダウンロード中...",
     updateCancel: "キャンセル",
     updateRestartApply: "再起動して更新を適用",
+    updateRestarting: "再起動して更新を適用中...",
     updateOpenReleases: "Releases ページを開く",
     updateCloseGameFirst: "接続中のゲームセッションがあります。DLL ロックを防ぐため先にゲームを終了・切断してください。",
     updateLastErrorTitle: "前回の v{version} 更新は失敗し、自動的にロールバックしました",

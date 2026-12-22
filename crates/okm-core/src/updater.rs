@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use uuid::Uuid;
 
@@ -752,56 +752,137 @@ where
 }
 
 const APPLY_UPDATE_PS1: &str = r#"$ErrorActionPreference = 'Stop'
-$manifestPath = Join-Path $PSScriptRoot 'update_manifest.json'
-$m = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$logFile = Join-Path $PSScriptRoot 'updater-bootstrap.log'
+$m = $null
+$backedUp = New-Object 'System.Collections.Generic.List[string]'
+$createdNew = New-Object 'System.Collections.Generic.List[string]'
+$exePath = $null
 
 function Write-UpdateLog([string]$msg) {
   try {
-    $dir = Split-Path -Parent $m.logFile
-    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $dir = [System.IO.Path]::GetDirectoryName($logFile)
+    if ($dir -and -not [System.IO.Directory]::Exists($dir)) {
+      [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+    }
     $ts = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm:ss.fffZ')
-    Add-Content -LiteralPath $m.logFile -Value "[$ts] $msg" -Encoding UTF8
+    [System.IO.File]::AppendAllText(
+      $logFile,
+      "[$ts] $msg`r`n",
+      (New-Object System.Text.UTF8Encoding($false))
+    )
   } catch {}
 }
 
-$deadline = (Get-Date).AddSeconds(30)
-while ((Get-Date) -lt $deadline) {
-  $proc = Get-Process -Id ([int]$m.parentPid) -ErrorAction SilentlyContinue
-  if (-not $proc) { break }
-  Start-Sleep -Milliseconds 250
+function Clear-ReadOnly([string]$path) {
+  try {
+    if ([System.IO.File]::Exists($path)) {
+      $attrs = [System.IO.File]::GetAttributes($path)
+      if ($attrs -band [System.IO.FileAttributes]::ReadOnly) {
+        [System.IO.File]::SetAttributes($path, ($attrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+      }
+    }
+  } catch {}
 }
 
-$protected = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-foreach ($d in $m.protectedDirs) { [void]$protected.Add([string]$d) }
+function Copy-FileForce([string]$src, [string]$dst) {
+  $parent = [System.IO.Path]::GetDirectoryName($dst)
+  if ($parent -and -not [System.IO.Directory]::Exists($parent)) {
+    [System.IO.Directory]::CreateDirectory($parent) | Out-Null
+  }
+  Clear-ReadOnly $dst
+  [System.IO.File]::Copy($src, $dst, $true)
+}
 
-$backedUp = New-Object 'System.Collections.Generic.List[string]'
-$createdNew = New-Object 'System.Collections.Generic.List[string]'
-$exePath = Join-Path $m.installDir $m.exeName
+function Delete-FileForce([string]$path) {
+  if ([System.IO.File]::Exists($path)) {
+    Clear-ReadOnly $path
+    [System.IO.File]::Delete($path)
+  }
+}
+
+function Remove-DirForce([string]$dir) {
+  if (-not $dir -or -not [System.IO.Directory]::Exists($dir)) { return }
+  try {
+    foreach ($f in [System.IO.Directory]::GetFiles($dir, '*', [System.IO.SearchOption]::AllDirectories)) {
+      Clear-ReadOnly $f
+    }
+    [System.IO.Directory]::Delete($dir, $true)
+  } catch {}
+}
 
 try {
-  Write-UpdateLog "Applying update v$($m.version) from $($m.payloadDir) to $($m.installDir)"
-  New-Item -ItemType Directory -Force -Path $m.backupDir | Out-Null
+  Write-UpdateLog "Updater script started (PID=$PID, scriptRoot=$PSScriptRoot)"
+  $manifestPath = Join-Path $PSScriptRoot 'update_manifest.json'
+  if (-not [System.IO.File]::Exists($manifestPath)) {
+    throw "Manifest file not found: $manifestPath"
+  }
+  $rawManifest = [System.IO.File]::ReadAllText($manifestPath, (New-Object System.Text.UTF8Encoding($false)))
+  $m = $rawManifest.TrimStart([char]0xFEFF) | ConvertFrom-Json
+  if ($m.logFile) {
+    $logFile = [string]$m.logFile
+  }
 
-  $payloadRoot = [System.IO.Path]::GetFullPath($m.payloadDir).TrimEnd('\', '/')
-  $files = Get-ChildItem -LiteralPath $payloadRoot -Recurse -File
-  foreach ($f in $files) {
-    $rel = $f.FullName.Substring($payloadRoot.Length).TrimStart('\', '/')
+  $parentPid = [int]$m.parentPid
+  $exePath = Join-Path ([string]$m.installDir) ([string]$m.exeName)
+  $copyRetries = 15
+  if ($null -ne $m.PSObject.Properties['copyRetries'] -and [int]$m.copyRetries -gt 0) {
+    $copyRetries = [int]$m.copyRetries
+  }
+  $copyRetryDelayMs = 400
+  if ($null -ne $m.PSObject.Properties['copyRetryDelayMs'] -and [int]$m.copyRetryDelayMs -ge 0) {
+    $copyRetryDelayMs = [int]$m.copyRetryDelayMs
+  }
+
+  Write-UpdateLog "Waiting for parent PID=$parentPid to exit..."
+  $deadline = (Get-Date).AddSeconds(30)
+  $parentExited = $false
+  while ((Get-Date) -lt $deadline) {
+    $proc = $null
+    try {
+      $proc = [System.Diagnostics.Process]::GetProcessById($parentPid)
+      if ($proc.HasExited) {
+        $parentExited = $true
+        break
+      }
+    } catch {
+      $parentExited = $true
+      break
+    } finally {
+      if ($null -ne $proc) { $proc.Dispose() }
+    }
+    Start-Sleep -Milliseconds 250
+  }
+  if ($parentExited) {
+    Write-UpdateLog "Parent PID=$parentPid exited; waiting 300ms for file handles to release."
+    Start-Sleep -Milliseconds 300
+  } else {
+    Write-UpdateLog "Timed out waiting for parent PID=$parentPid; proceeding with retry loop."
+  }
+
+  $protected = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($d in $m.protectedDirs) { [void]$protected.Add([string]$d) }
+
+  Write-UpdateLog "Applying update v$($m.version) from $($m.payloadDir) to $($m.installDir)"
+  if (-not [System.IO.Directory]::Exists([string]$m.backupDir)) {
+    [System.IO.Directory]::CreateDirectory([string]$m.backupDir) | Out-Null
+  }
+
+  $payloadRoot = [System.IO.Path]::GetFullPath([string]$m.payloadDir).TrimEnd('\', '/')
+  if (-not [System.IO.Directory]::Exists($payloadRoot)) {
+    throw "Payload directory not found: $payloadRoot"
+  }
+  $files = [System.IO.Directory]::GetFiles($payloadRoot, '*', [System.IO.SearchOption]::AllDirectories)
+  [Array]::Sort($files, [System.StringComparer]::OrdinalIgnoreCase)
+
+  foreach ($srcFile in $files) {
+    $rel = $srcFile.Substring($payloadRoot.Length).TrimStart('\', '/')
     $top = ($rel -split '[\\/]', 2)[0]
     if ($protected.Contains($top)) { continue }
 
-    $dst = Join-Path $m.installDir $rel
-    $dstParent = Split-Path -Parent $dst
-    if (-not (Test-Path -LiteralPath $dstParent)) {
-      New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
-    }
-
-    if (Test-Path -LiteralPath $dst) {
-      $bak = Join-Path $m.backupDir $rel
-      $bakParent = Split-Path -Parent $bak
-      if (-not (Test-Path -LiteralPath $bakParent)) {
-        New-Item -ItemType Directory -Force -Path $bakParent | Out-Null
-      }
-      Copy-Item -LiteralPath $dst -Destination $bak -Force
+    $dst = Join-Path ([string]$m.installDir) $rel
+    if ([System.IO.File]::Exists($dst)) {
+      $bak = Join-Path ([string]$m.backupDir) $rel
+      Copy-FileForce $dst $bak
       $backedUp.Add($rel)
     } else {
       $createdNew.Add($rel)
@@ -809,14 +890,16 @@ try {
 
     $copied = $false
     $lastErr = $null
-    for ($try = 1; $try -le 10; $try++) {
+    for ($try = 1; $try -le $copyRetries; $try++) {
       try {
-        Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+        Copy-FileForce $srcFile $dst
         $copied = $true
         break
       } catch {
         $lastErr = $_
-        Start-Sleep -Milliseconds 500
+        if ($try -lt $copyRetries -and $copyRetryDelayMs -gt 0) {
+          Start-Sleep -Milliseconds $copyRetryDelayMs
+        }
       }
     }
     if (-not $copied) {
@@ -824,56 +907,79 @@ try {
     }
   }
 
-  if (Test-Path -LiteralPath $m.errorFile) {
-    Remove-Item -LiteralPath $m.errorFile -Force -ErrorAction SilentlyContinue
+  if ($m.errorFile) {
+    try { Delete-FileForce ([string]$m.errorFile) } catch {}
   }
-  if (Test-Path -LiteralPath $m.backupDir) {
-    Remove-Item -LiteralPath $m.backupDir -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-DirForce ([string]$m.backupDir)
+  if ($m.stageDir) {
+    Remove-DirForce (Join-Path ([string]$m.stageDir) 'extracted')
   }
   Write-UpdateLog "Update v$($m.version) applied successfully."
-  Start-Process -FilePath $exePath -WorkingDirectory $m.installDir
+  Start-Process -FilePath $exePath -WorkingDirectory ([string]$m.installDir) -WindowStyle Normal
   exit 0
 } catch {
   $errMsg = $_.Exception.Message
   Write-UpdateLog "Update FAILED: $errMsg; rolling back..."
-  foreach ($rel in $backedUp) {
+  if ($null -ne $m) {
+    foreach ($rel in $backedUp) {
+      try {
+        $bak = Join-Path ([string]$m.backupDir) $rel
+        $dst = Join-Path ([string]$m.installDir) $rel
+        if ([System.IO.File]::Exists($bak)) {
+          Copy-FileForce $bak $dst
+        }
+      } catch {}
+    }
+    foreach ($rel in $createdNew) {
+      try {
+        $dst = Join-Path ([string]$m.installDir) $rel
+        Delete-FileForce $dst
+      } catch {}
+    }
     try {
-      $bak = Join-Path $m.backupDir $rel
-      $dst = Join-Path $m.installDir $rel
-      if (Test-Path -LiteralPath $bak) {
-        Copy-Item -LiteralPath $bak -Destination $dst -Force
+      $errFile = [string]$m.errorFile
+      $errDir = [System.IO.Path]::GetDirectoryName($errFile)
+      if ($errDir -and -not [System.IO.Directory]::Exists($errDir)) {
+        [System.IO.Directory]::CreateDirectory($errDir) | Out-Null
       }
+      $obj = @{
+        timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        version   = [string]$m.version
+        error     = [string]$errMsg
+      } | ConvertTo-Json
+      [System.IO.File]::WriteAllText($errFile, $obj, (New-Object System.Text.UTF8Encoding($false)))
     } catch {}
+    if ($exePath -and [System.IO.File]::Exists($exePath)) {
+      try {
+        Start-Process -FilePath $exePath -WorkingDirectory ([string]$m.installDir) -WindowStyle Normal
+      } catch {}
+    }
   }
-  foreach ($rel in $createdNew) {
-    try {
-      $dst = Join-Path $m.installDir $rel
-      if (Test-Path -LiteralPath $dst) {
-        Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
-      }
-    } catch {}
-  }
-  try {
-    $errDir = Split-Path -Parent $m.errorFile
-    if (-not (Test-Path -LiteralPath $errDir)) { New-Item -ItemType Directory -Force -Path $errDir | Out-Null }
-    $obj = @{
-      timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-      version   = [string]$m.version
-      error     = [string]$errMsg
-    } | ConvertTo-Json
-    [System.IO.File]::WriteAllText($m.errorFile, $obj, (New-Object System.Text.UTF8Encoding($false)))
-  } catch {}
-  try {
-    Start-Process -FilePath $exePath -WorkingDirectory $m.installDir
-  } catch {}
   exit 1
 }
 "#;
 
-pub fn prepare_and_spawn_updater(
+#[cfg(windows)]
+fn resolve_windows_powershell() -> PathBuf {
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        let candidate = PathBuf::from(root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+fn prepare_and_spawn_updater_with_retry(
     staged: &StagedUpdateInfo,
     target_install_dir: &Path,
     current_pid: u32,
+    copy_retries: u32,
+    copy_retry_delay_ms: u64,
 ) -> Result<(), CoreError> {
     let stage_dir = PathBuf::from(&staged.stage_dir);
     let payload_dir = PathBuf::from(&staged.payload_dir);
@@ -897,6 +1003,8 @@ pub fn prepare_and_spawn_updater(
         "logFile": target_install_dir.join("logs").join("okm-update.log").to_string_lossy(),
         "errorFile": target_install_dir.join("data").join("update_last_error.json").to_string_lossy(),
         "protectedDirs": PROTECTED_USER_DIRS,
+        "copyRetries": copy_retries,
+        "copyRetryDelayMs": copy_retry_delay_ms,
     });
     fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
 
@@ -909,30 +1017,44 @@ pub fn prepare_and_spawn_updater(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // NOTE: Do NOT combine DETACHED_PROCESS with CREATE_NO_WINDOW; DETACHED_PROCESS
+        // overrides CREATE_NO_WINDOW and causes Windows PowerShell 5.1 to exit silently
+        // without running the script when no console is attached.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        Command::new("powershell.exe")
+        Command::new(resolve_windows_powershell())
             .args([
+                "-NoLogo",
                 "-NoProfile",
+                "-NonInteractive",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-WindowStyle",
-                "Hidden",
                 "-File",
             ])
             .arg(&script_path)
-            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS)
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()?;
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = (manifest_path, script_path);
+        let _ = (manifest_path, script_path, copy_retries, copy_retry_delay_ms);
         Err(CoreError::InvalidConfig(
             "self-updater is only supported on Windows".into(),
         ))
     }
+}
+
+pub fn prepare_and_spawn_updater(
+    staged: &StagedUpdateInfo,
+    target_install_dir: &Path,
+    current_pid: u32,
+) -> Result<(), CoreError> {
+    prepare_and_spawn_updater_with_retry(staged, target_install_dir, current_pid, 15, 400)
 }
 
 #[cfg(test)]
@@ -1120,5 +1242,159 @@ mod tests {
         assert_eq!(loaded.proxy_url, "http://127.0.0.1:7890");
         assert_eq!(loaded.mirror_prefix, "https://gh-proxy.com/");
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_updater_replaces_files_preserves_data_and_relaunches() {
+        use std::os::windows::process::CommandExt;
+        use std::time::{Duration, Instant};
+
+        let sys_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+        let whoami = sys_root.join("System32").join("whoami.exe");
+        let hostname = sys_root.join("System32").join("hostname.exe");
+        assert!(whoami.is_file() && hostname.is_file());
+        let expected_exe_bytes = fs::read(&hostname).unwrap();
+
+        let install_dir = std::env::temp_dir().join(format!("okm_upd_e2e_ok_{}", Uuid::new_v4().simple()));
+        let stage_dir = install_dir.join(".okm_update_stage_0.3.2_test");
+        let extracted_dir = stage_dir.join("extracted");
+        let payload_dir = extracted_dir.join("Gemikami-Atelier-v0.3.2-windows-x64");
+        fs::create_dir_all(install_dir.join("data")).unwrap();
+        fs::create_dir_all(payload_dir.join("sub")).unwrap();
+
+        fs::copy(&whoami, install_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(install_dir.join("README.md"), b"old-v1").unwrap();
+        fs::write(install_dir.join("data").join("library.json"), b"keep-user-data").unwrap();
+
+        fs::copy(&hostname, payload_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(payload_dir.join("README.md"), b"new-v2").unwrap();
+        fs::write(payload_dir.join("sub").join("added.txt"), b"extra").unwrap();
+
+        let staged = StagedUpdateInfo {
+            version: "0.3.2".into(),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            payload_dir: payload_dir.to_string_lossy().into_owned(),
+            sha256: "0".repeat(64),
+            file_count: 3,
+        };
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut dummy_parent = Command::new(resolve_windows_powershell())
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Milliseconds 400"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        let parent_pid = dummy_parent.id();
+
+        prepare_and_spawn_updater(&staged, &install_dir, parent_pid).unwrap();
+
+        let log_path = install_dir.join("logs").join("okm-update.log");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut succeeded = false;
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&log_path) {
+                if text.contains("applied successfully") {
+                    succeeded = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let _ = dummy_parent.wait();
+
+        let log_contents = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(succeeded, "updater log did not report success:\n{log_contents}");
+        assert_eq!(fs::read_to_string(install_dir.join("README.md")).unwrap(), "new-v2");
+        assert_eq!(fs::read_to_string(install_dir.join("sub").join("added.txt")).unwrap(), "extra");
+        assert_eq!(fs::read(install_dir.join(APP_EXE_NAME)).unwrap(), expected_exe_bytes);
+        assert_eq!(
+            fs::read_to_string(install_dir.join("data").join("library.json")).unwrap(),
+            "keep-user-data"
+        );
+        assert!(!install_dir.join("data").join("update_last_error.json").exists());
+        assert!(!extracted_dir.exists());
+        let leftovers: Vec<_> = fs::read_dir(&install_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".okm_update_backup_"))
+            .collect();
+        assert!(leftovers.is_empty(), "backup dir should be cleaned up: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&install_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_updater_rolls_back_and_records_error_when_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+
+        let sys_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+        let whoami = sys_root.join("System32").join("whoami.exe");
+        assert!(whoami.is_file());
+
+        let install_dir = std::env::temp_dir().join(format!("okm_upd_e2e_rb_{}", Uuid::new_v4().simple()));
+        let stage_dir = install_dir.join(".okm_update_stage_0.3.2_rb");
+        let payload_dir = stage_dir.join("extracted").join("pkg");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::create_dir_all(&payload_dir).unwrap();
+
+        fs::copy(&whoami, install_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(install_dir.join("a_first.txt"), b"orig-a").unwrap();
+        fs::write(install_dir.join("z_locked.txt"), b"orig-locked").unwrap();
+
+        fs::copy(&whoami, payload_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(payload_dir.join("a_first.txt"), b"new-a").unwrap();
+        fs::write(payload_dir.join("new_only.txt"), b"should-be-removed").unwrap();
+        fs::write(payload_dir.join("z_locked.txt"), b"new-locked").unwrap();
+
+        let lock_handle = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(install_dir.join("z_locked.txt"))
+            .unwrap();
+
+        let staged = StagedUpdateInfo {
+            version: "0.3.2".into(),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            payload_dir: payload_dir.to_string_lossy().into_owned(),
+            sha256: "0".repeat(64),
+            file_count: 4,
+        };
+
+        prepare_and_spawn_updater_with_retry(&staged, &install_dir, 999_999_999, 2, 100).unwrap();
+
+        let log_path = install_dir.join("logs").join("okm-update.log");
+        let err_path = install_dir.join("data").join("update_last_error.json");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut failed_logged = false;
+        while Instant::now() < deadline {
+            if err_path.is_file() {
+                if let Ok(text) = fs::read_to_string(&log_path) {
+                    if text.contains("Update FAILED") {
+                        failed_logged = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        drop(lock_handle);
+
+        let log_contents = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(failed_logged, "expected rollback failure log:\n{log_contents}");
+        assert_eq!(fs::read_to_string(install_dir.join("a_first.txt")).unwrap(), "orig-a");
+        assert!(!install_dir.join("new_only.txt").exists());
+        let err_text = fs::read_to_string(&err_path).unwrap();
+        let parsed: LastUpdateError = serde_json::from_str(err_text.trim_start_matches('\u{feff}')).unwrap();
+        assert_eq!(parsed.version, "0.3.2");
+        assert!(!parsed.error.trim().is_empty());
+
+        let _ = fs::remove_dir_all(&install_dir);
     }
 }

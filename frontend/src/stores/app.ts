@@ -209,6 +209,7 @@ export const useAppStore = defineStore("app", () => {
   const updateError = ref<string | null>(null);
   const updateProgress = ref<UpdateProgressEvent | null>(null);
   const updateDownloading = ref(false);
+  const updateApplying = ref(false);
   const stagedUpdate = ref<StagedUpdateInfo | null>(null);
   const lastUpdateError = ref<LastUpdateError | null>(null);
   let updateListenerBound = false;
@@ -269,10 +270,13 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function applyUpdateNow() {
+    if (updateApplying.value) return;
+    updateApplying.value = true;
     updateError.value = null;
     try {
       await applyStagedUpdateAndRestart();
     } catch (err) {
+      updateApplying.value = false;
       updateError.value = err instanceof Error ? err.message : String(err);
     }
   }
@@ -1063,6 +1067,7 @@ export const useAppStore = defineStore("app", () => {
     updateError,
     updateProgress,
     updateDownloading,
+    updateApplying,
     stagedUpdate,
     lastUpdateError,
     saveUpdateSettingsAction,

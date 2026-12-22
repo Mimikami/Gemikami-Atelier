@@ -15,6 +15,7 @@ pub struct UpdaterRuntime {
     settings: Mutex<UpdateSettings>,
     cancel: Arc<AtomicBool>,
     downloading: Arc<AtomicBool>,
+    applying: Arc<AtomicBool>,
     staged: Mutex<Option<StagedUpdateInfo>>,
 }
 
@@ -28,6 +29,7 @@ impl UpdaterRuntime {
             settings: Mutex::new(settings),
             cancel: Arc::new(AtomicBool::new(false)),
             downloading: Arc::new(AtomicBool::new(false)),
+            applying: Arc::new(AtomicBool::new(false)),
             staged: Mutex::new(None),
         }
     }
@@ -125,17 +127,34 @@ impl UpdaterRuntime {
         if unpacker_running {
             return Err("当前有解压任务正在运行，请等待解压完成后再更新".into());
         }
-        let staged = self
-            .staged
-            .lock()
-            .map_err(|e| e.to_string())?
-            .clone()
-            .ok_or_else(|| "尚未下载就绪的更新包，请先点击下载".to_string())?;
+        if self
+            .applying
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("正在重启并应用更新，请稍候...".into());
+        }
+        let staged = match self.staged.lock() {
+            Ok(g) => match g.clone() {
+                Some(s) => s,
+                None => {
+                    self.applying.store(false, Ordering::SeqCst);
+                    return Err("尚未下载就绪的更新包，请先点击下载".to_string());
+                }
+            },
+            Err(e) => {
+                self.applying.store(false, Ordering::SeqCst);
+                return Err(e.to_string());
+            }
+        };
         if !Path::new(&staged.payload_dir).join(APP_EXE_NAME).is_file() {
+            self.applying.store(false, Ordering::SeqCst);
             return Err("暂存更新包已失效，请重新下载".into());
         }
-        prepare_and_spawn_updater(&staged, &install_dir(), std::process::id())
-            .map_err(|e| e.to_string())?;
+        if let Err(e) = prepare_and_spawn_updater(&staged, &install_dir(), std::process::id()) {
+            self.applying.store(false, Ordering::SeqCst);
+            return Err(e.to_string());
+        }
         okm_core::logging::append_default_log(
             "info",
             "updater",
@@ -144,6 +163,8 @@ impl UpdaterRuntime {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
             app.exit(0);
+            std::thread::sleep(Duration::from_millis(3000));
+            std::process::exit(0);
         });
         Ok(())
     }

@@ -517,12 +517,12 @@ async function handleCopyRepo() {
           <button
             v-if="hasStagedForLatest"
             type="button"
-            :disabled="hasActiveSessions"
+            :disabled="hasActiveSessions || store.updateApplying"
             class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
             @click="store.applyUpdateNow()"
           >
-            <RotateCcw class="h-3.5 w-3.5" />
-            {{ t("settings.updateRestartApply") }}
+            <RotateCcw class="h-3.5 w-3.5" :class="{ 'animate-spin': store.updateApplying }" />
+            {{ store.updateApplying ? t("settings.updateRestarting") : t("settings.updateRestartApply") }}
           </button>
           <button
             v-else-if="store.updateDownloading"
