@@ -25,7 +25,7 @@ use crate::unpacker::zip_fast::{
 use crate::CoreError;
 use okm_protocol::{EngineId, PeArch};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -603,6 +603,59 @@ fn should_skip_game_exe(path: &Path) -> bool {
         || path_low.contains("\\_commonredist\\")
         || path_low.contains("\\__macosx\\")
         || path_low.contains("\\directx\\")
+}
+
+fn norm_file_key(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn scan_games_in_paths(paths: &[PathBuf]) -> Vec<DetectedGameCandidate> {
+    let mut results = Vec::new();
+    let mut checked = 0usize;
+    for p in paths {
+        if checked > 200 {
+            break;
+        }
+        let meta = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if is_symlink_or_reparse(&meta) || !meta.is_file() {
+            continue;
+        }
+        let is_exe = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false);
+        if !is_exe || should_skip_game_exe(p) {
+            continue;
+        }
+        checked += 1;
+        if let Ok(report) = detect_game(p) {
+            let recognized = report.engine_id != EngineId::Unknown;
+            results.push(DetectedGameCandidate {
+                exe_path: report.exe_path,
+                title: report.title_guess,
+                engine_id: report.engine_id,
+                engine_detail: report.engine_detail,
+                is_64_bit: report.arch == PeArch::X64,
+                arch: report.arch,
+                recognized,
+            });
+        }
+    }
+    results.sort_by(|a, b| {
+        (!a.recognized)
+            .cmp(&(!b.recognized))
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    results.truncate(20);
+    results
 }
 
 /// Scans an extracted output directory for game executables (depth <= 4),
@@ -1454,6 +1507,7 @@ where
     let mut current = vec![src.to_path_buf()];
     let mut layer_dict: Vec<String> = dict_passwords.to_vec();
     let mut seen_fingerprints: HashSet<(u64, String)> = HashSet::new();
+    let mut committed_final: HashMap<String, PathBuf> = HashMap::new();
     if let Some(fp) = file_fingerprint(src) {
         seen_fingerprints.insert(fp);
     }
@@ -1529,6 +1583,9 @@ where
 
             progressed = true;
             result.layers += one.layers;
+            for cp in &one.committed_paths {
+                committed_final.insert(norm_file_key(cp), cp.clone());
+            }
             layer_committed_files.extend(one.committed_paths);
             if !one.password_used.is_empty() {
                 if result.password_used.is_empty() {
@@ -1575,7 +1632,10 @@ where
                 _ => inner == src,
             };
             if !is_orig {
-                let _ = fs::remove_file(&inner);
+                let inner_key = norm_file_key(&inner);
+                if fs::remove_file(&inner).is_ok() {
+                    committed_final.remove(&inner_key);
+                }
             }
         }
 
@@ -1601,9 +1661,13 @@ where
     }
 
     result.elapsed_sec = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+    let final_paths: Vec<PathBuf> = committed_final
+        .into_values()
+        .filter(|p| p.is_file())
+        .collect();
     if result.inner_paused {
         result.ok = false;
-        result.files = count_files_recursive(&out_dir);
+        result.files = final_paths.len();
         let names: Vec<String> = result
             .pending_password_paths
             .iter()
@@ -1635,7 +1699,7 @@ where
                 ));
             }
         }
-        result.files = count_files_recursive(&out_dir);
+        result.files = final_paths.len();
         result.message = format!(
             "共 {} 层，解出 {} 个文件，耗时 {:.2}s{}",
             result.layers,
@@ -1647,11 +1711,11 @@ where
                 ""
             }
         );
-        result.detected_games = scan_games_in_dir(&out_dir);
+        result.detected_games = scan_games_in_paths(&final_paths);
     } else {
         result.ok = false;
-        result.files = count_files_recursive(&out_dir);
-        if created_out_dir && result.files == 0 {
+        result.files = final_paths.len();
+        if created_out_dir && count_files_recursive(&out_dir) == 0 {
             let _ = fs::remove_dir_all(&out_dir);
         }
     }

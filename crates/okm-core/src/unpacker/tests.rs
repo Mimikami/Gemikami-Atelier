@@ -1064,3 +1064,62 @@ fn seven_zip_tech_list_parser_handles_no_blank_lines_dirs_and_over_400_lines() {
     assert_eq!(items[60].path, "sub/file_59.txt");
     assert_eq!(items[60].size, 69);
 }
+
+#[test]
+fn audit_file_count_excludes_existing_files_in_shared_output() {
+    let td = TempDir::new("shared_output");
+    let src = td.path().join("notes.zip");
+    let dir = td.path().join("out");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("existing.txt"), b"preexisting").unwrap();
+    fs::write(&src, build_test_zip(&[("added.txt", b"new")], None, false)).unwrap();
+    let req = default_req(&src, Some(&dir));
+    let res = extract_universal(
+        &src,
+        &req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "audit",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(res.ok && dir.join("added.txt").is_file(), "{res:?}");
+    assert_eq!(res.files, 1, "included preexisting files in extraction count");
+}
+
+#[test]
+fn shared_output_excludes_old_exe_and_consumed_inner_archive() {
+    let td = TempDir::new("shared_exe_inner");
+    let dir = td.path().join("out");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("old_game.exe"), b"MZold").unwrap();
+
+    let inner = build_test_zip(&[("final.txt", b"payload")], None, false);
+    let outer = build_test_zip(&[("inner.zip", &inner)], None, false);
+    let src = td.path().join("outer.zip");
+    fs::write(&src, outer).unwrap();
+
+    let mut req = default_req(&src, Some(&dir));
+    req.recursive = true;
+    req.reuse_exact_out_dir = true;
+    let res = extract_universal(
+        &src,
+        &req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "shared_inner",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(res.ok);
+    assert_eq!(res.files, 1, "consumed inner archive and preexisting files must be excluded");
+    assert!(res.detected_games.is_empty(), "preexisting exe must not be attributed to this task");
+    assert!(dir.join("final.txt").is_file());
+    assert!(!dir.join("inner.zip").exists());
+}
