@@ -311,6 +311,11 @@ pub fn try_confirm_update_startup(
                 return Ok(false);
             }
 
+            if st.update_id.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(
+                    "update_state.json missing update_id for pending update".into(),
+                ));
+            }
             // Strictly verify running version against recorded target version before/alongside OKM_UPDATE_ID.
             if !versions_match(current_version, &st.version) {
                 return Err(CoreError::InvalidConfig(format!(
@@ -1509,6 +1514,9 @@ fn prepare_and_spawn_updater_with_options(
                 "-File",
             ])
             .arg(&script_path)
+            .env_remove("OKM_UPDATE_ID")
+            .env_remove("OKM_UPDATE_CONFIRM_FILE")
+            .env_remove("OKM_UPDATE_VERSION")
             .current_dir(std::env::temp_dir())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2657,5 +2665,144 @@ mod tests {
             assert_eq!(read_update_state_in(&root).unwrap().stage, "confirmed");
             let _ = fs::remove_dir_all(&root);
         }
+
+        // 6) Blank update_id in launching state must be rejected with Err and keep backup intact
+        {
+            let root = std::env::temp_dir().join(format!("okm_strict_empty_id_{}", Uuid::new_v4().simple()));
+            let backup = root.join(".okm_update_backup_55555555");
+            let ack = root.join("data/ack.txt");
+            fs::create_dir_all(&backup).unwrap();
+            fs::write(backup.join("old.txt"), b"old").unwrap();
+            write_update_state_in(
+                &root,
+                &UpdateTaskState {
+                    update_id: "   ".into(),
+                    version: "0.4.0".into(),
+                    stage: "launching".into(),
+                    backup_dir: backup.display().to_string(),
+                    stage_dir: String::new(),
+                    confirm_file: ack.display().to_string(),
+                    updated_at: "1".into(),
+                },
+            )
+            .unwrap();
+            run_child("corrupt", &root, "0.4.0", None, None, None);
+            assert!(!ack.exists());
+            assert!(backup.join("old.txt").is_file());
+            assert_eq!(read_update_state_in(&root).unwrap().stage, "launching");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_updater_rolls_back_when_new_binary_reports_wrong_version() {
+        use std::time::{Duration, Instant};
+
+        // Child path: invoked by apply_update.ps1 as `install_dir/gemikami-atelier.exe`
+        let exe_path = std::env::current_exe().unwrap();
+        let is_spawned_child = exe_path
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case(APP_EXE_NAME))
+            && std::env::var_os("OKM_UPDATE_VERSION").is_some();
+        if is_spawned_child {
+            let root = exe_path.parent().unwrap();
+            let env_ver = std::env::var("OKM_UPDATE_VERSION").unwrap_or_default();
+            let env_id = std::env::var("OKM_UPDATE_ID").unwrap_or_default();
+            let env_cf = std::env::var("OKM_UPDATE_CONFIRM_FILE").unwrap_or_default();
+            let res = try_confirm_update_startup(root, "0.3.2");
+            let marker = format!(
+                "ver={env_ver};id_nonempty={};cf_nonempty={};rejected={}",
+                !env_id.is_empty(),
+                !env_cf.is_empty(),
+                res.is_err()
+            );
+            let _ = fs::create_dir_all(root.join("data"));
+            let _ = fs::write(root.join("data").join("wrong_ver_checked.txt"), marker);
+            assert_eq!(env_ver, "0.4.0");
+            assert!(!env_id.is_empty());
+            assert!(!env_cf.is_empty());
+            assert!(res.is_err(), "wrong version must not confirm: {res:?}");
+            return;
+        }
+
+        let sys_root =
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+        let whoami = sys_root.join("System32").join("whoami.exe");
+        assert!(whoami.is_file());
+
+        let install_dir = std::env::temp_dir().join(format!(
+            "okm_upd_e2e_wrongver_{}",
+            Uuid::new_v4().simple()
+        ));
+        let stage_dir = install_dir.join(".okm_update_stage_0.4.0_wv");
+        let extracted_dir = stage_dir.join("extracted");
+        let payload_dir = extracted_dir.join("pkg");
+        fs::create_dir_all(install_dir.join("data")).unwrap();
+        fs::create_dir_all(&payload_dir).unwrap();
+
+        fs::copy(&whoami, install_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(install_dir.join("README.md"), b"old-v032").unwrap();
+
+        fs::copy(&exe_path, payload_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(payload_dir.join("README.md"), b"new-v040").unwrap();
+        fs::write(payload_dir.join("added_new.txt"), b"should-rollback").unwrap();
+
+        let staged = StagedUpdateInfo {
+            version: "0.4.0".into(),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            payload_dir: payload_dir.to_string_lossy().into_owned(),
+            sha256: "0".repeat(64),
+            file_count: 3,
+        };
+
+        prepare_and_spawn_updater_with_options(
+            &staged,
+            &install_dir,
+            999_999_999,
+            2,
+            50,
+            8000,
+            true,
+            Some("--exact updater::tests::apply_updater_rolls_back_when_new_binary_reports_wrong_version"),
+        )
+        .unwrap();
+
+        let err_file = install_dir.join("data").join("update_last_error.json");
+        let marker_file = install_dir.join("data").join("wrong_ver_checked.txt");
+        let log_path = install_dir.join("logs").join("okm-update.log");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut rolled_back = false;
+        while Instant::now() < deadline {
+            if let Some(st) = read_update_state_in(&install_dir) {
+                if st.stage == "rollback_complete" && err_file.is_file() {
+                    rolled_back = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let log_contents = fs::read_to_string(&log_path).unwrap_or_default();
+        let marker_contents = fs::read_to_string(&marker_file).unwrap_or_default();
+        assert!(
+            rolled_back,
+            "expected rollback_complete when child rejects wrong version.\nmarker={marker_contents}\nlog:\n{log_contents}"
+        );
+        assert_eq!(
+            marker_contents,
+            "ver=0.4.0;id_nonempty=true;cf_nonempty=true;rejected=true",
+            "child must observe OKM_UPDATE_VERSION=0.4.0 from apply_update.ps1 and reject confirmation"
+        );
+        assert_eq!(
+            fs::read_to_string(install_dir.join("README.md")).unwrap(),
+            "old-v032",
+            "rollback must restore old README.md"
+        );
+        assert!(
+            !install_dir.join("added_new.txt").exists(),
+            "rollback must remove newly added files"
+        );
+
+        let _ = fs::remove_dir_all(&install_dir);
     }
 }
