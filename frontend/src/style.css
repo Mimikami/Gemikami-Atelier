@@ -126,24 +126,30 @@ html.light .cover-placeholder {
     linear-gradient(135deg, #eae6fb 0%, #ddd7f7 55%, #f2effd 100%);
 }
 
+.library-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 390px), 480px));
+  gap: 1rem;
+}
+
 .cover-seam-fade {
-  background: linear-gradient(180deg, transparent 0%, rgba(11, 16, 34, 0.36) 100%);
+  background: linear-gradient(180deg, transparent 0%, rgba(11, 16, 34, 0.52) 100%);
 }
 
 html.light .cover-seam-fade {
-  background: linear-gradient(180deg, transparent 0%, rgba(248, 246, 255, 0.42) 100%);
+  background: linear-gradient(180deg, transparent 0%, rgba(248, 246, 255, 0.56) 100%);
 }
 
 .cover-glass-panel {
   background: linear-gradient(
     180deg,
-    rgba(11, 16, 34, 0.62) 0%,
-    rgba(11, 16, 34, 0.72) 28%,
-    rgba(11, 16, 34, 0.78) 100%
+    rgba(11, 16, 34, 0.76) 0%,
+    rgba(11, 16, 34, 0.85) 30%,
+    rgba(11, 16, 34, 0.91) 100%
   );
-  backdrop-filter: blur(14px) saturate(135%);
-  -webkit-backdrop-filter: blur(14px) saturate(135%);
-  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(22px) saturate(140%);
+  -webkit-backdrop-filter: blur(22px) saturate(140%);
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 .cover-glass-panel .cover-glass-title {
@@ -156,7 +162,7 @@ html.light .cover-seam-fade {
 }
 
 .cover-glass-panel .cover-glass-chip {
-  background-color: rgba(11, 16, 34, 0.58);
+  background-color: rgba(11, 16, 34, 0.72);
 }
 
 .cover-glass-panel .cover-glass-divider {
@@ -166,13 +172,13 @@ html.light .cover-seam-fade {
 html.light .cover-glass-panel {
   background: linear-gradient(
     180deg,
-    rgba(248, 246, 255, 0.66) 0%,
-    rgba(255, 255, 255, 0.75) 28%,
-    rgba(255, 255, 255, 0.82) 100%
+    rgba(248, 246, 255, 0.8) 0%,
+    rgba(255, 255, 255, 0.88) 30%,
+    rgba(255, 255, 255, 0.93) 100%
   );
-  backdrop-filter: blur(14px) saturate(130%);
-  -webkit-backdrop-filter: blur(14px) saturate(130%);
-  border-top: 1px solid rgba(255, 255, 255, 0.65);
+  backdrop-filter: blur(22px) saturate(135%);
+  -webkit-backdrop-filter: blur(22px) saturate(135%);
+  border-top: 1px solid rgba(255, 255, 255, 0.75);
 }
 
 html.light .cover-glass-panel .cover-glass-title {
@@ -185,7 +191,7 @@ html.light .cover-glass-panel .cover-glass-sub {
 }
 
 html.light .cover-glass-panel .cover-glass-chip {
-  background-color: rgba(255, 255, 255, 0.72);
+  background-color: rgba(255, 255, 255, 0.82);
 }
 
 html.light .cover-glass-panel .cover-glass-divider {

@@ -271,7 +271,7 @@ function hasFullBleedCover(game: GameEntry): boolean {
       {{ t("library.empty") }}
     </div>
 
-    <div v-else class="grid grid-cols-1 gap-3 md:grid-cols-2">
+    <div v-else class="library-card-grid">
       <div
         v-for="game in store.library"
         :key="game.id"
@@ -294,9 +294,9 @@ function hasFullBleedCover(game: GameEntry): boolean {
           class="pointer-events-none absolute inset-0 h-full w-full object-cover object-center transition duration-500 group-hover:scale-[1.03]"
         />
 
-        <!-- Top Cover Showcase Window (144px) -->
+        <!-- Top Cover Showcase Window (proportional) -->
         <div
-          class="relative z-10 h-36 w-full shrink-0 overflow-hidden"
+          class="relative z-10 aspect-[5/2] w-full shrink-0 overflow-hidden"
           :class="hasFullBleedCover(game) ? '' : 'cover-placeholder border-b border-slate-800/60'"
         >
           <img
