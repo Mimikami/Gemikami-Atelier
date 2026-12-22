@@ -387,7 +387,7 @@ pub fn aggregate_input_paths(inputs: &[PathBuf]) -> (Vec<PathBuf>, Vec<Vec<PathB
                     .map(|entry| entry.path())
                     .filter(|p| p.is_file())
                     .collect();
-                dir_entries.sort_by(|a, b| norm_path_key(a).cmp(&norm_path_key(b)));
+                dir_entries.sort_by_cached_key(|a| norm_path_key(a));
                 for p in dir_entries {
                     let key = norm_path_key(&p);
                     if seen_files.insert(key) {
