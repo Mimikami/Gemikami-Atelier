@@ -34,20 +34,26 @@ import {
   startDemoSession,
   startLanWebUi,
   stopLanWebUi,
+  applyGameCoverCandidate,
   applyStagedUpdateAndRestart,
+  autoFetchGameCover,
   cancelUpdateDownload,
   checkForUpdates,
+  clearGameCover,
   clearLastUpdateError,
   downloadAndStageUpdate,
+  getGameCoverDataUrl,
   getLastUpdateError,
   getUpdateSettings,
   saveUpdateSettings,
+  uploadGameCoverFile,
   updateGameConfig,
   type AiProviderPreset,
   type AiProviderSettingsPublic,
   type AppInfo,
   type BatchJobStatus,
   type ConfigCorruptionIssue,
+  type CoverApplyResult,
   type EngineMetadata,
   type GameConfig,
   type GameEntry,
@@ -193,7 +199,11 @@ export const useAppStore = defineStore("app", () => {
     autoCheckOnStartup: true,
     proxyUrl: "",
     mirrorPrefix: "",
+    allowOnlineCovers: true,
   });
+  const coverDataMap = ref<Record<string, string>>({});
+  const fetchingCoverIds = ref<Record<string, boolean>>({});
+  const batchFetchingCovers = ref(false);
   const updateCheck = ref<UpdateCheckResult | null>(null);
   const updateChecking = ref(false);
   const updateError = ref<string | null>(null);
@@ -365,6 +375,7 @@ export const useAppStore = defineStore("app", () => {
     configCorruptions.value = corrupts;
     updateSettings.value = updSet;
     lastUpdateError.value = updErr;
+    void hydrateMissingCoverPreviews();
     if (lib.length > 0 && activeTranslationProjectId.value === "custom-default") {
       const firstSupported = lib.find((g) =>
         isTranslationSupportedEngine(g.config.engineOverride || g.detectedEngine)
@@ -462,6 +473,11 @@ export const useAppStore = defineStore("app", () => {
       if (idx >= 0) library.value[idx] = entry;
       else library.value.unshift(entry);
       selectedGameId.value = entry.id;
+      if (entry.hasCover) {
+        void loadCoverForGame(entry.id);
+      } else {
+        void autoFetchCover(entry.id, false);
+      }
     } catch (err) {
       libraryError.value = err instanceof Error ? err.message : String(err);
     }
@@ -482,9 +498,116 @@ export const useAppStore = defineStore("app", () => {
     return updated;
   }
 
+  async function loadCoverForGame(gameId: string) {
+    try {
+      const dataUrl = await getGameCoverDataUrl(gameId);
+      if (dataUrl) {
+        coverDataMap.value = { ...coverDataMap.value, [gameId]: dataUrl };
+      } else if (gameId in coverDataMap.value) {
+        const next = { ...coverDataMap.value };
+        delete next[gameId];
+        coverDataMap.value = next;
+      }
+    } catch {
+      // ignore cover read error
+    }
+  }
+
+  async function hydrateMissingCoverPreviews() {
+    const needLoad = library.value.filter(
+      (g) => g.hasCover && !coverDataMap.value[g.id]
+    );
+    await Promise.all(needLoad.map((g) => loadCoverForGame(g.id)));
+  }
+
+  function applyCoverResultToStore(result: CoverApplyResult) {
+    const g = library.value.find((item) => item.id === result.gameId);
+    if (g) {
+      g.hasCover = result.hasCover;
+      g.coverSource = result.coverSource;
+      if (result.officialTitle && result.officialTitle.trim()) {
+        // Updated only when backend explicitly renamed the game (applyTitle=true)
+      }
+    }
+    if (result.dataUrl) {
+      coverDataMap.value = { ...coverDataMap.value, [result.gameId]: result.dataUrl };
+    } else if (!result.hasCover) {
+      const next = { ...coverDataMap.value };
+      delete next[result.gameId];
+      coverDataMap.value = next;
+    }
+  }
+
+  async function autoFetchCover(gameId: string, force = false): Promise<CoverApplyResult | null> {
+    if (fetchingCoverIds.value[gameId]) return null;
+    fetchingCoverIds.value = { ...fetchingCoverIds.value, [gameId]: true };
+    try {
+      const res = await autoFetchGameCover(gameId, force);
+      applyCoverResultToStore(res);
+      return res;
+    } catch {
+      return null;
+    } finally {
+      const next = { ...fetchingCoverIds.value };
+      delete next[gameId];
+      fetchingCoverIds.value = next;
+    }
+  }
+
+  async function batchFetchMissingCovers() {
+    if (batchFetchingCovers.value) return;
+    batchFetchingCovers.value = true;
+    try {
+      const targets = library.value.filter((g) => !g.hasCover);
+      for (const g of targets) {
+        await autoFetchCover(g.id, false);
+      }
+    } finally {
+      batchFetchingCovers.value = false;
+    }
+  }
+
+  async function applyCoverCandidate(payload: {
+    gameId: string;
+    source: string;
+    imageUrl?: string | null;
+    localPath?: string | null;
+    officialTitle?: string | null;
+    applyTitle?: boolean;
+  }): Promise<CoverApplyResult> {
+    const res = await applyGameCoverCandidate(payload);
+    applyCoverResultToStore(res);
+    if (payload.applyTitle && res.officialTitle) {
+      const g = library.value.find((item) => item.id === payload.gameId);
+      if (g) g.title = res.officialTitle;
+      const proj = translationProjects.value.find((p) => p.projectId === payload.gameId);
+      if (proj) proj.title = res.officialTitle;
+    }
+    return res;
+  }
+
+  async function uploadCoverFile(gameId: string, filePath: string): Promise<CoverApplyResult> {
+    const res = await uploadGameCoverFile(gameId, filePath);
+    applyCoverResultToStore(res);
+    return res;
+  }
+
+  async function clearCover(gameId: string) {
+    await clearGameCover(gameId);
+    const g = library.value.find((item) => item.id === gameId);
+    if (g) {
+      g.hasCover = false;
+      g.coverSource = null;
+    }
+    const next = { ...coverDataMap.value };
+    delete next[gameId];
+    coverDataMap.value = next;
+  }
+
   async function refreshLibrary() {
     try {
       library.value = await listLibrary();
+      void hydrateMissingCoverPreviews();
     } catch {
       // ignore background refresh failures
     }
@@ -509,6 +632,11 @@ export const useAppStore = defineStore("app", () => {
   async function deleteGame(gameId: string) {
     await removeGameFromLibrary(gameId);
     library.value = library.value.filter((g) => g.id !== gameId);
+    if (gameId in coverDataMap.value) {
+      const next = { ...coverDataMap.value };
+      delete next[gameId];
+      coverDataMap.value = next;
+    }
     if (selectedGameId.value === gameId) selectedGameId.value = null;
   }
 
@@ -964,6 +1092,15 @@ export const useAppStore = defineStore("app", () => {
     stopSessionAutoBackup,
     bootstrap,
     addGame,
+    coverDataMap,
+    fetchingCoverIds,
+    batchFetchingCovers,
+    loadCoverForGame,
+    autoFetchCover,
+    batchFetchMissingCovers,
+    applyCoverCandidate,
+    uploadCoverFile,
+    clearCover,
     refreshLibrary,
     saveGameConfig,
     renameGame,

@@ -1,17 +1,20 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Upload, FolderOpen, SlidersHorizontal, Trash2, AlertTriangle, Play, Languages, Pencil, Check, X, Unplug, ArrowRight } from "lucide-vue-next";
+import { Upload, FolderOpen, SlidersHorizontal, Trash2, AlertTriangle, Play, Languages, Pencil, Check, X, Unplug, ArrowRight, Image as ImageIcon, Loader2, Sparkles, Gamepad2 } from "lucide-vue-next";
 import { useAppStore } from "../stores/app";
 import { isTranslationSupportedEngine, pickGameExe, type GameEntry, type TranslationLaunchMode } from "../api/tauri";
 import GameConfigDrawer from "../components/GameConfigDrawer.vue";
+import CoverPickerModal from "../components/CoverPickerModal.vue";
 
 const { t } = useI18n();
 const store = useAppStore();
 
 const editingGame = ref<GameEntry | null>(null);
+const coverPickerGame = ref<GameEntry | null>(null);
 const picking = ref(false);
+const missingCoverCount = computed(() => store.library.filter((g) => !g.hasCover).length);
 const renamingId = ref<string | null>(null);
 const relocatingId = ref<string | null>(null);
 const renameDraft = ref("");
@@ -146,9 +149,28 @@ function isConnectedGame(game: GameEntry): boolean {
 
 <template>
   <div class="space-y-6">
-    <div>
-      <h1 class="text-xl font-semibold text-white">{{ t("library.title") }}</h1>
-      <p class="mt-1 text-sm text-slate-400">{{ t("library.subtitle") }}</p>
+    <div class="flex flex-wrap items-start justify-between gap-3">
+      <div>
+        <h1 class="text-xl font-semibold text-white">{{ t("library.title") }}</h1>
+        <p class="mt-1 text-sm text-slate-400">{{ t("library.subtitle") }}</p>
+      </div>
+      <button
+        v-if="store.library.length > 0"
+        type="button"
+        :disabled="store.batchFetchingCovers || missingCoverCount === 0"
+        class="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 px-3.5 py-2 text-xs font-medium text-indigo-300 transition hover:bg-indigo-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+        @click="store.batchFetchMissingCovers()"
+      >
+        <Loader2 v-if="store.batchFetchingCovers" class="h-3.5 w-3.5 animate-spin" />
+        <Sparkles v-else class="h-3.5 w-3.5" />
+        {{
+          store.batchFetchingCovers
+            ? t("library.coverBatchFetching")
+            : missingCoverCount > 0
+              ? t("library.coverBatchFetchBtn", { count: missingCoverCount })
+              : t("library.coverAllReady")
+        }}
+      </button>
     </div>
 
     <!-- Add Game Bar + Drop Hint -->
@@ -249,7 +271,7 @@ function isConnectedGame(game: GameEntry): boolean {
       <div
         v-for="game in store.library"
         :key="game.id"
-        class="flex flex-col justify-between rounded-xl border bg-slate-900/60 p-4"
+        class="group flex flex-col justify-between overflow-hidden rounded-xl border bg-slate-900/60"
         :class="
           isConnectedGame(game)
             ? store.activeSession
@@ -260,6 +282,67 @@ function isConnectedGame(game: GameEntry): boolean {
               : 'border-slate-800'
         "
       >
+        <!-- Top Banner Cover (144px) -->
+        <div class="relative h-36 w-full shrink-0 overflow-hidden cover-placeholder border-b border-slate-800/60">
+          <img
+            v-if="store.coverDataMap[game.id]"
+            :src="store.coverDataMap[game.id]"
+            :alt="game.title"
+            class="h-full w-full transition duration-300 group-hover:scale-[1.02]"
+            :class="game.coverSource === 'exe_icon' ? 'object-contain p-7 drop-shadow-lg' : 'object-cover object-center'"
+          />
+          <div
+            v-else
+            class="flex h-full w-full items-center justify-center"
+          >
+            <Loader2 v-if="store.fetchingCoverIds[game.id]" class="h-6 w-6 animate-spin text-indigo-400" />
+            <Gamepad2 v-else class="h-10 w-10 text-indigo-400/45" />
+          </div>
+
+          <div
+            v-if="store.coverDataMap[game.id] && game.coverSource !== 'exe_icon'"
+            class="pointer-events-none absolute inset-x-0 top-0 h-14 bg-gradient-to-b from-black/60 to-transparent"
+          />
+
+          <!-- Top-left arch & status badges -->
+          <div class="absolute left-2.5 top-2.5 flex items-center gap-1.5">
+            <span class="cover-on-image rounded-md bg-slate-950/70 px-2 py-0.5 font-mono text-[10px] font-medium text-white ring-1 ring-white/15 backdrop-blur-sm">
+              {{ game.is64Bit ? "x64" : "x86" }}
+            </span>
+            <span
+              v-if="isMissingGame(game)"
+              class="cover-on-image inline-flex items-center gap-1 rounded-md bg-rose-600/85 px-2 py-0.5 text-[10px] font-medium text-white ring-1 ring-rose-300/40 backdrop-blur-sm"
+            >
+              <AlertTriangle class="h-3 w-3" />
+              {{ t("library.missingBadge") }}
+            </span>
+            <span
+              v-else-if="isConnectedGame(game)"
+              class="cover-on-image rounded-md px-2 py-0.5 text-[10px] font-medium text-white ring-1 backdrop-blur-sm"
+              :class="
+                store.activeSession
+                  ? 'bg-emerald-600/85 ring-emerald-300/40'
+                  : 'bg-amber-600/85 ring-amber-300/40'
+              "
+            >
+              {{ store.activeSession ? t("library.connectedBadge") : t("library.connectingBadge") }}
+            </span>
+          </div>
+
+          <!-- Top-right change cover button -->
+          <button
+            type="button"
+            :title="t('library.coverChangeBtn')"
+            class="cover-on-image absolute right-2.5 top-2.5 inline-flex items-center gap-1 rounded-md bg-slate-950/70 px-2 py-1 text-[11px] font-medium text-white ring-1 ring-white/15 backdrop-blur-sm transition hover:bg-indigo-600/90"
+            :class="store.coverDataMap[game.id] ? 'opacity-0 group-hover:opacity-100 focus:opacity-100' : 'opacity-90'"
+            @click.stop="coverPickerGame = game"
+          >
+            <ImageIcon class="h-3 w-3" />
+            <span>{{ t("library.coverChangeBtn") }}</span>
+          </button>
+        </div>
+
+        <div class="flex flex-1 flex-col justify-between p-4">
         <div>
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0 flex-1">
@@ -320,29 +403,6 @@ function isConnectedGame(game: GameEntry): boolean {
               >
                 {{ game.exePath }}
               </div>
-            </div>
-            <div class="flex shrink-0 items-center gap-1.5">
-              <span
-                v-if="isMissingGame(game)"
-                class="inline-flex items-center gap-1 rounded bg-rose-500/20 px-2 py-0.5 text-[11px] font-medium text-rose-300 ring-1 ring-rose-500/40"
-              >
-                <AlertTriangle class="h-3 w-3" />
-                {{ t("library.missingBadge") }}
-              </span>
-              <span
-                v-else-if="isConnectedGame(game)"
-                class="rounded px-2 py-0.5 text-[11px] font-medium"
-                :class="
-                  store.activeSession
-                    ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30'
-                    : 'bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30'
-                "
-              >
-                {{ store.activeSession ? t("library.connectedBadge") : t("library.connectingBadge") }}
-              </span>
-              <span class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
-                {{ game.is64Bit ? "x64" : "x86" }}
-              </span>
             </div>
           </div>
 
@@ -465,6 +525,7 @@ function isConnectedGame(game: GameEntry): boolean {
             {{ t("library.remove") }}
           </button>
         </div>
+        </div>
       </div>
     </div>
 
@@ -472,6 +533,12 @@ function isConnectedGame(game: GameEntry): boolean {
       v-if="editingGame"
       :game="editingGame"
       @close="editingGame = null"
+    />
+
+    <CoverPickerModal
+      v-if="coverPickerGame"
+      :game="coverPickerGame"
+      @close="coverPickerGame = null"
     />
   </div>
 </template>

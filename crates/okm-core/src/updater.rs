@@ -35,6 +35,8 @@ pub struct UpdateSettings {
     pub proxy_url: String,
     #[serde(default)]
     pub mirror_prefix: String,
+    #[serde(default = "default_true")]
+    pub allow_online_covers: bool,
 }
 
 impl Default for UpdateSettings {
@@ -43,6 +45,7 @@ impl Default for UpdateSettings {
             auto_check_on_startup: true,
             proxy_url: String::new(),
             mirror_prefix: String::new(),
+            allow_online_covers: true,
         }
     }
 }
@@ -1109,6 +1112,7 @@ mod tests {
             auto_check_on_startup: false,
             proxy_url: " http://127.0.0.1:7890 ".into(),
             mirror_prefix: " https://gh-proxy.com/ ".into(),
+            allow_online_covers: false,
         };
         s.save_atomic(&path).unwrap();
         let loaded = UpdateSettings::load_or_default(&path).unwrap();

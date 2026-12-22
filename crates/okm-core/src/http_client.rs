@@ -28,6 +28,12 @@ pub struct HttpResponse {
 }
 
 #[derive(Debug, Clone)]
+pub struct HttpBytesResponse {
+    pub status: u16,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub struct HttpDownloadResult {
     pub status: u16,
     pub total_bytes: u64,
@@ -121,6 +127,23 @@ pub fn send_http_request(req: &HttpRequest) -> Result<HttpResponse, CoreError> {
     #[cfg(not(windows))]
     {
         let _ = req;
+        Err(CoreError::InvalidConfig(
+            "HTTP client is only supported on Windows".into(),
+        ))
+    }
+}
+
+pub fn send_http_request_bytes(
+    req: &HttpRequest,
+    max_bytes: usize,
+) -> Result<HttpBytesResponse, CoreError> {
+    #[cfg(windows)]
+    {
+        winhttp_impl::send_winhttp_bytes(req, max_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (req, max_bytes);
         Err(CoreError::InvalidConfig(
             "HTTP client is only supported on Windows".into(),
         ))
@@ -443,6 +466,52 @@ mod winhttp_impl {
         }
 
         Ok((h_session, h_connect, h_request, status_code as u16))
+    }
+
+    pub(super) fn send_winhttp_bytes(
+        req: &HttpRequest,
+        max_bytes: usize,
+    ) -> Result<super::HttpBytesResponse, CoreError> {
+        let (_h_session, _h_connect, h_request, status_code) = open_and_send_request(req)?;
+        let cap = max_bytes.max(1);
+        let mut out_bytes = Vec::new();
+        loop {
+            let mut avail: u32 = 0;
+            let ok_avail = unsafe { WinHttpQueryDataAvailable(h_request.0, &mut avail) };
+            if ok_avail == 0 {
+                return Err(CoreError::Io(std::io::Error::last_os_error()));
+            }
+            if avail == 0 {
+                break;
+            }
+            let chunk_size = (avail as usize).min(65_536);
+            if out_bytes.len().saturating_add(chunk_size) > cap {
+                return Err(CoreError::InvalidConfig(format!(
+                    "HTTP response exceeded {cap} byte limit"
+                )));
+            }
+            let mut buf = vec![0u8; chunk_size];
+            let mut read: u32 = 0;
+            let ok_read = unsafe {
+                WinHttpReadData(
+                    h_request.0,
+                    buf.as_mut_ptr() as *mut c_void,
+                    chunk_size as u32,
+                    &mut read,
+                )
+            };
+            if ok_read == 0 {
+                return Err(CoreError::Io(std::io::Error::last_os_error()));
+            }
+            if read == 0 {
+                break;
+            }
+            out_bytes.extend_from_slice(&buf[..read as usize]);
+        }
+        Ok(super::HttpBytesResponse {
+            status: status_code,
+            bytes: out_bytes,
+        })
     }
 
     pub(super) fn send_winhttp(req: &HttpRequest) -> Result<HttpResponse, CoreError> {
@@ -772,6 +841,44 @@ mod tests {
         assert_eq!(ticks.last().unwrap().1, Some(payload.len() as u64));
         assert_eq!(std::fs::read(&dest).unwrap(), payload);
         let _ = std::fs::remove_file(&dest);
+        server.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winhttp_loopback_bytes_roundtrip_binary_payload() {
+        let payload = vec![0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x89, 0xAB];
+        let server_payload = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&server_payload).unwrap();
+        });
+
+        let resp = send_http_request_bytes(
+            &HttpRequest {
+                method: "GET".into(),
+                url: format!("http://127.0.0.1:{}/cover.jpg", addr.port()),
+                headers: Vec::new(),
+                body: None,
+                proxy_url: None,
+                timeout_secs: 10,
+            },
+            1024 * 1024,
+        )
+        .unwrap();
+
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.bytes, payload);
         server.join().unwrap();
     }
 }

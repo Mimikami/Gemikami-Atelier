@@ -2,6 +2,7 @@ pub mod ai_client;
 pub mod ai_providers;
 pub mod boot_config;
 pub mod cdp;
+pub mod covers;
 pub mod detector;
 pub mod dpapi;
 pub mod extractors;

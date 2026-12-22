@@ -51,6 +51,27 @@ export interface GameEntry {
   warnings: DetectionWarning[];
   config: GameConfig;
   exeExists?: boolean;
+  coverSource?: string | null;
+  hasCover?: boolean;
+}
+
+export interface CoverApplyResult {
+  gameId: string;
+  hasCover: boolean;
+  coverSource: string | null;
+  dataUrl: string | null;
+  officialTitle: string | null;
+}
+
+export interface CoverCandidate {
+  id: string;
+  source: string;
+  label: string;
+  officialTitle: string | null;
+  workId: string | null;
+  imageUrl: string | null;
+  localPath: string | null;
+  previewDataUrl: string | null;
 }
 
 export interface ProcessInfo {
@@ -1347,6 +1368,7 @@ export interface UpdateSettings {
   autoCheckOnStartup: boolean;
   proxyUrl: string;
   mirrorPrefix: string;
+  allowOnlineCovers: boolean;
 }
 
 export interface UpdateCheckResult {
@@ -1389,7 +1411,7 @@ export interface LastUpdateError {
 
 export async function getUpdateSettings(): Promise<UpdateSettings> {
   if (!isTauriEnv()) {
-    return { autoCheckOnStartup: true, proxyUrl: "", mirrorPrefix: "" };
+    return { autoCheckOnStartup: true, proxyUrl: "", mirrorPrefix: "", allowOnlineCovers: true };
   }
   return invoke<UpdateSettings>("get_update_settings");
 }
@@ -1424,4 +1446,58 @@ export async function cancelUpdateDownload(): Promise<boolean> {
 
 export async function applyStagedUpdateAndRestart(): Promise<void> {
   return invoke<void>("apply_staged_update_and_restart");
+}
+
+export async function getGameCoverDataUrl(gameId: string): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<string | null>("get_game_cover_data_url", { gameId });
+}
+
+export async function autoFetchGameCover(
+  gameId: string,
+  force = false
+): Promise<CoverApplyResult> {
+  return invoke<CoverApplyResult>("auto_fetch_game_cover", { gameId, force });
+}
+
+export async function searchGameCoverCandidates(
+  gameId: string,
+  query: string
+): Promise<CoverCandidate[]> {
+  if (!isTauriEnv()) return [];
+  return invoke<CoverCandidate[]>("search_game_cover_candidates", { gameId, query });
+}
+
+export async function applyGameCoverCandidate(payload: {
+  gameId: string;
+  source: string;
+  imageUrl?: string | null;
+  localPath?: string | null;
+  officialTitle?: string | null;
+  applyTitle?: boolean;
+}): Promise<CoverApplyResult> {
+  return invoke<CoverApplyResult>("apply_game_cover_candidate", {
+    gameId: payload.gameId,
+    source: payload.source,
+    imageUrl: payload.imageUrl ?? null,
+    localPath: payload.localPath ?? null,
+    officialTitle: payload.officialTitle ?? null,
+    applyTitle: Boolean(payload.applyTitle),
+  });
+}
+
+export async function uploadGameCoverFile(
+  gameId: string,
+  filePath: string
+): Promise<CoverApplyResult> {
+  return invoke<CoverApplyResult>("upload_game_cover_file", { gameId, filePath });
+}
+
+export async function clearGameCover(gameId: string): Promise<void> {
+  return invoke<void>("clear_game_cover", { gameId });
+}
+
+export async function pickCoverImageFile(): Promise<string | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<string | null>("pick_cover_image_file");
 }

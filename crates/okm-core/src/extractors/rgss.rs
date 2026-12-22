@@ -233,6 +233,90 @@ pub(super) fn read_rgssad_entries(archive_path: &Path) -> Vec<(String, Vec<u8>)>
     out
 }
 
+pub(crate) fn extract_rgssad_title_image(archive_path: &Path) -> Option<(String, Vec<u8>)> {
+    const MAX_IMG_BYTES: usize = 10 * 1024 * 1024;
+    let data = fs::read(archive_path).ok()?;
+    if data.len() < 8 || &data[..7] != b"RGSSAD\0" {
+        return None;
+    }
+    let is_title_image = |name: &str| -> bool {
+        let lower = name.to_ascii_lowercase();
+        (lower.starts_with("graphics/titles1/") || lower.starts_with("graphics/titles/"))
+            && (lower.ends_with(".png")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+                || lower.ends_with(".webp")
+                || lower.ends_with(".bmp"))
+    };
+    let version = data[7];
+    let mut pos = 8usize;
+    if version == 1 || version == 2 {
+        let mut key = 0xDEAD_CAFEu32;
+        while pos + 4 <= data.len() {
+            let raw_len = read_le_u32(&data, &mut pos).unwrap_or(0);
+            let name_len = (raw_len ^ key) as usize;
+            key = key.wrapping_mul(7).wrapping_add(3);
+            if name_len == 0 || name_len > 1024 || pos + name_len + 4 > data.len() {
+                break;
+            }
+            let mut name_bytes = data[pos..pos + name_len].to_vec();
+            pos += name_len;
+            for b in &mut name_bytes {
+                *b ^= (key & 0xFF) as u8;
+                key = key.wrapping_mul(7).wrapping_add(3);
+            }
+            let name = String::from_utf8_lossy(&name_bytes).replace('\\', "/");
+            let raw_size = read_le_u32(&data, &mut pos).unwrap_or(0);
+            let size = (raw_size ^ key) as usize;
+            key = key.wrapping_mul(7).wrapping_add(3);
+            if pos.checked_add(size).is_none_or(|e| e > data.len()) {
+                break;
+            }
+            if is_title_image(&name) && size > 0 && size <= MAX_IMG_BYTES {
+                let mut payload = data[pos..pos + size].to_vec();
+                let mut fkey = key;
+                rgss_xor_bytes(&mut payload, &mut fkey);
+                return Some((name, payload));
+            }
+            pos += size;
+        }
+    } else if version == 3 {
+        let seed = read_le_u32(&data, &mut pos)?;
+        let key = seed.wrapping_mul(9).wrapping_add(3);
+        while pos + 16 <= data.len() {
+            let offset = read_le_u32(&data, &mut pos)? ^ key;
+            if offset == 0 {
+                break;
+            }
+            let size = (read_le_u32(&data, &mut pos)? ^ key) as usize;
+            let mut entry_key = read_le_u32(&data, &mut pos)? ^ key;
+            let name_len = (read_le_u32(&data, &mut pos)? ^ key) as usize;
+            if name_len == 0 || name_len > 1024 || pos + name_len > data.len() {
+                break;
+            }
+            let mut name_bytes = data[pos..pos + name_len].to_vec();
+            pos += name_len;
+            let kbytes = key.to_le_bytes();
+            for (idx, b) in name_bytes.iter_mut().enumerate() {
+                *b ^= kbytes[idx % 4];
+            }
+            let name = String::from_utf8_lossy(&name_bytes).replace('\\', "/");
+            if is_title_image(&name)
+                && size > 0
+                && size <= MAX_IMG_BYTES
+                && (offset as usize)
+                    .checked_add(size)
+                    .is_some_and(|e| e <= data.len())
+            {
+                let mut payload = data[offset as usize..offset as usize + size].to_vec();
+                rgss_xor_bytes(&mut payload, &mut entry_key);
+                return Some((name, payload));
+            }
+        }
+    }
+    None
+}
+
 struct MarshalParser<'a> {
     data: &'a [u8],
     pos: usize,

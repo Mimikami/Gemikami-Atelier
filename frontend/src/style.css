@@ -100,6 +100,32 @@ html.light .atelier-about-banner {
   background: linear-gradient(135deg, rgba(91, 77, 214, 0.1) 0%, rgba(138, 86, 226, 0.07) 55%, rgba(245, 185, 56, 0.12) 100%);
 }
 
+/* Keep overlaid badges/buttons legible on dark image scrims in both themes */
+html.light .cover-on-image,
+html.light .cover-on-image .text-white,
+html.light .cover-on-image.text-white {
+  color: #f8fafc;
+}
+
+html.light .cover-on-image:hover,
+html.light .cover-on-image:hover .text-white {
+  color: #ffffff;
+}
+
+.cover-placeholder {
+  background:
+    radial-gradient(circle at 18% 22%, rgba(140, 132, 255, 0.28), transparent 52%),
+    radial-gradient(circle at 82% 78%, rgba(245, 185, 56, 0.2), transparent 55%),
+    linear-gradient(135deg, #131a33 0%, #1c2448 55%, #0f152b 100%);
+}
+
+html.light .cover-placeholder {
+  background:
+    radial-gradient(circle at 18% 22%, rgba(92, 82, 224, 0.2), transparent 52%),
+    radial-gradient(circle at 82% 78%, rgba(245, 185, 56, 0.18), transparent 55%),
+    linear-gradient(135deg, #eae6fb 0%, #ddd7f7 55%, #f2effd 100%);
+}
+
 ::-webkit-scrollbar {
   width: 8px;
   height: 8px;

@@ -1204,3 +1204,86 @@ pub fn extract_renpy_deep(game_dir: &Path) -> Vec<(String, String)> {
 
     out
 }
+
+pub(crate) fn extract_rpa_title_image(rpa_path: &Path) -> Option<(String, Vec<u8>)> {
+    const MAX_IMG_BYTES: usize = 10 * 1024 * 1024;
+    let mut f = File::open(rpa_path).ok()?;
+    let mut header_buf = [0u8; 64];
+    let n = f.read(&mut header_buf).ok()?;
+    let header_line = String::from_utf8_lossy(&header_buf[..n]);
+    let first_line = header_line.lines().next()?;
+    let parts: Vec<&str> = first_line.split_whitespace().collect();
+    let (offset, key) = if parts.first() == Some(&"RPA-3.0") && parts.len() >= 3 {
+        (
+            u64::from_str_radix(parts[1], 16).ok()?,
+            u64::from_str_radix(parts[2], 16).ok()?,
+        )
+    } else if parts.first() == Some(&"RPA-2.0") && parts.len() >= 2 {
+        (u64::from_str_radix(parts[1], 16).ok()?, 0u64)
+    } else {
+        return None;
+    };
+
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut compressed_idx = Vec::new();
+    (&mut f)
+        .take(MAX_ENTRY_BYTES as u64)
+        .read_to_end(&mut compressed_idx)
+        .ok()?;
+    let idx_pickle = zlib_decompress(&compressed_idx)?;
+
+    let mut dummy_out = Vec::new();
+    let mut dummy_seen = HashSet::new();
+    let PVal::Dict(pairs) =
+        parse_pickle_stream(&idx_pickle, false, "", &mut dummy_out, &mut dummy_seen)?
+    else {
+        return None;
+    };
+
+    let mut best: Option<(u8, String, u64, u64)> = None;
+    for (k, v) in pairs {
+        let Some(name) = k.as_str() else { continue };
+        let low = name.replace('\\', "/").to_ascii_lowercase();
+        let is_img = low.ends_with(".png")
+            || low.ends_with(".jpg")
+            || low.ends_with(".jpeg")
+            || low.ends_with(".webp");
+        if !is_img {
+            continue;
+        }
+        let priority = if low.starts_with("gui/main_menu.") {
+            0u8
+        } else if low.starts_with("gui/overlay/main_menu.") {
+            1
+        } else if low.starts_with("images/") && low.contains("title") {
+            2
+        } else if low.starts_with("gui/game_menu.") {
+            3
+        } else if low.starts_with("gui/window_icon.") {
+            4
+        } else {
+            continue;
+        };
+        let PVal::List(segs) = v else { continue };
+        let Some(first) = segs.first() else { continue };
+        let (off, sz) = match first {
+            PVal::Tuple(t) | PVal::List(t) if t.len() >= 2 => match (&t[0], &t[1]) {
+                (PVal::Int(o), PVal::Int(s)) => ((*o as u64) ^ key, (*s as u64) ^ key),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if sz == 0 || sz as usize > MAX_IMG_BYTES {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| priority < b.0) {
+            best = Some((priority, name.to_string(), off, sz));
+        }
+    }
+
+    let (_, name, off, sz) = best?;
+    f.seek(SeekFrom::Start(off)).ok()?;
+    let mut buf = vec![0u8; sz as usize];
+    f.read_exact(&mut buf).ok()?;
+    Some((name, buf))
+}

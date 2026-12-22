@@ -84,6 +84,19 @@ async function handleToggleAutoCheck(ev: Event) {
   }
 }
 
+async function handleToggleOnlineCovers(ev: Event) {
+  const checked = (ev.target as HTMLInputElement).checked;
+  networkError.value = null;
+  try {
+    await store.saveUpdateSettingsAction({
+      ...store.updateSettings,
+      allowOnlineCovers: checked,
+    });
+  } catch (err) {
+    networkError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
 async function handleSaveNetworkSettings() {
   savingNetwork.value = true;
   networkError.value = null;
@@ -317,15 +330,26 @@ async function handleCopyRepo() {
         </div>
       </div>
 
-      <label class="flex w-fit cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
-        <input
-          type="checkbox"
-          :checked="store.updateSettings.autoCheckOnStartup"
-          class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-500"
-          @change="handleToggleAutoCheck"
-        />
-        <span>{{ t("settings.updateAutoCheck") }}</span>
-      </label>
+      <div class="flex flex-wrap items-center gap-x-6 gap-y-2">
+        <label class="flex w-fit cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
+          <input
+            type="checkbox"
+            :checked="store.updateSettings.autoCheckOnStartup"
+            class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-500"
+            @change="handleToggleAutoCheck"
+          />
+          <span>{{ t("settings.updateAutoCheck") }}</span>
+        </label>
+        <label class="flex w-fit cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
+          <input
+            type="checkbox"
+            :checked="store.updateSettings.allowOnlineCovers"
+            class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-500"
+            @change="handleToggleOnlineCovers"
+          />
+          <span>{{ t("settings.allowOnlineCovers") }}</span>
+        </label>
+      </div>
 
       <!-- Collapsible Network / Proxy / Mirror Options -->
       <div

@@ -240,6 +240,7 @@ fn list_library(state: State<'_, AppState>) -> Result<Vec<GameEntry>, String> {
         let _ = guard.save_atomic(&state.library_path);
     }
     guard.refresh_exe_exists();
+    guard.refresh_cover_status();
     Ok(guard.games.clone())
 }
 
@@ -334,7 +335,214 @@ fn remove_game_from_library(state: State<'_, AppState>, game_id: String) -> Resu
     guard.remove(&game_id);
     guard
         .save_atomic(&state.library_path)
+        .map_err(|e| e.to_string())?;
+    let _ = okm_core::covers::delete_cached_cover(&game_id);
+    Ok(())
+}
+
+fn cover_network_opts(state: &AppState) -> (bool, Option<String>) {
+    match state.updater.get_settings() {
+        Ok(s) => {
+            let proxy = {
+                let p = s.proxy_url.trim();
+                if p.is_empty() {
+                    None
+                } else {
+                    Some(p.to_string())
+                }
+            };
+            (s.allow_online_covers, proxy)
+        }
+        Err(_) => (true, None),
+    }
+}
+
+#[tauri::command]
+fn get_game_cover_data_url(game_id: String) -> Result<Option<String>, String> {
+    Ok(okm_core::covers::read_cached_cover_data_url(&game_id))
+}
+
+#[tauri::command]
+async fn auto_fetch_game_cover(
+    state: State<'_, AppState>,
+    game_id: String,
+    force: bool,
+) -> Result<okm_core::covers::CoverApplyResult, String> {
+    let game = {
+        let guard = state.library.lock().map_err(|e| e.to_string())?;
+        guard
+            .games
+            .iter()
+            .find(|g| g.id == game_id)
+            .cloned()
+            .ok_or_else(|| format!("game not found: {game_id}"))?
+    };
+
+    if !force {
+        if let Some(data_url) = okm_core::covers::read_cached_cover_data_url(&game_id) {
+            return Ok(okm_core::covers::CoverApplyResult {
+                game_id,
+                has_cover: true,
+                cover_source: game.cover_source.clone(),
+                data_url: Some(data_url),
+                official_title: None,
+            });
+        }
+    }
+
+    let (allow_online, proxy_url) = cover_network_opts(&state);
+    let result = tokio::task::spawn_blocking(move || {
+        okm_core::covers::auto_fetch_cover_for_game(&game, allow_online, proxy_url.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    if result.has_cover && ensure_library_writable(&state).is_ok() {
+        if let Ok(mut guard) = state.library.lock() {
+            if guard
+                .set_cover_source(&game_id, result.cover_source.clone(), true)
+                .is_ok()
+            {
+                let _ = guard.save_atomic(&state.library_path);
+            }
+        }
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn search_game_cover_candidates(
+    state: State<'_, AppState>,
+    game_id: String,
+    query: String,
+) -> Result<Vec<okm_core::covers::CoverCandidate>, String> {
+    let game = {
+        let guard = state.library.lock().map_err(|e| e.to_string())?;
+        guard
+            .games
+            .iter()
+            .find(|g| g.id == game_id)
+            .cloned()
+            .ok_or_else(|| format!("game not found: {game_id}"))?
+    };
+    let (allow_online, proxy_url) = cover_network_opts(&state);
+    tokio::task::spawn_blocking(move || {
+        okm_core::covers::search_cover_candidates(&game, &query, allow_online, proxy_url.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn apply_game_cover_candidate(
+    state: State<'_, AppState>,
+    game_id: String,
+    source: String,
+    image_url: Option<String>,
+    local_path: Option<String>,
+    official_title: Option<String>,
+    apply_title: bool,
+) -> Result<okm_core::covers::CoverApplyResult, String> {
+    ensure_library_writable(&state)?;
+    let game = {
+        let guard = state.library.lock().map_err(|e| e.to_string())?;
+        guard
+            .games
+            .iter()
+            .find(|g| g.id == game_id)
+            .cloned()
+            .ok_or_else(|| format!("game not found: {game_id}"))?
+    };
+    let (_, proxy_url) = cover_network_opts(&state);
+    let result = tokio::task::spawn_blocking(move || {
+        okm_core::covers::apply_cover_from_candidate(
+            &game,
+            &source,
+            image_url.as_deref(),
+            local_path.as_deref(),
+            proxy_url.as_deref(),
+            official_title,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+
+    let renamed_title = {
+        let mut guard = state.library.lock().map_err(|e| e.to_string())?;
+        let _ = guard.set_cover_source(&game_id, result.cover_source.clone(), result.has_cover);
+        let applied_title = if apply_title {
+            if let Some(ref ot) = result.official_title {
+                let t = ot.trim();
+                if !t.is_empty() && guard.rename_game(&game_id, t).is_ok() {
+                    Some(t.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        guard
+            .save_atomic(&state.library_path)
+            .map_err(|e| e.to_string())?;
+        applied_title
+    };
+
+    if let Some(ref new_title) = renamed_title {
+        let _ = state
+            .translation
+            .rename_existing_project_title(&game_id, new_title)
+            .await;
+    }
+
+    Ok(okm_core::covers::CoverApplyResult {
+        official_title: renamed_title.or(result.official_title),
+        ..result
+    })
+}
+
+#[tauri::command]
+fn upload_game_cover_file(
+    state: State<'_, AppState>,
+    game_id: String,
+    file_path: String,
+) -> Result<okm_core::covers::CoverApplyResult, String> {
+    ensure_library_writable(&state)?;
+    let result = okm_core::covers::apply_cover_from_file(&game_id, Path::new(&file_path))
+        .map_err(|e| e.to_string())?;
+    let mut guard = state.library.lock().map_err(|e| e.to_string())?;
+    let _ = guard.set_cover_source(&game_id, result.cover_source.clone(), true);
+    guard
+        .save_atomic(&state.library_path)
+        .map_err(|e| e.to_string())?;
+    Ok(result)
+}
+
+#[tauri::command]
+fn clear_game_cover(state: State<'_, AppState>, game_id: String) -> Result<(), String> {
+    ensure_library_writable(&state)?;
+    let _ = okm_core::covers::delete_cached_cover(&game_id);
+    let mut guard = state.library.lock().map_err(|e| e.to_string())?;
+    let _ = guard.set_cover_source(&game_id, None, false);
+    guard
+        .save_atomic(&state.library_path)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn pick_cover_image_file() -> Result<Option<String>, String> {
+    unpacker_runtime::pick_single_file_dialog(
+        false,
+        "选择游戏封面图片".into(),
+        "Image Files (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0All Files (*.*)\0*.*\0\0".into(),
+        String::new(),
+        String::new(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1920,6 +2128,13 @@ pub fn run() {
             rename_game_in_library,
             relocate_game_in_library,
             remove_game_from_library,
+            get_game_cover_data_url,
+            auto_fetch_game_cover,
+            search_game_cover_candidates,
+            apply_game_cover_candidate,
+            upload_game_cover_file,
+            clear_game_cover,
+            pick_cover_image_file,
             list_processes,
             inspect_proxy_status,
             uninstall_game_proxy,

@@ -62,6 +62,10 @@ pub struct GameEntry {
     pub config: GameConfig,
     #[serde(default = "default_true")]
     pub exe_exists: bool,
+    #[serde(default)]
+    pub cover_source: Option<String>,
+    #[serde(default)]
+    pub has_cover: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -121,9 +125,14 @@ impl LibraryStore {
             existing.engine_detail = report.engine_detail;
             existing.warnings = report.warnings;
             existing.exe_exists = exe_exists;
+            existing.has_cover = crate::covers::find_cached_cover(&existing.id).is_some();
+            if !existing.has_cover {
+                existing.cover_source = None;
+            }
             return existing.clone();
         }
 
+        let has_cover = crate::covers::find_cached_cover(&id).is_some();
         let entry = GameEntry {
             id,
             title: report.title_guess,
@@ -139,6 +148,8 @@ impl LibraryStore {
                 ..GameConfig::default()
             },
             exe_exists,
+            cover_source: None,
+            has_cover,
         };
         self.games.push(entry.clone());
         entry
@@ -148,6 +159,30 @@ impl LibraryStore {
         for g in self.games.iter_mut() {
             g.exe_exists = Path::new(&g.exe_path).is_file();
         }
+    }
+
+    pub fn refresh_cover_status(&mut self) {
+        for g in self.games.iter_mut() {
+            let exists = crate::covers::find_cached_cover(&g.id).is_some();
+            g.has_cover = exists;
+            if !exists {
+                g.cover_source = None;
+            }
+        }
+    }
+
+    pub fn set_cover_source(
+        &mut self,
+        id: &str,
+        source: Option<String>,
+        has_cover: bool,
+    ) -> Result<GameEntry, CoreError> {
+        let Some(entry) = self.games.iter_mut().find(|g| g.id == id) else {
+            return Err(CoreError::InvalidConfig(format!("game not found: {id}")));
+        };
+        entry.cover_source = if has_cover { source } else { None };
+        entry.has_cover = has_cover;
+        Ok(entry.clone())
     }
 
     pub fn relocate_game(&mut self, id: &str, report: DetectionReport) -> Result<GameEntry, CoreError> {
