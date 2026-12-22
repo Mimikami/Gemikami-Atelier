@@ -1658,3 +1658,163 @@ fn relocation_reserves_normal_files_zipold_and_errors_on_suffix_exhaustion() {
     );
     assert!(err_vol.is_err(), "exhausted volume-group suffix must return Err");
 }
+
+#[test]
+fn followup_inner_cancellation_is_not_successful_resume() {
+    let td = TempDir::new("cancel_inner");
+    let src = td.path().join("pending.zip");
+    let leaf = build_test_zip(&[("done.txt", b"payload")], None, false);
+    let outer = build_test_zip(&[("inner.zip", &leaf)], None, false);
+    fs::write(&src, &outer).unwrap();
+    let mut req = default_req(&src, Some(td.path()));
+    req.reuse_exact_out_dir = true;
+    req.delete_source_on_success = true;
+    let cancelled = AtomicBool::new(false);
+    let result = extract_universal(
+        &src,
+        &req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "cancel-inner",
+        &cancelled,
+        |progress| {
+            if progress.depth == 2 && progress.stage == "extract" {
+                cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(cancelled.load(std::sync::atomic::Ordering::Relaxed));
+    let retained = fs::read(&src).ok().as_ref() == Some(&outer);
+    assert!(
+        result.cancelled && !result.ok && retained,
+        "cancel requested: cancelled={}, ok={}, source intact={retained}, inner={}, extracted={}",
+        result.cancelled,
+        result.ok,
+        td.path().join("inner.zip").is_file(),
+        td.path().join("done.txt").is_file()
+    );
+    assert_eq!(result.layers, 1);
+    assert_eq!(result.files, 1);
+    assert!(td.path().join("inner.zip").is_file(), "depth-1 partial inner archive should remain");
+    assert!(!td.path().join("done.txt").is_file(), "cancelled depth-2 must not commit");
+}
+
+#[test]
+fn cancellation_depth1_multi_item_and_priority_over_inner_paused() {
+    // 1) Depth-1 cancel preserves source and removes empty newly-created output dir
+    let td1 = TempDir::new("cancel_d1");
+    let src1 = td1.path().join("single.zip");
+    let out1 = td1.path().join("out_new");
+    let bytes1 = build_test_zip(&[("a.txt", b"hello")], None, false);
+    fs::write(&src1, &bytes1).unwrap();
+    let mut req1 = default_req(&src1, Some(&out1));
+    req1.delete_source_on_success = true;
+    let cancel1 = AtomicBool::new(false);
+    let res1 = extract_universal(
+        &src1,
+        &req1,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "cancel-d1",
+        &cancel1,
+        |p| {
+            if p.depth == 1 && p.stage == "extract" {
+                cancel1.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(res1.cancelled && !res1.ok);
+    assert_eq!(res1.layers, 0);
+    assert_eq!(fs::read(&src1).unwrap(), bytes1, "depth-1 cancel must keep source");
+    assert!(!out1.exists(), "empty newly-created output dir should be cleaned up");
+
+    // 2) Depth-2 has both an encrypted inner zip (would set inner_paused) and a second inner zip where cancel fires:
+    //    cancelled MUST take precedence over inner_paused, and neither outer src nor inner zips are deleted.
+    let td2 = TempDir::new("cancel_over_paused");
+    let src2 = td2.path().join("outer.zip");
+    let enc_inner = build_test_zip(&[("secret.txt", b"secret")], Some("right-pw"), false);
+    let plain_inner = build_test_zip(&[("plain.txt", b"plain")], None, false);
+    let outer2 = build_test_zip(
+        &[("01_enc.zip", &enc_inner), ("02_plain.zip", &plain_inner)],
+        None,
+        false,
+    );
+    fs::write(&src2, &outer2).unwrap();
+    let mut req2 = default_req(&src2, Some(td2.path()));
+    req2.reuse_exact_out_dir = true;
+    req2.delete_source_on_success = true;
+    let cancel2 = AtomicBool::new(false);
+    let res2 = extract_universal(
+        &src2,
+        &req2,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "cancel-over-paused",
+        &cancel2,
+        |p| {
+            if p.depth == 2 && p.file_name == "02_plain.zip" && p.stage == "extract" {
+                cancel2.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(cancel2.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(res2.cancelled, "cancelled must be true: {res2:?}");
+    assert!(!res2.ok);
+    assert!(!res2.inner_paused, "cancelled must take precedence over inner_paused");
+    assert!(!res2.needs_password, "cancelled must clear needs_password");
+    assert!(res2.pending_password_paths.is_empty());
+    assert_eq!(res2.layers, 1);
+    assert_eq!(fs::read(&src2).unwrap(), outer2, "outer archive must remain intact");
+    assert!(td2.path().join("01_enc.zip").is_file());
+    assert!(td2.path().join("02_plain.zip").is_file());
+
+    // 3) Depth-2 has two plain inner zips: first succeeds, second cancels -> first inner zip must NOT be deleted as consumed_inner
+    let td3 = TempDir::new("cancel_mid_layer");
+    let src3 = td3.path().join("outer_mid.zip");
+    let first_inner = build_test_zip(&[("one.txt", b"one")], None, false);
+    let second_inner = build_test_zip(&[("two.txt", b"two")], None, false);
+    let outer3 = build_test_zip(
+        &[("01_first.zip", &first_inner), ("02_second.zip", &second_inner)],
+        None,
+        false,
+    );
+    fs::write(&src3, &outer3).unwrap();
+    let mut req3 = default_req(&src3, Some(td3.path()));
+    req3.reuse_exact_out_dir = true;
+    req3.delete_source_on_success = true;
+    let cancel3 = AtomicBool::new(false);
+    let res3 = extract_universal(
+        &src3,
+        &req3,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "cancel-mid-layer",
+        &cancel3,
+        |p| {
+            if p.depth == 2 && p.file_name == "02_second.zip" && p.stage == "extract" {
+                cancel3.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    assert!(cancel3.load(std::sync::atomic::Ordering::Relaxed));
+    assert!(res3.cancelled && !res3.ok);
+    assert_eq!(fs::read(&src3).unwrap(), outer3, "outer archive must remain intact");
+    assert!(
+        td3.path().join("01_first.zip").is_file(),
+        "mid-layer cancellation must skip consumed_inner deletion"
+    );
+    assert!(td3.path().join("one.txt").is_file());
+    assert!(!td3.path().join("two.txt").is_file());
+}

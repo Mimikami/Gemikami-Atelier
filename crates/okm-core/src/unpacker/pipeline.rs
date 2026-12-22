@@ -1043,6 +1043,13 @@ struct LayerOutcome {
     committed_paths: Vec<PathBuf>,
 }
 
+fn mark_layer_cancelled(out: &mut LayerOutcome) {
+    out.ok = false;
+    out.needs_password = false;
+    out.cancelled = true;
+    out.message = "用户已取消任务".into();
+}
+
 fn extract_one_layer<F>(
     src: &Path,
     out_dir: &Path,
@@ -1085,18 +1092,26 @@ where
     };
 
     if cancel.load(Ordering::Relaxed) {
-        out.cancelled = true;
-        out.message = "用户已取消任务".into();
+        mark_layer_cancelled(&mut out);
         return out;
     }
 
     let analysis: AnalysisReport = match analyze_file(src, settings, engines) {
         Ok(a) => a,
         Err(e) => {
-            out.message = format!("文件识别失败：{e}");
+            if cancel.load(Ordering::Relaxed) {
+                mark_layer_cancelled(&mut out);
+            } else {
+                out.message = format!("文件识别失败：{e}");
+            }
             return out;
         }
     };
+
+    if cancel.load(Ordering::Relaxed) {
+        mark_layer_cancelled(&mut out);
+        return out;
+    }
 
     if analysis.package_blocked {
         out.blocked_package = true;
@@ -1133,6 +1148,10 @@ where
             percent: 5,
             message: format!("正在重组 {} 个分卷...", vinfo.found_count),
         });
+        if cancel.load(Ordering::Relaxed) {
+            mark_layer_cancelled(&mut out);
+            return out;
+        }
         if let Some(vset) = discover_volumes(src) {
             for (_, vp) in &vset.entries {
                 effective_protected.insert(norm_file_key(vp));
@@ -1140,6 +1159,10 @@ where
             }
             match assemble_volumes_zero_copy(&vset) {
                 Ok(assembled) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        mark_layer_cancelled(&mut out);
+                        return out;
+                    }
                     out.logs.push(format!(
                         "已重组 {} 个分卷（{}）",
                         vinfo.found_count,
@@ -1154,7 +1177,11 @@ where
                     _assembled_guard = Some(assembled);
                 }
                 Err(e) => {
-                    out.message = e.to_string();
+                    if cancel.load(Ordering::Relaxed) {
+                        mark_layer_cancelled(&mut out);
+                    } else {
+                        out.message = e.to_string();
+                    }
                     return out;
                 }
             }
@@ -1195,8 +1222,16 @@ where
                         percent: 25,
                         message: format!("正在提取 {} 个 MKV 附件...", atts.len()),
                     });
+                    if cancel.load(Ordering::Relaxed) {
+                        mark_layer_cancelled(&mut out);
+                        return out;
+                    }
                     match extract_mkv_attachments_via_engine(mkv_eng, src, stage.path(), &atts, cancel) {
                         Ok(cnt) => {
+                            if cancel.load(Ordering::Relaxed) {
+                                mark_layer_cancelled(&mut out);
+                                return out;
+                            }
                             let committed = match commit_staged_files(
                                 stage.path(),
                                 out_dir,
@@ -1207,11 +1242,16 @@ where
                             ) {
                                 Ok(c) => c,
                                 Err(e) => {
-                                    out.message = e.to_string();
+                                    if cancel.load(Ordering::Relaxed) {
+                                        mark_layer_cancelled(&mut out);
+                                    } else {
+                                        out.message = e.to_string();
+                                    }
                                     return out;
                                 }
                             };
                             out.ok = true;
+                            out.cancelled = cancel.load(Ordering::Relaxed);
                             out.layers = 1;
                             out.files_committed = committed.files_committed;
                             out.skipped_conflicts = committed.skipped_conflicts;
@@ -1222,7 +1262,11 @@ where
                             return out;
                         }
                         Err(e) => {
-                            out.message = e.to_string();
+                            if cancel.load(Ordering::Relaxed) {
+                                mark_layer_cancelled(&mut out);
+                            } else {
+                                out.message = e.to_string();
+                            }
                             return out;
                         }
                     }
@@ -1247,9 +1291,16 @@ where
                         percent: 15,
                         message: analysis.detail.clone(),
                     });
+                    if cancel.load(Ordering::Relaxed) {
+                        mark_layer_cancelled(&mut out);
+                        return out;
+                    }
                     if let Err(e) = carve_tail(src, analysis.payload_offset, &carved, cancel) {
-                        out.cancelled = cancel.load(Ordering::Relaxed);
-                        out.message = e.to_string();
+                        if cancel.load(Ordering::Relaxed) {
+                            mark_layer_cancelled(&mut out);
+                        } else {
+                            out.message = e.to_string();
+                        }
                         return out;
                     }
                     out.logs.push(analysis.detail.clone());
@@ -1289,9 +1340,16 @@ where
                         percent: 15,
                         message: analysis.detail.clone(),
                     });
+                    if cancel.load(Ordering::Relaxed) {
+                        mark_layer_cancelled(&mut out);
+                        return out;
+                    }
                     if let Err(e) = apate_restore(src, &ap, &restored, cancel) {
-                        out.cancelled = cancel.load(Ordering::Relaxed);
-                        out.message = e.to_string();
+                        if cancel.load(Ordering::Relaxed) {
+                            mark_layer_cancelled(&mut out);
+                        } else {
+                            out.message = e.to_string();
+                        }
                         return out;
                     }
                     out.logs.push(analysis.detail.clone());
@@ -1324,6 +1382,10 @@ where
                         percent: 20,
                         message: format!("正在解密 {}...", analysis.label),
                     });
+                    if cancel.load(Ordering::Relaxed) {
+                        mark_layer_cancelled(&mut out);
+                        return out;
+                    }
                     match decrypt_enc_file(
                         src,
                         &analysis.kind,
@@ -1333,6 +1395,10 @@ where
                         cancel,
                     ) {
                         Ok(dec) => {
+                            if cancel.load(Ordering::Relaxed) {
+                                mark_layer_cancelled(&mut out);
+                                return out;
+                            }
                             out.logs.push(format!("已通过 {} 解密", dec.scheme));
                             out.password_used = dec.password_used;
                             // Inspect decrypted output: if it's an archive, continue extracting;
@@ -1355,6 +1421,10 @@ where
                                 prep_layers += 1;
                                 temp_prep_dir = Some(td);
                             } else {
+                                if cancel.load(Ordering::Relaxed) {
+                                    mark_layer_cancelled(&mut out);
+                                    return out;
+                                }
                                 let target_name = file_name
                                     .strip_suffix(".enc")
                                     .or_else(|| file_name.strip_suffix(".aes"))
@@ -1376,11 +1446,16 @@ where
                                 ) {
                                     Ok(c) => c,
                                     Err(e) => {
-                                        out.message = e.to_string();
+                                        if cancel.load(Ordering::Relaxed) {
+                                            mark_layer_cancelled(&mut out);
+                                        } else {
+                                            out.message = e.to_string();
+                                        }
                                         return out;
                                     }
                                 };
                                 out.ok = true;
+                                out.cancelled = cancel.load(Ordering::Relaxed);
                                 out.layers = 1;
                                 out.files_committed = committed.files_committed;
                                 out.skipped_conflicts = committed.skipped_conflicts;
@@ -1410,6 +1485,11 @@ where
         }
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        mark_layer_cancelled(&mut out);
+        return out;
+    }
+
     // ---- Stage 4: Password resolution (always probe encryption first so manual_pw is never forced onto unencrypted layers)
     let is_zip = matches!(current_kind.as_str(), "zip" | "zip_empty" | "zip_spanned");
     let mut effective_candidates: Vec<String> = Vec::new();
@@ -1437,13 +1517,28 @@ where
             percent: 25,
             message: "正在内存并发核验 ZIP 密码字典...".into(),
         });
+        if cancel.load(Ordering::Relaxed) {
+            mark_layer_cancelled(&mut out);
+            return out;
+        }
         match probe_zip_password_parallel(&working_path, &effective_candidates, cancel) {
-            Ok(ZipProbeResult::NotEncrypted) => String::new(),
-            Ok(ZipProbeResult::Matched(pw)) => pw,
+            Ok(ZipProbeResult::NotEncrypted) => {
+                if cancel.load(Ordering::Relaxed) {
+                    mark_layer_cancelled(&mut out);
+                    return out;
+                }
+                String::new()
+            }
+            Ok(ZipProbeResult::Matched(pw)) => {
+                if cancel.load(Ordering::Relaxed) {
+                    mark_layer_cancelled(&mut out);
+                    return out;
+                }
+                pw
+            }
             Ok(ZipProbeResult::NotFound) => {
                 if cancel.load(Ordering::Relaxed) {
-                    out.cancelled = true;
-                    out.message = "用户已取消任务".into();
+                    mark_layer_cancelled(&mut out);
                 } else {
                     out.needs_password = true;
                     out.message = if !manual_pw.is_empty() {
@@ -1455,6 +1550,10 @@ where
                 return out;
             }
             Err(_) => {
+                if cancel.load(Ordering::Relaxed) {
+                    mark_layer_cancelled(&mut out);
+                    return out;
+                }
                 // Carved/spanned ZIP might not be readable by standalone parser; fall through to engine
                 manual_pw.to_string()
             }
@@ -1474,6 +1573,10 @@ where
             percent: 25,
             message: "正在并发探测压缩包密码...".into(),
         });
+        if cancel.load(Ordering::Relaxed) {
+            mark_layer_cancelled(&mut out);
+            return out;
+        }
         match probe_engine_password_parallel(
             engines,
             &working_path,
@@ -1481,12 +1584,23 @@ where
             &effective_candidates,
             cancel,
         ) {
-            EngineProbeResult::NotEncrypted => String::new(),
-            EngineProbeResult::Matched(pw) => pw,
+            EngineProbeResult::NotEncrypted => {
+                if cancel.load(Ordering::Relaxed) {
+                    mark_layer_cancelled(&mut out);
+                    return out;
+                }
+                String::new()
+            }
+            EngineProbeResult::Matched(pw) => {
+                if cancel.load(Ordering::Relaxed) {
+                    mark_layer_cancelled(&mut out);
+                    return out;
+                }
+                pw
+            }
             EngineProbeResult::NotFound => {
                 if cancel.load(Ordering::Relaxed) {
-                    out.cancelled = true;
-                    out.message = "用户已取消任务".into();
+                    mark_layer_cancelled(&mut out);
                 } else {
                     let fmt_name = if current_kind == "rar4" || current_kind == "rar5" {
                         "RAR"
@@ -1533,6 +1647,11 @@ fn summarize_engine_error(output: &str) -> String {
     }
 }
 
+    if cancel.load(Ordering::Relaxed) {
+        mark_layer_cancelled(&mut out);
+        return out;
+    }
+
     // ---- Stage 5: Extract into isolated staging directory
     let stage = match ScopedTempDir::create_near(out_dir, ".okm_stage_") {
         Ok(s) => s,
@@ -1569,8 +1688,16 @@ fn summarize_engine_error(output: &str) -> String {
             percent: 50,
             message: "检测到潜在路径穿越条目，已切换内置安全解压器严格拦截...".into(),
         });
+        if cancel.load(Ordering::Relaxed) {
+            mark_layer_cancelled(&mut out);
+            return out;
+        }
         match extract_zip_builtin(&working_path, stage.path(), &chosen_password, cancel) {
             Ok(rep) => {
+                if cancel.load(Ordering::Relaxed) {
+                    mark_layer_cancelled(&mut out);
+                    return out;
+                }
                 for name in rep.blocked_names {
                     out.logs.push(format!("已严格拦截越界/链接条目：{name}"));
                 }
@@ -1579,6 +1706,10 @@ fn summarize_engine_error(output: &str) -> String {
                 extracted = true;
             }
             Err(e) => {
+                if cancel.load(Ordering::Relaxed) {
+                    mark_layer_cancelled(&mut out);
+                    return out;
+                }
                 last_err = e.to_string();
                 if last_err.to_ascii_lowercase().contains("wrong password") {
                     last_wrong_pw = true;
@@ -1606,8 +1737,7 @@ fn summarize_engine_error(output: &str) -> String {
 
         for engine in ordered_engines {
             if cancel.load(Ordering::Relaxed) {
-                out.cancelled = true;
-                out.message = "用户已取消任务".into();
+                mark_layer_cancelled(&mut out);
                 return out;
             }
             if engine.kind == EngineKind::Bsdtar && !chosen_password.is_empty() {
@@ -1628,8 +1758,16 @@ fn summarize_engine_error(output: &str) -> String {
                     percent: 55,
                     message: "使用内置 Rust ZIP 兜底解压...".into(),
                 });
+                if cancel.load(Ordering::Relaxed) {
+                    mark_layer_cancelled(&mut out);
+                    return out;
+                }
                 match extract_zip_builtin(&working_path, stage.path(), &chosen_password, cancel) {
                     Ok(rep) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            mark_layer_cancelled(&mut out);
+                            return out;
+                        }
                         for name in rep.blocked_names {
                             out.logs.push(format!("已严格拦截越界/链接条目：{name}"));
                         }
@@ -1639,6 +1777,10 @@ fn summarize_engine_error(output: &str) -> String {
                         break;
                     }
                     Err(e) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            mark_layer_cancelled(&mut out);
+                            return out;
+                        }
                         last_err = e.to_string();
                         if last_err.to_ascii_lowercase().contains("wrong password") {
                             last_wrong_pw = true;
@@ -1685,9 +1827,8 @@ fn summarize_engine_error(output: &str) -> String {
             );
             match res {
                 Ok(proc_res) => {
-                    if proc_res.cancelled {
-                        out.cancelled = true;
-                        out.message = "用户已取消任务".into();
+                    if proc_res.cancelled || cancel.load(Ordering::Relaxed) {
+                        mark_layer_cancelled(&mut out);
                         return out;
                     }
                     if proc_res.aborted_wrong_pw {
@@ -1703,6 +1844,10 @@ fn summarize_engine_error(output: &str) -> String {
                     last_err = proc_res.output;
                 }
                 Err(e) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        mark_layer_cancelled(&mut out);
+                        return out;
+                    }
                     last_err = e.to_string();
                 }
             }
@@ -1713,6 +1858,10 @@ fn summarize_engine_error(output: &str) -> String {
     drop(_assembled_guard);
 
     if !extracted {
+        if cancel.load(Ordering::Relaxed) {
+            mark_layer_cancelled(&mut out);
+            return out;
+        }
         if last_wrong_pw || crate::unpacker::engines::line_has_wrong_password(&last_err) {
             out.needs_password = true;
             out.message = "密码错误，请重新输入密码".into();
@@ -1723,6 +1872,11 @@ fn summarize_engine_error(output: &str) -> String {
                 format!("解压失败：{}", summarize_engine_error(&last_err))
             };
         }
+        return out;
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        mark_layer_cancelled(&mut out);
         return out;
     }
 
@@ -1737,6 +1891,7 @@ fn summarize_engine_error(output: &str) -> String {
     ) {
         Ok(stats) => {
             out.ok = true;
+            out.cancelled = cancel.load(Ordering::Relaxed);
             out.layers = prep_layers + 1;
             out.files_committed = stats.files_committed;
             out.skipped_conflicts = stats.skipped_conflicts;
@@ -1750,7 +1905,11 @@ fn summarize_engine_error(output: &str) -> String {
             }
         }
         Err(e) => {
-            out.message = e.to_string();
+            if cancel.load(Ordering::Relaxed) {
+                mark_layer_cancelled(&mut out);
+            } else {
+                out.message = e.to_string();
+            }
         }
     }
 
@@ -1946,6 +2105,22 @@ where
             result.blocked_entries += one.blocked_entries;
 
             if !one.ok {
+                if one.cancelled || cancel.load(Ordering::Relaxed) {
+                    result.cancelled = true;
+                    result.message = if one.message.is_empty() {
+                        "用户已取消任务".into()
+                    } else {
+                        one.message
+                    };
+                    if depth == 1 {
+                        result.elapsed_sec = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
+                        if created_out_dir && count_files_recursive(&out_dir) == 0 {
+                            let _ = fs::remove_dir_all(&out_dir);
+                        }
+                        return result;
+                    }
+                    break;
+                }
                 if depth == 1 {
                     result.needs_password = one.needs_password;
                     if one.needs_password {
@@ -1954,9 +2129,9 @@ where
                             .push(src.to_string_lossy().into_owned());
                     }
                     result.blocked_package = one.blocked_package;
-                    result.cancelled = one.cancelled;
+                    result.cancelled = false;
                     result.message = one.message;
-                    result.elapsed_sec = t0.elapsed().as_secs_f64();
+                    result.elapsed_sec = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
                     if created_out_dir && count_files_recursive(&out_dir) == 0 {
                         let _ = fs::remove_dir_all(&out_dir);
                     }
@@ -2000,9 +2175,20 @@ where
                 result.engine_used = one.engine_used;
             }
 
+            if one.cancelled || cancel.load(Ordering::Relaxed) {
+                result.cancelled = true;
+                result.message = "用户已取消任务".into();
+                break;
+            }
+
             // Schedule ONLY cleanly extracted inner archives (no skipped conflicts or blocked entries)
             if depth > 1 {
-                if one.ok && !one.cancelled && one.skipped_conflicts == 0 && one.blocked_entries == 0 {
+                if one.ok
+                    && !one.cancelled
+                    && !cancel.load(Ordering::Relaxed)
+                    && one.skipped_conflicts == 0
+                    && one.blocked_entries == 0
+                {
                     let targets = if !one.consumed_volumes.is_empty() {
                         one.consumed_volumes
                     } else {
@@ -2024,6 +2210,10 @@ where
             }
         }
 
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            result.message = "用户已取消任务".into();
+        }
         if result.cancelled || !progressed {
             break;
         }
@@ -2034,6 +2224,11 @@ where
             .map(|p| norm_file_key(p))
             .collect();
         for (inner, expected_fp) in consumed_inner {
+            if cancel.load(Ordering::Relaxed) {
+                result.cancelled = true;
+                result.message = "用户已取消任务".into();
+                break;
+            }
             let inner_key = norm_file_key(&inner);
             if root_protected_keys.contains(&inner_key) || layer_committed_keys.contains(&inner_key) {
                 continue;
@@ -2049,6 +2244,12 @@ where
             }
         }
 
+        if result.cancelled || cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            result.message = "用户已取消任务".into();
+            break;
+        }
+
         if !req.recursive || depth == max_depth || result.inner_paused {
             break;
         }
@@ -2060,6 +2261,11 @@ where
             &seen_fingerprints,
             &eff_settings,
         );
+        if cancel.load(Ordering::Relaxed) {
+            result.cancelled = true;
+            result.message = "用户已取消任务".into();
+            break;
+        }
         if next_round.is_empty() {
             break;
         }
@@ -2072,7 +2278,31 @@ where
     }
 
     result.elapsed_sec = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
-    if result.inner_paused {
+    if cancel.load(Ordering::Relaxed) {
+        result.cancelled = true;
+    }
+    if result.cancelled {
+        let final_paths: Vec<PathBuf> = committed_final
+            .into_values()
+            .filter(|p| p.is_file())
+            .collect();
+        result.ok = false;
+        result.inner_paused = false;
+        result.needs_password = false;
+        result.pending_password_paths.clear();
+        result.files = final_paths.len();
+        result.message = if result.layers > 0 {
+            format!(
+                "任务已取消（已解出前 {} 层、{} 个文件，原压缩包已保留）",
+                result.layers, result.files
+            )
+        } else {
+            "用户已取消任务".into()
+        };
+        if created_out_dir && count_files_recursive(&out_dir) == 0 {
+            let _ = fs::remove_dir_all(&out_dir);
+        }
+    } else if result.inner_paused {
         let final_paths: Vec<PathBuf> = committed_final
             .into_values()
             .filter(|p| p.is_file())
@@ -2089,12 +2319,16 @@ where
             result.layers,
             names.join("、")
         );
-    } else if result.layers > 0 && !result.cancelled {
-        result.ok = true;
+    } else if result.layers > 0 {
         let can_delete_source = result.skipped_conflicts == 0 && result.blocked_entries == 0;
+        let mut aborted_by_cancel = false;
         if req.delete_source_on_success {
             if can_delete_source {
                 for (sp, expected_fp) in &src_targets {
+                    if cancel.load(Ordering::Relaxed) {
+                        aborted_by_cancel = true;
+                        break;
+                    }
                     let identity_matches = expected_fp
                         .as_ref()
                         .is_some_and(|exp| file_fingerprint(sp).as_ref() == Some(exp));
@@ -2120,18 +2354,28 @@ where
             .filter(|p| p.is_file())
             .collect();
         result.files = final_paths.len();
-        result.message = format!(
-            "共 {} 层，解出 {} 个文件，耗时 {:.2}s{}",
-            result.layers,
-            result.files,
-            result.elapsed_sec,
-            if req.delete_source_on_success && !can_delete_source {
-                "（存在跳过冲突或拦截项，已保留原压缩包）"
-            } else {
-                ""
-            }
-        );
-        result.detected_games = scan_games_in_paths(&final_paths);
+        if aborted_by_cancel {
+            result.cancelled = true;
+            result.ok = false;
+            result.message = format!(
+                "任务已取消（已解出前 {} 层、{} 个文件，原压缩包已保留）",
+                result.layers, result.files
+            );
+        } else {
+            result.ok = true;
+            result.message = format!(
+                "共 {} 层，解出 {} 个文件，耗时 {:.2}s{}",
+                result.layers,
+                result.files,
+                result.elapsed_sec,
+                if req.delete_source_on_success && !can_delete_source {
+                    "（存在跳过冲突或拦截项，已保留原压缩包）"
+                } else {
+                    ""
+                }
+            );
+            result.detected_games = scan_games_in_paths(&final_paths);
+        }
     } else {
         let final_paths: Vec<PathBuf> = committed_final
             .into_values()
@@ -2281,7 +2525,7 @@ where
         task_id: task_id.to_string(),
         succeeded,
         failed,
-        cancelled: cancel.load(Ordering::Relaxed),
+        cancelled: cancel.load(Ordering::Relaxed) || results.iter().any(|r| r.cancelled),
         results,
         warnings: Vec::new(),
     }

@@ -691,6 +691,8 @@ export default {
       passwordMissBanner: "Some encrypted files did not match your dictionary. Enter a password to retry:",
       retryWithPassword: "Retry with Password",
       innerPausedBadge: "Inner paused",
+      cancelledBadge: "Cancelled",
+      sourcePreservedBadge: "Source preserved",
       innerPasswordPlaceholder: "Enter inner password to resume in-place...",
       resumeInnerBtn: "Continue Unpacking",
       resultsTitle: "Results",

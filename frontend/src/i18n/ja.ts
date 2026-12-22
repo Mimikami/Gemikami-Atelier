@@ -691,6 +691,8 @@ export default {
       passwordMissBanner: "辞書に一致しない暗号化ファイルがあります。パスワードを入力して再試行してください：",
       retryWithPassword: "このパスワードで再試行",
       innerPausedBadge: "内層一時停止",
+      cancelledBadge: "キャンセル済み",
+      sourcePreservedBadge: "元アーカイブ保持",
       innerPasswordPlaceholder: "内層パスワードを入力してそのまま続行...",
       resumeInnerBtn: "続行して貫通解凍",
       resultsTitle: "解凍結果",

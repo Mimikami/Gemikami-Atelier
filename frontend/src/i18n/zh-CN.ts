@@ -691,6 +691,8 @@ export default {
       passwordMissBanner: "部分加密文件未在密码字典中命中，请输入密码后一键重试：",
       retryWithPassword: "用此密码重试",
       innerPausedBadge: "待续解内层",
+      cancelledBadge: "已取消",
+      sourcePreservedBadge: "已保留原压缩包",
       innerPasswordPlaceholder: "输入内层密码，直接就地继续贯穿...",
       resumeInnerBtn: "继续贯穿",
       resultsTitle: "解压结果",

@@ -694,7 +694,9 @@ onUnmounted(() => {
             ? 'border-emerald-500/30 bg-emerald-950/20'
             : r.innerPaused
               ? 'border-amber-500/40 bg-amber-950/25'
-              : 'border-rose-500/30 bg-rose-950/20'
+              : r.cancelled
+                ? 'border-amber-500/35 bg-amber-950/15'
+                : 'border-rose-500/30 bg-rose-950/20'
         "
       >
         <div class="flex flex-wrap items-start justify-between gap-3">
@@ -702,6 +704,7 @@ onUnmounted(() => {
             <div class="flex flex-wrap items-center gap-2">
               <CheckCircle2 v-if="r.ok" class="h-4 w-4 shrink-0 text-emerald-400" />
               <Lock v-else-if="r.innerPaused" class="h-4 w-4 shrink-0 text-amber-400" />
+              <AlertTriangle v-else-if="r.cancelled" class="h-4 w-4 shrink-0 text-amber-400" />
               <AlertTriangle v-else class="h-4 w-4 shrink-0 text-rose-400" />
               <span class="truncate text-sm font-semibold text-white">{{ r.fileName }}</span>
               <span
@@ -709,6 +712,18 @@ onUnmounted(() => {
                 class="rounded bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-300"
               >
                 {{ t("unpacker.workbench.innerPausedBadge") }}
+              </span>
+              <span
+                v-if="r.cancelled"
+                class="rounded bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-300"
+              >
+                {{ t("unpacker.workbench.cancelledBadge") }}
+              </span>
+              <span
+                v-if="r.cancelled && r.layers > 0"
+                class="rounded bg-slate-700/70 px-2 py-0.5 text-[11px] font-medium text-slate-200"
+              >
+                {{ t("unpacker.workbench.sourcePreservedBadge") }}
               </span>
               <span
                 v-if="r.passwordUsed"
@@ -725,7 +740,10 @@ onUnmounted(() => {
               </span>
             </div>
             <p class="text-xs text-slate-300">{{ r.message }}</p>
-            <p v-if="r.ok || r.innerPaused" class="truncate font-mono text-[11px] text-slate-400">
+            <p
+              v-if="r.ok || r.innerPaused || (r.cancelled && r.layers > 0)"
+              class="truncate font-mono text-[11px] text-slate-400"
+            >
               {{ r.outputDir }}
               <span v-if="r.engineUsed"> · {{ r.engineUsed }}</span>
               <span v-if="r.skippedConflicts > 0">
@@ -735,7 +753,7 @@ onUnmounted(() => {
           </div>
           <div class="flex shrink-0 items-center gap-2">
             <button
-              v-if="r.ok || r.innerPaused"
+              v-if="r.ok || r.innerPaused || (r.cancelled && r.layers > 0)"
               type="button"
               class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs"
               :class="
