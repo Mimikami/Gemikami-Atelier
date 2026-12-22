@@ -1123,3 +1123,154 @@ fn shared_output_excludes_old_exe_and_consumed_inner_archive() {
     assert!(dir.join("final.txt").is_file());
     assert!(!dir.join("inner.zip").exists());
 }
+
+#[test]
+fn recheck_same_name_nested_archive_preserves_payload() {
+    let td = TempDir::new("same_name_inner");
+    let leaf = build_test_zip(&[("done.txt", b"ok")], None, false);
+    let middle = build_test_zip(&[("part.zip", leaf.as_slice())], None, false);
+    let src = td.path().join("outer.zip");
+    let dir = td.path().join("out");
+    let outer = build_test_zip(&[("part.zip", middle.as_slice())], None, false);
+    fs::write(&src, outer).unwrap();
+    let req = default_req(&src, Some(&dir));
+    let result = extract_universal(
+        &src,
+        &req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "recheck",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(result.ok, "{result:?}");
+    assert!(
+        fs::read(dir.join("done.txt")).ok().as_deref() == Some(b"ok"),
+        "inner remains={}, ok={}, layers={}, files={}",
+        dir.join("part.zip").is_file(),
+        result.ok,
+        result.layers,
+        result.files
+    );
+    assert_eq!(result.files, 1);
+    assert_eq!(result.layers, 3);
+    assert!(!dir.join("part.zip").exists());
+    assert!(!dir.join("part_2.zip").exists());
+}
+
+#[test]
+fn recheck_resume_cannot_delete_same_name_payload() {
+    let td = TempDir::new("resume_same_name");
+    let dir = td.path().join("out");
+    let outer = td.path().join("outer.zip");
+    let leaf = build_test_zip(&[("done.txt", b"ok")], None, false);
+    let original = build_test_zip(&[("part.zip", leaf.as_slice())], Some("fixture"), false);
+    let bytes = build_test_zip(&[("part.zip", original.as_slice())], None, false);
+    fs::write(&outer, bytes).unwrap();
+    let paused = extract_universal(
+        &outer,
+        &default_req(&outer, Some(&dir)),
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "recheck",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(paused.inner_paused && paused.pending_password_paths.len() == 1);
+    let src = Path::new(&paused.pending_password_paths[0]);
+    let mut req = default_req(src, Some(&dir));
+    req.manual_password = "fixture".to_string();
+    req.reuse_exact_out_dir = true;
+    req.delete_source_on_success = true;
+    let result = extract_universal(
+        src,
+        &req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "recheck",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    let retained = fs::read(src).ok();
+    let extracted = fs::read(dir.join("done.txt")).ok();
+    assert!(outer.is_file());
+    assert!(
+        retained.as_ref() == Some(&original)
+            || retained.as_ref() == Some(&leaf)
+            || extracted.as_deref() == Some(b"ok"),
+        "source exists={}, payload exists={}, ok={}, layers={}, files={}",
+        src.exists(),
+        extracted.is_some(),
+        result.ok,
+        result.layers,
+        result.files
+    );
+    assert_eq!(extracted.as_deref(), Some(b"ok".as_slice()));
+    assert_eq!(result.files, 1);
+    assert!(!src.exists(), "consumed resume source should be deleted cleanly");
+}
+
+#[test]
+fn same_name_case_insensitive_three_level_nested_and_resume_max_depth_1() {
+    let td = TempDir::new("same_name_3lvl");
+    let dir = td.path().join("out");
+    let l3 = build_test_zip(&[("deep.txt", b"deep-ok")], None, false);
+    let l2 = build_test_zip(&[("PART.ZIP", l3.as_slice())], None, false);
+    let l1 = build_test_zip(&[("part.zip", l2.as_slice())], None, false);
+    let outer_bytes = build_test_zip(&[("Part.Zip", l1.as_slice())], None, false);
+    let outer = td.path().join("outer.zip");
+    fs::write(&outer, outer_bytes).unwrap();
+
+    let res = extract_universal(
+        &outer,
+        &default_req(&outer, Some(&dir)),
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "case_3lvl",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(res.ok, "{res:?}");
+    assert_eq!(fs::read(dir.join("deep.txt")).unwrap(), b"deep-ok");
+    assert_eq!(res.files, 1);
+    assert_eq!(res.layers, 4);
+
+    // Non-recursive in-place resume with same-name payload keeps new payload and deletes old source
+    let dir2 = td.path().join("out2");
+    fs::create_dir_all(&dir2).unwrap();
+    let payload_file = b"non-archive-same-name-content";
+    let src2 = dir2.join("same.zip");
+    fs::write(&src2, build_test_zip(&[("same.zip", payload_file)], None, false)).unwrap();
+    let mut req2 = default_req(&src2, Some(&dir2));
+    req2.recursive = false;
+    req2.reuse_exact_out_dir = true;
+    req2.delete_source_on_success = true;
+    let res2 = extract_universal(
+        &src2,
+        &req2,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "same_nonrec",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(res2.ok, "{res2:?}");
+    assert_eq!(res2.files, 1);
+    assert!(!src2.exists(), "original source archive should be removed");
+    assert_eq!(fs::read(dir2.join("same_2.zip")).unwrap(), payload_file);
+}

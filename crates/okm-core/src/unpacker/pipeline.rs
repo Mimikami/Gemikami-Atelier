@@ -216,7 +216,7 @@ pub fn unique_dir(base: PathBuf) -> PathBuf {
     base
 }
 
-fn unique_file_path(target: &Path) -> PathBuf {
+fn unique_file_path_not_in(target: &Path, protected_paths: &HashSet<String>) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
     let ext = target.extension().and_then(|s| s.to_str());
@@ -226,7 +226,7 @@ fn unique_file_path(target: &Path) -> PathBuf {
             _ => format!("{stem}_{n}"),
         };
         let candidate = parent.join(name);
-        if !candidate.exists() {
+        if !candidate.exists() && !protected_paths.contains(&norm_file_key(&candidate)) {
             return candidate;
         }
     }
@@ -274,6 +274,7 @@ fn commit_staged_files(
     out_dir: &Path,
     policy: ConflictPolicy,
     archive_size: u64,
+    protected_paths: &HashSet<String>,
     logs: &mut Vec<String>,
 ) -> Result<CommitStats, CoreError> {
     fs::create_dir_all(out_dir)?;
@@ -358,14 +359,23 @@ fn commit_staged_files(
                 }
             }
 
-            if dst_path.exists() {
+            let dst_key = norm_file_key(&dst_path);
+            if protected_paths.contains(&dst_key) {
+                let relocated = unique_file_path_not_in(&dst_path, protected_paths);
+                logs.push(format!(
+                    "检测到与活动输入归档同名的输出，已独立落盘保护：{} -> {}",
+                    dst_path.display(),
+                    relocated.display()
+                ));
+                dst_path = relocated;
+            } else if dst_path.exists() {
                 match policy {
                     ConflictPolicy::Skip => {
                         stats.skipped_conflicts += 1;
                         continue;
                     }
                     ConflictPolicy::Rename => {
-                        dst_path = unique_file_path(&dst_path);
+                        dst_path = unique_file_path_not_in(&dst_path, protected_paths);
                     }
                     ConflictPolicy::Overwrite => {
                         clear_readonly(&dst_path);
@@ -606,11 +616,30 @@ fn should_skip_game_exe(path: &Path) -> bool {
 }
 
 fn norm_file_key(path: &Path) -> String {
-    fs::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .replace('/', "\\")
-        .to_ascii_lowercase()
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            if let Ok(cp) = fs::canonicalize(parent) {
+                return cp.join(name);
+            }
+        }
+        path.to_path_buf()
+    });
+    let s = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+    stripped.to_ascii_lowercase()
+}
+
+fn collect_input_paths_with_volumes(path: &Path) -> Vec<PathBuf> {
+    if let Some(vset) = discover_volumes(path) {
+        let mut out: Vec<PathBuf> = vset.entries.into_iter().map(|(_, p)| p).collect();
+        let key = norm_file_key(path);
+        if !out.iter().any(|p| norm_file_key(p) == key) {
+            out.push(path.to_path_buf());
+        }
+        out
+    } else {
+        vec![path.to_path_buf()]
+    }
 }
 
 fn scan_games_in_paths(paths: &[PathBuf]) -> Vec<DetectedGameCandidate> {
@@ -749,6 +778,7 @@ fn extract_one_layer<F>(
     dict_passwords: &[String],
     manual_pw: &str,
     conflict: ConflictPolicy,
+    protected_paths: &HashSet<String>,
     depth: usize,
     item_index: usize,
     item_total: usize,
@@ -807,6 +837,9 @@ where
     let _assembled_guard;
     let mut temp_prep_dir: Option<ScopedTempDir> = None;
 
+    let mut effective_protected = protected_paths.clone();
+    effective_protected.insert(norm_file_key(src));
+
     // ---- Stage 3: Preparation (split volumes / stego / SFX / Apate / MKV / ENC)
     if let Some(ref vinfo) = analysis.volume_info {
         if !vinfo.is_complete {
@@ -829,6 +862,7 @@ where
         });
         if let Some(vset) = discover_volumes(src) {
             for (_, vp) in &vset.entries {
+                effective_protected.insert(norm_file_key(vp));
                 out.consumed_volumes.push(vp.clone());
             }
             match assemble_volumes_zero_copy(&vset) {
@@ -895,6 +929,7 @@ where
                                 out_dir,
                                 conflict,
                                 analysis.size,
+                                &effective_protected,
                                 &mut out.logs,
                             ) {
                                 Ok(c) => c,
@@ -1063,6 +1098,7 @@ where
                                     out_dir,
                                     conflict,
                                     analysis.size,
+                                    &effective_protected,
                                     &mut out.logs,
                                 ) {
                                     Ok(c) => c,
@@ -1418,7 +1454,14 @@ fn summarize_engine_error(output: &str) -> String {
     }
 
     // Commit staged files into out_dir with strict Zip-Slip & symlink guard
-    match commit_staged_files(stage.path(), out_dir, conflict, archive_size, &mut out.logs) {
+    match commit_staged_files(
+        stage.path(),
+        out_dir,
+        conflict,
+        archive_size,
+        &effective_protected,
+        &mut out.logs,
+    ) {
         Ok(stats) => {
             out.ok = true;
             out.layers = prep_layers + 1;
@@ -1503,13 +1546,25 @@ where
 
     let created_out_dir = !out_dir.exists();
     let max_depth = req.max_depth.clamp(1, 10);
-    let src_canon = fs::canonicalize(src).ok();
+    let src_targets: Vec<(PathBuf, Option<(u64, String)>)> = collect_input_paths_with_volumes(src)
+        .into_iter()
+        .map(|p| {
+            let fp = file_fingerprint(&p);
+            (p, fp)
+        })
+        .collect();
+    let root_protected_keys: HashSet<String> = src_targets
+        .iter()
+        .map(|(p, _)| norm_file_key(p))
+        .collect();
     let mut current = vec![src.to_path_buf()];
     let mut layer_dict: Vec<String> = dict_passwords.to_vec();
     let mut seen_fingerprints: HashSet<(u64, String)> = HashSet::new();
     let mut committed_final: HashMap<String, PathBuf> = HashMap::new();
-    if let Some(fp) = file_fingerprint(src) {
-        seen_fingerprints.insert(fp);
+    for (_, fp) in &src_targets {
+        if let Some(fp) = fp {
+            seen_fingerprints.insert(fp.clone());
+        }
     }
 
     for depth in 1..=max_depth {
@@ -1519,8 +1574,19 @@ where
             break;
         }
         let mut progressed = false;
-        let mut consumed_inner: Vec<PathBuf> = Vec::new();
+        let mut consumed_inner: Vec<(PathBuf, Option<(u64, String)>)> = Vec::new();
         let mut layer_committed_files: Vec<PathBuf> = Vec::new();
+        let mut layer_protected_keys: HashSet<String> = root_protected_keys.clone();
+        let mut layer_input_fps: HashMap<String, (u64, String)> = HashMap::new();
+        for item in &current {
+            for p in collect_input_paths_with_volumes(item) {
+                let k = norm_file_key(&p);
+                layer_protected_keys.insert(k.clone());
+                if let Some(fp) = file_fingerprint(&p) {
+                    layer_input_fps.insert(k, fp);
+                }
+            }
+        }
 
         for item in &current {
             if cancel.load(Ordering::Relaxed) {
@@ -1536,6 +1602,7 @@ where
                 &layer_dict,
                 req.manual_password.as_str(),
                 req.conflict,
+                &layer_protected_keys,
                 depth,
                 item_index,
                 item_total,
@@ -1605,10 +1672,15 @@ where
             // Schedule ONLY cleanly extracted inner archives (no skipped conflicts or blocked entries)
             if depth > 1 {
                 if one.ok && !one.cancelled && one.skipped_conflicts == 0 && one.blocked_entries == 0 {
-                    if !one.consumed_volumes.is_empty() {
-                        consumed_inner.extend(one.consumed_volumes);
+                    let targets = if !one.consumed_volumes.is_empty() {
+                        one.consumed_volumes
                     } else {
-                        consumed_inner.push(item.clone());
+                        vec![item.clone()]
+                    };
+                    for t in targets {
+                        let k = norm_file_key(&t);
+                        let fp = layer_input_fps.get(&k).cloned();
+                        consumed_inner.push((t, fp));
                     }
                 } else {
                     result.logs.push(format!(
@@ -1625,17 +1697,24 @@ where
             break;
         }
 
-        // Delete consumed inner archives AFTER the entire layer completes
-        for inner in consumed_inner {
-            let is_orig = match (&src_canon, fs::canonicalize(&inner).ok()) {
-                (Some(a), Some(b)) => a == &b,
-                _ => inner == src,
-            };
-            if !is_orig {
-                let inner_key = norm_file_key(&inner);
-                if fs::remove_file(&inner).is_ok() {
-                    committed_final.remove(&inner_key);
-                }
+        // Delete consumed inner archives AFTER the entire layer completes, verifying file identity
+        let layer_committed_keys: HashSet<String> = layer_committed_files
+            .iter()
+            .map(|p| norm_file_key(p))
+            .collect();
+        for (inner, expected_fp) in consumed_inner {
+            let inner_key = norm_file_key(&inner);
+            if root_protected_keys.contains(&inner_key) || layer_committed_keys.contains(&inner_key) {
+                continue;
+            }
+            let identity_matches = expected_fp
+                .as_ref()
+                .is_some_and(|exp| file_fingerprint(&inner).as_ref() == Some(exp));
+            if !identity_matches {
+                continue;
+            }
+            if fs::remove_file(&inner).is_ok() {
+                committed_final.remove(&inner_key);
             }
         }
 
@@ -1661,11 +1740,11 @@ where
     }
 
     result.elapsed_sec = (t0.elapsed().as_secs_f64() * 100.0).round() / 100.0;
-    let final_paths: Vec<PathBuf> = committed_final
-        .into_values()
-        .filter(|p| p.is_file())
-        .collect();
     if result.inner_paused {
+        let final_paths: Vec<PathBuf> = committed_final
+            .into_values()
+            .filter(|p| p.is_file())
+            .collect();
         result.ok = false;
         result.files = final_paths.len();
         let names: Vec<String> = result
@@ -1683,12 +1762,17 @@ where
         let can_delete_source = result.skipped_conflicts == 0 && result.blocked_entries == 0;
         if req.delete_source_on_success {
             if can_delete_source {
-                if let Some(vset) = discover_volumes(src) {
-                    for (_, vp) in vset.entries {
-                        let _ = fs::remove_file(vp);
+                for (sp, expected_fp) in &src_targets {
+                    let identity_matches = expected_fp
+                        .as_ref()
+                        .is_some_and(|exp| file_fingerprint(sp).as_ref() == Some(exp));
+                    if !identity_matches {
+                        continue;
                     }
-                } else {
-                    let _ = fs::remove_file(src);
+                    let sp_key = norm_file_key(sp);
+                    if fs::remove_file(sp).is_ok() {
+                        committed_final.remove(&sp_key);
+                    }
                 }
             } else {
                 result.logs.push(format!(
@@ -1699,6 +1783,10 @@ where
                 ));
             }
         }
+        let final_paths: Vec<PathBuf> = committed_final
+            .into_values()
+            .filter(|p| p.is_file())
+            .collect();
         result.files = final_paths.len();
         result.message = format!(
             "共 {} 层，解出 {} 个文件，耗时 {:.2}s{}",
@@ -1713,6 +1801,10 @@ where
         );
         result.detected_games = scan_games_in_paths(&final_paths);
     } else {
+        let final_paths: Vec<PathBuf> = committed_final
+            .into_values()
+            .filter(|p| p.is_file())
+            .collect();
         result.ok = false;
         result.files = final_paths.len();
         if created_out_dir && count_files_recursive(&out_dir) == 0 {
