@@ -964,3 +964,40 @@ fn resume_partial_skip_and_recursive_skip_preserve_archives_while_clean_deletes(
     assert_eq!(rec_res.skipped_conflicts, 1);
     assert!(rec_out.join("inner.zip").is_file(), "inner archive with conflict must be preserved");
 }
+
+#[test]
+fn audit_renamed_volumes_default_output_survives_assembled_drop() {
+    use super::pipeline::resolve_renamed_group_output_dir;
+    use super::volumes::{assemble_volumes_zero_copy, VolumeFamily, VolumeSet};
+
+    let td = TempDir::new("renamed_vol_out");
+    let part1 = td.path().join("opaque_a.bin");
+    let part2 = td.path().join("opaque_b.bin");
+    fs::write(&part1, b"part1").unwrap();
+    fs::write(&part2, b"part2").unwrap();
+
+    let vset = VolumeSet {
+        family: VolumeFamily::NumericSplit,
+        stem: "archive.7z".into(),
+        first_index: 1,
+        entries: vec![(1, part1.clone()), (2, part2.clone())],
+        missing_indices: Vec::new(),
+        missing_message: None,
+    };
+    let assembled = assemble_volumes_zero_copy(&vset).unwrap();
+    let req = default_req(&part1, None);
+    let persistent_out = resolve_renamed_group_output_dir(&part1, &req);
+    assert!(
+        !persistent_out.starts_with(&assembled.dir),
+        "persistent output dir {:?} must not live inside temp staging dir {:?}",
+        persistent_out,
+        assembled.dir
+    );
+    fs::create_dir_all(&persistent_out).unwrap();
+    let marker = persistent_out.join("extracted.txt");
+    fs::write(&marker, b"persisted").unwrap();
+
+    drop(assembled);
+    assert!(marker.is_file(), "output must survive AssembledVolumes drop");
+    assert_eq!(fs::read(&marker).unwrap(), b"persisted");
+}

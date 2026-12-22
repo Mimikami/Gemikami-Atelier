@@ -1653,6 +1653,22 @@ where
     result
 }
 
+/// Resolves the persistent output directory for a renamed split-volume group from the
+/// user's original first volume path (never from the temporary assembled staging dir).
+pub fn resolve_renamed_group_output_dir(orig_first: &Path, req: &ExtractRequest) -> PathBuf {
+    let out_root = req
+        .out_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut out_dir = resolve_output_dir(orig_first, out_root.as_deref(), req.naming, req.subfolder);
+    if !req.reuse_exact_out_dir && (out_root.is_none() || req.subfolder) {
+        out_dir = unique_dir(out_dir);
+    }
+    out_dir
+}
+
 /// Runs a batch extraction across multiple files/directories, deduplicating split volumes
 /// and probing renamed encrypted-header volume sets when detected.
 pub fn extract_batch<F>(
@@ -1687,11 +1703,24 @@ where
             for p in &group {
                 handled_renamed.insert(p.to_string_lossy().to_ascii_lowercase());
             }
+            let orig_first = &group[0];
+            let persistent_out_dir = resolve_renamed_group_output_dir(orig_first, req);
+            let safe_out_dir = if persistent_out_dir.starts_with(&assembled.dir) {
+                let fallback_parent = orig_first
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."));
+                unique_dir(fallback_parent.join(format!("{}_unpacked", stem_for_output(orig_first))))
+            } else {
+                persistent_out_dir
+            };
             let mut sub_req = req.clone();
             if sub_req.manual_password.is_empty() && !matched_pw.is_empty() {
                 sub_req.manual_password = matched_pw;
             }
-            let r = extract_universal(
+            sub_req.out_root = Some(safe_out_dir.to_string_lossy().into_owned());
+            sub_req.subfolder = false;
+            sub_req.reuse_exact_out_dir = true;
+            let mut r = extract_universal(
                 &assembled.first_volume,
                 &sub_req,
                 settings,
@@ -1703,6 +1732,14 @@ where
                 cancel,
                 &mut on_progress,
             );
+            r.src_path = orig_first.to_string_lossy().into_owned();
+            r.file_name = orig_first
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let orig_list: Vec<String> = group.iter().map(|p| p.display().to_string()).collect();
+            r.logs.push(format!("原始改名分卷列表：{}", orig_list.join(", ")));
             if !r.password_used.is_empty() {
                 store.record_hit(&r.password_used, settings.auto_save_password);
             }
