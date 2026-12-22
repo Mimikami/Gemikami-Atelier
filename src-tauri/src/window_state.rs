@@ -252,9 +252,37 @@ impl WindowStateTracker {
     }
 }
 
+#[cfg(windows)]
+fn query_win32_min_max(window: &WebviewWindow) -> Option<(bool, bool)> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsIconic(hwnd: *mut std::ffi::c_void) -> i32;
+        fn IsZoomed(hwnd: *mut std::ffi::c_void) -> i32;
+    }
+    let hwnd = window.hwnd().ok()?;
+    let raw = hwnd.0 as *mut std::ffi::c_void;
+    if raw.is_null() {
+        return None;
+    }
+    unsafe { Some((IsIconic(raw) != 0, IsZoomed(raw) != 0)) }
+}
+
 fn capture_window_snapshot(window: &WebviewWindow) -> (bool, bool, Option<(u32, u32)>, Option<(i32, i32)>) {
-    let minimized = window.is_minimized().unwrap_or(false);
-    let maximized = window.is_maximized().unwrap_or(false);
+    #[cfg(windows)]
+    let (minimized, maximized) = query_win32_min_max(window).unwrap_or_else(|| {
+        (
+            window.is_minimized().unwrap_or(false),
+            window.is_maximized().unwrap_or(false),
+        )
+    });
+    #[cfg(not(windows))]
+    let (minimized, maximized) = (
+        window.is_minimized().unwrap_or(false),
+        window.is_maximized().unwrap_or(false),
+    );
+    if minimized || maximized {
+        return (minimized, maximized, None, None);
+    }
     let inner_size = window.inner_size().ok().map(|s| (s.width, s.height));
     let outer_pos = window.outer_position().ok().map(|p| (p.x, p.y));
     (minimized, maximized, inner_size, outer_pos)
@@ -286,6 +314,7 @@ pub fn restore_and_track_main_window(window: &WebviewWindow) {
         .collect();
 
     let saved = WindowState::load(&path);
+    let mut should_maximize = false;
     let initial_state = if let Some(saved_state) = saved {
         let placement = resolve_window_placement(&saved_state, &monitors, primary_idx);
         let _ = window.set_size(PhysicalSize::new(placement.width, placement.height));
@@ -296,9 +325,7 @@ pub fn restore_and_track_main_window(window: &WebviewWindow) {
         } else {
             let _ = window.center();
         }
-        if placement.maximized {
-            let _ = window.maximize();
-        }
+        should_maximize = placement.maximized;
         WindowState {
             width: placement.width,
             height: placement.height,
@@ -324,8 +351,12 @@ pub fn restore_and_track_main_window(window: &WebviewWindow) {
         }
     };
 
-    // Always ensure the main window becomes visible even if restoring state encountered an error.
+    // Always show the window before maximizing so tao invokes ShowWindow(SW_MAXIMIZE)
+    // instead of injecting WS_MAXIMIZE while hidden (which breaks Restore on Windows).
     let _ = window.show();
+    if should_maximize {
+        let _ = window.maximize();
+    }
     let _ = window.set_focus();
 
     let tracker = Arc::new(Mutex::new(WindowStateTracker::new(initial_state)));
@@ -365,7 +396,7 @@ pub fn restore_and_track_main_window(window: &WebviewWindow) {
                 });
             }
         }
-        WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => {
+        WindowEvent::CloseRequested { .. } => {
             let (minimized, maximized, inner_size, outer_pos) = capture_window_snapshot(&win_for_events);
             let snapshot = tracker.lock().ok().and_then(|mut t| {
                 let _ = t.record_snapshot(minimized, maximized, inner_size, outer_pos);
@@ -383,6 +414,22 @@ pub fn restore_and_track_main_window(window: &WebviewWindow) {
                         "warn",
                         "window-state",
                         &format!("Failed to flush window state on close: {e}"),
+                    );
+                }
+            }
+        }
+        WindowEvent::Destroyed => {
+            // Do not re-query HWND during destruction; only flush any remaining dirty snapshot.
+            let snapshot = tracker
+                .lock()
+                .ok()
+                .and_then(|mut t| t.take_dirty_snapshot());
+            if let Some(st) = snapshot {
+                if let Err(e) = st.save_atomic(&path) {
+                    okm_core::logging::append_default_log(
+                        "warn",
+                        "window-state",
+                        &format!("Failed to flush window state on destroy: {e}"),
                     );
                 }
             }
@@ -585,5 +632,28 @@ mod tests {
         // Restoring from maximize clears flag and updates normal bounds
         assert!(tracker.record_snapshot(false, false, Some((1400, 900)), Some((200, 120))));
         assert!(!tracker.snapshot().maximized);
+    }
+
+    #[test]
+    fn tracker_ignores_none_bounds_when_maximized_snapshot_captured() {
+        let initial = WindowState {
+            width: 1280,
+            height: 800,
+            x: Some(150),
+            y: Some(100),
+            maximized: false,
+        };
+        let mut tracker = WindowStateTracker::new(initial);
+        assert!(tracker.record_snapshot(false, true, None, None));
+        assert_eq!(
+            tracker.snapshot(),
+            WindowState {
+                width: 1280,
+                height: 800,
+                x: Some(150),
+                y: Some(100),
+                maximized: true,
+            }
+        );
     }
 }
