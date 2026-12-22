@@ -74,7 +74,7 @@ const themeOptions: { id: ThemeMode; labelKey: string; icon: unknown }[] = [
             {{ t("app.name") }}
           </div>
           <div class="flex items-center gap-1.5 text-[11px] text-slate-400">
-            <span>v{{ store.appInfo?.version ?? "0.3.1" }} · GPL-3.0</span>
+            <span>v{{ store.appInfo?.version ?? "0.3.2" }} · GPL-3.0</span>
             <button
               v-if="store.updateCheck?.hasUpdate"
               type="button"
