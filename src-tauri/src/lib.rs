@@ -2292,6 +2292,7 @@ pub fn run() {
             save_update_settings,
             get_last_update_error,
             clear_last_update_error,
+            confirm_update_startup,
             check_for_updates,
             download_and_stage_update,
             cancel_update_download,
@@ -2514,6 +2515,14 @@ fn get_last_update_error(
 #[tauri::command]
 fn clear_last_update_error(state: State<'_, AppState>) {
     state.updater.clear_last_error();
+}
+
+#[tauri::command]
+async fn confirm_update_startup(state: State<'_, AppState>) -> Result<bool, String> {
+    let updater = Arc::clone(&state.updater);
+    tokio::task::spawn_blocking(move || updater.confirm_startup())
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -181,9 +181,30 @@ fn remove_path_best_effort(path: &Path) {
     }
 }
 
+fn append_update_log_in(install_root: &Path, msg: &str) {
+    let log_path = install_root.join("logs").join("okm-update.log");
+    if let Some(parent) = log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "[{}] {}", now_rfc3339_utc_approx(), msg);
+    }
+}
+
 /// Confirms startup of a newly updated version and removes only that confirmed update's
-/// backup/staging artifacts. Safe to call on every startup.
-pub fn confirm_update_startup(install_root: &Path, current_version: &str) {
+/// backup/staging artifacts. Strictly writes the confirmation signal atomically first,
+/// then persists `update_state.json = "confirmed"` atomically, and only cleans up
+/// error/backup/extracted artifacts after both writes succeed. If any step fails,
+/// rollback backups and the `launching` state are preserved so confirmation can be retried.
+pub fn try_confirm_update_startup(
+    install_root: &Path,
+    current_version: &str,
+) -> Result<bool, CoreError> {
     let env_id = std::env::var("OKM_UPDATE_ID")
         .ok()
         .map(|s| s.trim().to_string())
@@ -193,55 +214,95 @@ pub fn confirm_update_startup(install_root: &Path, current_version: &str) {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut state = read_update_state_in(install_root);
+    let state = read_update_state_in(install_root);
+    let is_pending = |s: &UpdateTaskState| matches!(s.stage.as_str(), "replaced" | "launching");
     let matches_env = env_id
         .as_deref()
-        .is_some_and(|id| state.as_ref().is_some_and(|s| s.update_id == id));
+        .is_some_and(|id| state.as_ref().is_some_and(|s| s.update_id == id && is_pending(s)));
     let matches_pending_version = state.as_ref().is_some_and(|s| {
-        matches!(s.stage.as_str(), "replaced" | "launching")
-            && compare_versions(current_version, &s.version) == Ordering::Equal
+        is_pending(s) && compare_versions(current_version, &s.version) == Ordering::Equal
     });
 
     if !matches_env && !matches_pending_version {
+        if let Some(st) = state.as_ref() {
+            if st.stage == "confirmed"
+                || st.stage == "rollback_complete"
+                || st.stage == "rollback_incomplete"
+            {
+                return Ok(false);
+            }
+        }
         if let (Some(id), Some(cf)) = (env_id.as_deref(), env_confirm.as_deref()) {
             let cf_path = PathBuf::from(cf);
-            if let Some(parent) = cf_path.parent() {
-                let _ = fs::create_dir_all(parent);
+            if cf_path.is_dir() {
+                return Err(CoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("confirm file path is a directory: {}", cf_path.display()),
+                )));
             }
-            let _ = fs::write(&cf_path, id.as_bytes());
+            crate::storage::write_bytes_atomic_replace(&cf_path, id.as_bytes())?;
+            return Ok(true);
         }
-        return;
+        return Ok(false);
     }
 
-    if let Some(ref mut st) = state {
-        let confirm_target = env_confirm
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                if st.confirm_file.trim().is_empty() {
-                    None
-                } else {
-                    Some(st.confirm_file.as_str())
-                }
-            });
-        if let Some(cf) = confirm_target {
-            let cf_path = PathBuf::from(cf);
-            if let Some(parent) = cf_path.parent() {
-                let _ = fs::create_dir_all(parent);
+    let Some(st) = state else {
+        return Ok(false);
+    };
+
+    let confirm_target = env_confirm
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if st.confirm_file.trim().is_empty() {
+                None
+            } else {
+                Some(st.confirm_file.as_str())
             }
-            let _ = fs::write(&cf_path, st.update_id.as_bytes());
+        });
+
+    let mut written_confirm_path: Option<PathBuf> = None;
+    if let Some(cf) = confirm_target {
+        let cf_path = PathBuf::from(cf);
+        if cf_path.is_dir() {
+            return Err(CoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("confirm file path is a directory: {}", cf_path.display()),
+            )));
         }
-        let _ = fs::remove_file(install_root.join("data").join("update_last_error.json"));
-        if !st.backup_dir.trim().is_empty() {
-            remove_path_best_effort(Path::new(&st.backup_dir));
+        crate::storage::write_bytes_atomic_replace(&cf_path, st.update_id.as_bytes())?;
+        written_confirm_path = Some(cf_path);
+    }
+
+    let mut next_state = st.clone();
+    next_state.stage = "confirmed".to_string();
+    next_state.updated_at = now_rfc3339_utc_approx();
+    if let Err(e) = write_update_state_in(install_root, &next_state) {
+        if let Some(ref cf_path) = written_confirm_path {
+            let _ = fs::remove_file(cf_path);
         }
-        if !st.stage_dir.trim().is_empty() {
-            let extracted = Path::new(&st.stage_dir).join("extracted");
-            remove_path_best_effort(&extracted);
-        }
-        st.stage = "confirmed".to_string();
-        st.updated_at = now_rfc3339_utc_approx();
-        let _ = write_update_state_in(install_root, st);
+        return Err(e);
+    }
+
+    let _ = fs::remove_file(install_root.join("data").join("update_last_error.json"));
+    if !st.backup_dir.trim().is_empty() {
+        remove_path_best_effort(Path::new(&st.backup_dir));
+    }
+    if !st.stage_dir.trim().is_empty() {
+        let extracted = Path::new(&st.stage_dir).join("extracted");
+        remove_path_best_effort(&extracted);
+    }
+    Ok(true)
+}
+
+/// Confirms startup of a newly updated version and removes only that confirmed update's
+/// backup/staging artifacts. Safe to call on every startup.
+pub fn confirm_update_startup(install_root: &Path, current_version: &str) {
+    if let Err(e) = try_confirm_update_startup(install_root, current_version) {
+        append_update_log_in(
+            install_root,
+            &format!("Startup confirmation failed (backup preserved for retry): {e}"),
+        );
     }
 }
 
@@ -275,23 +336,30 @@ pub fn clear_last_update_error() {
 }
 
 pub fn cleanup_stale_update_artifacts(root: &Path) {
-    let mut protected_keys = std::collections::HashSet::new();
+    let Some(st) = read_update_state_in(root) else {
+        // Missing or unreadable update_state.json: preserve all update artifacts.
+        return;
+    };
+    if st.stage != "confirmed" {
+        return;
+    }
+
     let mut confirmed_keys = std::collections::HashSet::new();
-    if let Some(st) = read_update_state_in(root) {
-        let keys = [&st.backup_dir, &st.stage_dir];
-        if st.stage == "confirmed" {
-            for k in keys {
-                if !k.trim().is_empty() {
-                    confirmed_keys.insert(norm_dir_key(Path::new(k)));
-                }
-            }
-        } else {
-            for k in keys {
-                if !k.trim().is_empty() {
-                    protected_keys.insert(norm_dir_key(Path::new(k)));
-                }
-            }
+    for k in [&st.backup_dir, &st.stage_dir] {
+        if !k.trim().is_empty() {
+            confirmed_keys.insert(norm_dir_key(Path::new(k)));
         }
+    }
+
+    if !st.confirm_file.trim().is_empty() {
+        let cf = Path::new(&st.confirm_file);
+        if cf.is_file() {
+            let _ = fs::remove_file(cf);
+        }
+    }
+
+    if confirmed_keys.is_empty() {
+        return;
     }
 
     let rd = match fs::read_dir(root) {
@@ -306,10 +374,7 @@ pub fn cleanup_stale_update_artifacts(root: &Path) {
         }
         let p = entry.path();
         let key = norm_dir_key(&p);
-        if protected_keys.contains(&key) {
-            continue;
-        }
-        if !protected_keys.is_empty() && name_s.starts_with(".okm_update_backup_") {
+        if !confirmed_keys.contains(&key) {
             continue;
         }
         remove_path_best_effort(&p);
@@ -952,14 +1017,46 @@ function Remove-DirForce([string]$dir) {
   } catch {}
 }
 
+function Write-TextAtomic([string]$targetPath, [string]$content) {
+  $dir = [System.IO.Path]::GetDirectoryName($targetPath)
+  if ($dir -and -not [System.IO.Directory]::Exists($dir)) {
+    [System.IO.Directory]::CreateDirectory($dir) | Out-Null
+  }
+  $tmp = "$targetPath.$([System.Guid]::NewGuid().ToString('N')).tmp"
+  try {
+    [System.IO.File]::WriteAllText($tmp, $content, (New-Object System.Text.UTF8Encoding($false)))
+    Clear-ReadOnly $targetPath
+    $moved = $false
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+      try {
+        if ([System.IO.File]::Exists($targetPath)) {
+          [System.IO.File]::Replace($tmp, $targetPath, [NullString]::Value, $true)
+        } else {
+          [System.IO.File]::Move($tmp, $targetPath)
+        }
+        $moved = $true
+        break
+      } catch {
+        if ($attempt -eq 4) { throw }
+        Start-Sleep -Milliseconds 50
+      }
+    }
+    if (-not $moved) {
+      throw "Atomic replace failed for $targetPath"
+    }
+  } finally {
+    try {
+      if ([System.IO.File]::Exists($tmp)) {
+        [System.IO.File]::Delete($tmp)
+      }
+    } catch {}
+  }
+}
+
 function Write-UpdateState([string]$stage) {
   if ($null -eq $m -or -not $m.stateFile) { return }
   try {
     $sf = [string]$m.stateFile
-    $sdir = [System.IO.Path]::GetDirectoryName($sf)
-    if ($sdir -and -not [System.IO.Directory]::Exists($sdir)) {
-      [System.IO.Directory]::CreateDirectory($sdir) | Out-Null
-    }
     $stateObj = @{
       updateId    = [string]$m.updateId
       version     = [string]$m.version
@@ -969,14 +1066,10 @@ function Write-UpdateState([string]$stage) {
       confirmFile = [string]$m.confirmFile
       updatedAt   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     } | ConvertTo-Json
-    $tmp = "$sf.tmp"
-    [System.IO.File]::WriteAllText($tmp, $stateObj, (New-Object System.Text.UTF8Encoding($false)))
-    if ([System.IO.File]::Exists($sf)) {
-      Clear-ReadOnly $sf
-      [System.IO.File]::Delete($sf)
-    }
-    [System.IO.File]::Move($tmp, $sf)
-  } catch {}
+    Write-TextAtomic $sf $stateObj
+  } catch {
+    Write-UpdateLog "Warning: failed to persist update state '$stage': $($_.Exception.Message)"
+  }
 }
 
 function Test-UpdateConfirmed([string]$confirmFile, [string]$expectedId) {
@@ -1094,7 +1187,7 @@ try {
 
   $updateId = [string]$m.updateId
   $confirmFile = [string]$m.confirmFile
-  $confirmTimeoutMs = 5000
+  $confirmTimeoutMs = 15000
   if ($null -ne $m.PSObject.Properties['confirmTimeoutMs'] -and [int]$m.confirmTimeoutMs -ge 0) {
     $confirmTimeoutMs = [int]$m.confirmTimeoutMs
   }
@@ -1117,11 +1210,11 @@ try {
     $psi.EnvironmentVariables['OKM_UPDATE_CONFIRM_FILE'] = $confirmFile
   }
 
+  Write-UpdateState 'launching'
   $newProc = [System.Diagnostics.Process]::Start($psi)
   if ($null -eq $newProc) {
     throw "Failed to start new version process: Process.Start returned null"
   }
-  Write-UpdateState 'launching'
 
   $confirmed = $false
   $confirmDeadline = (Get-Date).AddMilliseconds($confirmTimeoutMs)
@@ -1153,17 +1246,9 @@ try {
   $newProc.Dispose()
 
   if ($confirmed) {
-    if ($m.errorFile) {
-      try { Delete-FileForce ([string]$m.errorFile) } catch {}
-    }
     if ($confirmFile) {
       try { Delete-FileForce $confirmFile } catch {}
     }
-    Remove-DirForce ([string]$m.backupDir)
-    if ($m.stageDir) {
-      Remove-DirForce (Join-Path ([string]$m.stageDir) 'extracted')
-    }
-    Write-UpdateState 'confirmed'
     Write-UpdateLog "Update v$($m.version) confirmed and applied successfully."
   } else {
     Write-UpdateLog "New version still starting (PID=$newProcPid); keeping backup until app confirms startup."
@@ -1204,17 +1289,13 @@ try {
     }
     try {
       $errFile = [string]$m.errorFile
-      $errDir = [System.IO.Path]::GetDirectoryName($errFile)
-      if ($errDir -and -not [System.IO.Directory]::Exists($errDir)) {
-        [System.IO.Directory]::CreateDirectory($errDir) | Out-Null
-      }
       $obj = @{
         timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         version   = [string]$m.version
         error     = [string]$errMsg
         rollbackIncomplete = ($restoreFailures.Count -gt 0)
       } | ConvertTo-Json
-      [System.IO.File]::WriteAllText($errFile, $obj, (New-Object System.Text.UTF8Encoding($false)))
+      Write-TextAtomic $errFile $obj
     } catch {}
     if ($restoreFailures.Count -eq 0 -and $exePath -and [System.IO.File]::Exists($exePath)) {
       try {
@@ -1354,7 +1435,7 @@ pub fn prepare_and_spawn_updater(
         current_pid,
         15,
         400,
-        5000,
+        15_000,
         true,
         None,
     )
@@ -1941,5 +2022,221 @@ mod tests {
         assert!(!parsed.error.trim().is_empty());
 
         let _ = fs::remove_dir_all(&install_dir);
+    }
+
+    #[test]
+    fn recheck_failed_ack_keeps_rollback_files() {
+        assert!(std::env::var_os("OKM_UPDATE_CONFIRM_FILE").is_none());
+        let root = std::env::temp_dir().join(format!("okm_recheck_{}", Uuid::new_v4().simple()));
+        let backup = root.join(".okm_update_backup_12345678");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("prev.txt"), b"old").unwrap();
+        let ack = root.join("data/ack.txt");
+        // A directory at the requested file path forces a portable write failure.
+        fs::create_dir_all(&ack).unwrap();
+        write_update_state_in(
+            &root,
+            &UpdateTaskState {
+                update_id: "fresh".into(),
+                version: "0.4.0".into(),
+                stage: "launching".into(),
+                backup_dir: backup.display().to_string(),
+                stage_dir: String::new(),
+                confirm_file: ack.display().to_string(),
+                updated_at: "1".into(),
+            },
+        )
+        .unwrap();
+        confirm_update_startup(&root, "0.4.0");
+        let state = read_update_state_in(&root).unwrap();
+        let observed = (ack.is_file(), backup.join("prev.txt").is_file(), state.stage);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(observed, (false, true, "launching".to_string()));
+    }
+
+    #[test]
+    fn recheck_unreadable_state_preserves_unknown_backup() {
+        let root = std::env::temp_dir().join(format!("okm_recheck_{}", Uuid::new_v4().simple()));
+        let backup = root.join(".okm_update_backup_12345678");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("prev.txt"), b"old").unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(update_state_path_in(&root), b"{").unwrap();
+        cleanup_stale_update_artifacts(&root);
+        let retained = backup.join("prev.txt").is_file();
+        let _ = fs::remove_dir_all(&root);
+        assert!(retained, "deleted a backup without a readable update record");
+    }
+
+    #[test]
+    fn cleanup_stale_update_artifacts_strict_whitelist_preserves_missing_and_unlisted() {
+        let root = std::env::temp_dir().join(format!("okm_upd_wl_{}", Uuid::new_v4().simple()));
+        let known_backup = root.join(".okm_update_backup_aaaaaaaa");
+        let unknown_backup = root.join(".okm_update_backup_bbbbbbbb");
+        let known_stage = root.join(".okm_update_stage_0.4.0_aaaa");
+        let unknown_stage = root.join(".okm_update_stage_0.4.0_bbbb");
+        let confirm_file = root.join("data").join("update_confirmed_id1.txt");
+        fs::create_dir_all(&known_backup).unwrap();
+        fs::create_dir_all(&unknown_backup).unwrap();
+        fs::create_dir_all(&known_stage).unwrap();
+        fs::create_dir_all(&unknown_stage).unwrap();
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(known_backup.join("old.txt"), b"old").unwrap();
+        fs::write(unknown_backup.join("keep.txt"), b"keep").unwrap();
+        fs::write(&confirm_file, b"id1").unwrap();
+
+        // Missing update_state.json must preserve everything.
+        cleanup_stale_update_artifacts(&root);
+        assert!(known_backup.join("old.txt").is_file());
+        assert!(unknown_backup.join("keep.txt").is_file());
+        assert!(known_stage.is_dir());
+        assert!(unknown_stage.is_dir());
+
+        // Confirmed state must only delete whitelisted backup/stage and confirm_file.
+        write_update_state_in(
+            &root,
+            &UpdateTaskState {
+                update_id: "id1".into(),
+                version: "0.4.0".into(),
+                stage: "confirmed".into(),
+                backup_dir: known_backup.display().to_string(),
+                stage_dir: known_stage.display().to_string(),
+                confirm_file: confirm_file.display().to_string(),
+                updated_at: "1".into(),
+            },
+        )
+        .unwrap();
+        cleanup_stale_update_artifacts(&root);
+        assert!(!known_backup.exists());
+        assert!(!known_stage.exists());
+        assert!(!confirm_file.exists());
+        assert!(unknown_backup.join("keep.txt").is_file());
+        assert!(unknown_stage.is_dir());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_updater_preserves_backup_on_confirm_timeout_and_allows_late_confirm() {
+        use std::time::{Duration, Instant};
+
+        let sys_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+        let whoami = sys_root.join("System32").join("whoami.exe");
+        let ps_exe = resolve_windows_powershell();
+        assert!(whoami.is_file() && ps_exe.is_file());
+
+        let install_dir = std::env::temp_dir().join(format!("okm_upd_e2e_timeout_{}", Uuid::new_v4().simple()));
+        let stage_dir = install_dir.join(".okm_update_stage_0.4.0_to");
+        let extracted_dir = stage_dir.join("extracted");
+        let payload_dir = extracted_dir.join("pkg");
+        fs::create_dir_all(install_dir.join("data")).unwrap();
+        fs::create_dir_all(&payload_dir).unwrap();
+
+        fs::copy(&whoami, install_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(install_dir.join("README.md"), b"old").unwrap();
+
+        fs::copy(&ps_exe, payload_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(payload_dir.join("README.md"), b"new").unwrap();
+
+        let staged = StagedUpdateInfo {
+            version: "0.4.0".into(),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            payload_dir: payload_dir.to_string_lossy().into_owned(),
+            sha256: "0".repeat(64),
+            file_count: 2,
+        };
+
+        // New process stays alive for 2500ms while confirmTimeoutMs is only 600ms.
+        prepare_and_spawn_updater_with_options(
+            &staged,
+            &install_dir,
+            999_999_999,
+            2,
+            50,
+            600,
+            true,
+            Some("-NoLogo -NoProfile -NonInteractive -Command \"Start-Sleep -Milliseconds 2500\""),
+        )
+        .unwrap();
+
+        let log_path = install_dir.join("logs").join("okm-update.log");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut timed_out_cleanly = false;
+        while Instant::now() < deadline {
+            if let Ok(text) = fs::read_to_string(&log_path) {
+                if text.contains("keeping backup until app confirms startup") {
+                    timed_out_cleanly = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let log_contents = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(timed_out_cleanly, "expected clean timeout keeping backup:\n{log_contents}");
+        let state = read_update_state_in(&install_dir).unwrap();
+        assert_eq!(state.stage, "launching");
+        assert!(Path::new(&state.backup_dir).is_dir(), "backup must stay intact on timeout");
+        assert_eq!(fs::read_to_string(install_dir.join("README.md")).unwrap(), "new");
+        assert!(!install_dir.join("data").join("update_last_error.json").exists());
+
+        // Late confirmation from app after bootstrap succeeds and cleans up backup.
+        assert!(try_confirm_update_startup(&install_dir, "0.4.0").unwrap());
+        assert_eq!(read_update_state_in(&install_dir).unwrap().stage, "confirmed");
+        assert!(!Path::new(&state.backup_dir).exists());
+        assert!(!extracted_dir.exists());
+
+        cleanup_stale_update_artifacts(&install_dir);
+        assert!(!stage_dir.exists());
+        let _ = fs::remove_dir_all(&install_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn confirm_update_startup_state_write_failure_rolls_back_ack_and_keeps_backup() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+
+        let root = std::env::temp_dir().join(format!("okm_upd_stfail_{}", Uuid::new_v4().simple()));
+        let backup = root.join(".okm_update_backup_99998888");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("prev.txt"), b"old").unwrap();
+        let ack = root.join("data").join("ack.txt");
+        write_update_state_in(
+            &root,
+            &UpdateTaskState {
+                update_id: "stfail".into(),
+                version: "0.4.0".into(),
+                stage: "launching".into(),
+                backup_dir: backup.display().to_string(),
+                stage_dir: String::new(),
+                confirm_file: ack.display().to_string(),
+                updated_at: "1".into(),
+            },
+        )
+        .unwrap();
+
+        // Hold a read-only handle without DELETE/WRITE share so reading succeeds but atomic replace fails.
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(update_state_path_in(&root))
+            .unwrap();
+
+        let res = try_confirm_update_startup(&root, "0.4.0");
+        drop(lock);
+
+        assert!(res.is_err(), "expected state write failure when update_state.json is locked");
+        assert!(!ack.exists(), "ack file must be removed if persisting confirmed state fails");
+        assert!(backup.join("prev.txt").is_file(), "backup must be preserved on state write failure");
+        assert_eq!(read_update_state_in(&root).unwrap().stage, "launching");
+
+        // Retry after lock releases must succeed cleanly.
+        assert!(try_confirm_update_startup(&root, "0.4.0").unwrap());
+        assert_eq!(read_update_state_in(&root).unwrap().stage, "confirmed");
+        assert!(!backup.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

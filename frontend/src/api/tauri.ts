@@ -1431,6 +1431,11 @@ export async function clearLastUpdateError(): Promise<void> {
   return invoke<void>("clear_last_update_error");
 }
 
+export async function confirmUpdateStartup(): Promise<boolean> {
+  if (!isTauriEnv()) return false;
+  return invoke<boolean>("confirm_update_startup");
+}
+
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   return invoke<UpdateCheckResult>("check_for_updates");
 }

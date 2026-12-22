@@ -35,7 +35,12 @@ watch(
 onMounted(() => {
   document.title = t("app.name");
   store.initTheme();
-  void store.bootstrap();
+  void store
+    .bootstrap()
+    .then(() => store.confirmStartup())
+    .catch(() => {
+      // If initial bootstrap IPC fails, do not confirm update startup so backup stays intact.
+    });
 });
 
 const navItems: { id: NavTab; labelKey: string; icon: unknown }[] = [

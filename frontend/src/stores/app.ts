@@ -41,6 +41,7 @@ import {
   checkForUpdates,
   clearGameCover,
   clearLastUpdateError,
+  confirmUpdateStartup,
   downloadAndStageUpdate,
   getGameCoverDataUrl,
   getLastUpdateError,
@@ -351,6 +352,17 @@ export const useAppStore = defineStore("app", () => {
     } else if (sessionWatchTimer !== null) {
       clearInterval(sessionWatchTimer);
       sessionWatchTimer = null;
+    }
+  }
+
+  async function confirmStartup() {
+    try {
+      const confirmed = await confirmUpdateStartup();
+      if (confirmed || lastUpdateError.value) {
+        lastUpdateError.value = await getLastUpdateError();
+      }
+    } catch {
+      // Preserve rollback backup on confirmation failure so retry remains possible.
     }
   }
 
@@ -1098,6 +1110,7 @@ export const useAppStore = defineStore("app", () => {
     configureSessionAutoBackup,
     stopSessionAutoBackup,
     bootstrap,
+    confirmStartup,
     addGame,
     coverDataMap,
     fetchingCoverIds,

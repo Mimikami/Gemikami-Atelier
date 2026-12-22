@@ -1,8 +1,8 @@
 use okm_core::updater::{
     check_latest_release, cleanup_stale_update_artifacts, clear_last_update_error,
-    confirm_update_startup, default_update_settings_path, download_and_stage_update, install_dir,
-    prepare_and_spawn_updater, read_last_update_error, LastUpdateError, StagedUpdateInfo,
-    UpdateCheckResult, UpdateSettings, APP_EXE_NAME,
+    default_update_settings_path, download_and_stage_update, install_dir,
+    prepare_and_spawn_updater, read_last_update_error, try_confirm_update_startup,
+    LastUpdateError, StagedUpdateInfo, UpdateCheckResult, UpdateSettings, APP_EXE_NAME,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,14 +16,12 @@ pub struct UpdaterRuntime {
     cancel: Arc<AtomicBool>,
     downloading: Arc<AtomicBool>,
     applying: Arc<AtomicBool>,
+    startup_confirmed: AtomicBool,
     staged: Mutex<Option<StagedUpdateInfo>>,
 }
 
 impl UpdaterRuntime {
     pub fn new() -> Self {
-        let dir = install_dir();
-        confirm_update_startup(&dir, env!("CARGO_PKG_VERSION"));
-        cleanup_stale_update_artifacts(&dir);
         let settings_path = default_update_settings_path();
         let settings = UpdateSettings::load_or_default(&settings_path).unwrap_or_default();
         Self {
@@ -32,7 +30,30 @@ impl UpdaterRuntime {
             cancel: Arc::new(AtomicBool::new(false)),
             downloading: Arc::new(AtomicBool::new(false)),
             applying: Arc::new(AtomicBool::new(false)),
+            startup_confirmed: AtomicBool::new(false),
             staged: Mutex::new(None),
+        }
+    }
+
+    pub fn confirm_startup(&self) -> Result<bool, String> {
+        if self.startup_confirmed.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let dir = install_dir();
+        match try_confirm_update_startup(&dir, env!("CARGO_PKG_VERSION")) {
+            Ok(confirmed) => {
+                cleanup_stale_update_artifacts(&dir);
+                self.startup_confirmed.store(true, Ordering::Release);
+                Ok(confirmed)
+            }
+            Err(e) => {
+                okm_core::logging::append_default_log(
+                    "error",
+                    "updater",
+                    &format!("Startup update confirmation failed (backup preserved for retry): {e}"),
+                );
+                Err(e.to_string())
+            }
         }
     }
 
