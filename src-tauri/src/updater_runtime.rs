@@ -1,6 +1,6 @@
 use okm_core::updater::{
     check_latest_release, cleanup_stale_update_artifacts, clear_last_update_error,
-    default_update_settings_path, download_and_stage_update, install_dir,
+    confirm_update_startup, default_update_settings_path, download_and_stage_update, install_dir,
     prepare_and_spawn_updater, read_last_update_error, LastUpdateError, StagedUpdateInfo,
     UpdateCheckResult, UpdateSettings, APP_EXE_NAME,
 };
@@ -21,7 +21,9 @@ pub struct UpdaterRuntime {
 
 impl UpdaterRuntime {
     pub fn new() -> Self {
-        cleanup_stale_update_artifacts(&install_dir());
+        let dir = install_dir();
+        confirm_update_startup(&dir, env!("CARGO_PKG_VERSION"));
+        cleanup_stale_update_artifacts(&dir);
         let settings_path = default_update_settings_path();
         let settings = UpdateSettings::load_or_default(&settings_path).unwrap_or_default();
         Self {

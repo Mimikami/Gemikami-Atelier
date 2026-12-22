@@ -126,6 +126,141 @@ pub struct LastUpdateError {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateTaskState {
+    pub update_id: String,
+    pub version: String,
+    pub stage: String,
+    #[serde(default)]
+    pub backup_dir: String,
+    #[serde(default)]
+    pub stage_dir: String,
+    #[serde(default)]
+    pub confirm_file: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+pub fn update_state_path_in(install_root: &Path) -> PathBuf {
+    install_root.join("data").join("update_state.json")
+}
+
+fn read_update_state_in(install_root: &Path) -> Option<UpdateTaskState> {
+    let p = update_state_path_in(install_root);
+    let text = fs::read_to_string(&p).ok()?;
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    serde_json::from_str(trimmed).ok()
+}
+
+fn write_update_state_in(install_root: &Path, state: &UpdateTaskState) -> Result<(), CoreError> {
+    let p = update_state_path_in(install_root);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(state)?;
+    let tmp = p.with_extension("json.tmp");
+    fs::write(&tmp, text.as_bytes())?;
+    if p.exists() {
+        let _ = fs::remove_file(&p);
+    }
+    fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
+fn now_rfc3339_utc_approx() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{secs}")
+}
+
+fn norm_dir_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn remove_path_best_effort(path: &Path) {
+    if !path.exists() {
+        return;
+    }
+    if path.is_dir() {
+        let _ = fs::remove_dir_all(path);
+    } else {
+        let _ = fs::remove_file(path);
+    }
+}
+
+/// Confirms startup of a newly updated version and removes only that confirmed update's
+/// backup/staging artifacts. Safe to call on every startup.
+pub fn confirm_update_startup(install_root: &Path, current_version: &str) {
+    let env_id = std::env::var("OKM_UPDATE_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_confirm = std::env::var("OKM_UPDATE_CONFIRM_FILE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut state = read_update_state_in(install_root);
+    let matches_env = env_id
+        .as_deref()
+        .is_some_and(|id| state.as_ref().is_some_and(|s| s.update_id == id));
+    let matches_pending_version = state.as_ref().is_some_and(|s| {
+        matches!(s.stage.as_str(), "replaced" | "launching")
+            && compare_versions(current_version, &s.version) == Ordering::Equal
+    });
+
+    if !matches_env && !matches_pending_version {
+        if let (Some(id), Some(cf)) = (env_id.as_deref(), env_confirm.as_deref()) {
+            let cf_path = PathBuf::from(cf);
+            if let Some(parent) = cf_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&cf_path, id.as_bytes());
+        }
+        return;
+    }
+
+    if let Some(ref mut st) = state {
+        let confirm_target = env_confirm
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if st.confirm_file.trim().is_empty() {
+                    None
+                } else {
+                    Some(st.confirm_file.as_str())
+                }
+            });
+        if let Some(cf) = confirm_target {
+            let cf_path = PathBuf::from(cf);
+            if let Some(parent) = cf_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&cf_path, st.update_id.as_bytes());
+        }
+        let _ = fs::remove_file(install_root.join("data").join("update_last_error.json"));
+        if !st.backup_dir.trim().is_empty() {
+            remove_path_best_effort(Path::new(&st.backup_dir));
+        }
+        if !st.stage_dir.trim().is_empty() {
+            let extracted = Path::new(&st.stage_dir).join("extracted");
+            remove_path_best_effort(&extracted);
+        }
+        st.stage = "confirmed".to_string();
+        st.updated_at = now_rfc3339_utc_approx();
+        let _ = write_update_state_in(install_root, st);
+    }
+}
+
 pub fn install_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -156,6 +291,25 @@ pub fn clear_last_update_error() {
 }
 
 pub fn cleanup_stale_update_artifacts(root: &Path) {
+    let mut protected_keys = std::collections::HashSet::new();
+    let mut confirmed_keys = std::collections::HashSet::new();
+    if let Some(st) = read_update_state_in(root) {
+        let keys = [&st.backup_dir, &st.stage_dir];
+        if st.stage == "confirmed" {
+            for k in keys {
+                if !k.trim().is_empty() {
+                    confirmed_keys.insert(norm_dir_key(Path::new(k)));
+                }
+            }
+        } else {
+            for k in keys {
+                if !k.trim().is_empty() {
+                    protected_keys.insert(norm_dir_key(Path::new(k)));
+                }
+            }
+        }
+    }
+
     let rd = match fs::read_dir(root) {
         Ok(r) => r,
         Err(_) => return,
@@ -163,14 +317,18 @@ pub fn cleanup_stale_update_artifacts(root: &Path) {
     for entry in rd.flatten() {
         let name = entry.file_name();
         let name_s = name.to_string_lossy();
-        if name_s.starts_with(".okm_update_stage_") || name_s.starts_with(".okm_update_backup_") {
-            let p = entry.path();
-            if p.is_dir() {
-                let _ = fs::remove_dir_all(&p);
-            } else {
-                let _ = fs::remove_file(&p);
-            }
+        if !name_s.starts_with(".okm_update_stage_") && !name_s.starts_with(".okm_update_backup_") {
+            continue;
         }
+        let p = entry.path();
+        let key = norm_dir_key(&p);
+        if protected_keys.contains(&key) {
+            continue;
+        }
+        if !protected_keys.is_empty() && name_s.starts_with(".okm_update_backup_") {
+            continue;
+        }
+        remove_path_best_effort(&p);
     }
 }
 
@@ -810,6 +968,45 @@ function Remove-DirForce([string]$dir) {
   } catch {}
 }
 
+function Write-UpdateState([string]$stage) {
+  if ($null -eq $m -or -not $m.stateFile) { return }
+  try {
+    $sf = [string]$m.stateFile
+    $sdir = [System.IO.Path]::GetDirectoryName($sf)
+    if ($sdir -and -not [System.IO.Directory]::Exists($sdir)) {
+      [System.IO.Directory]::CreateDirectory($sdir) | Out-Null
+    }
+    $stateObj = @{
+      updateId    = [string]$m.updateId
+      version     = [string]$m.version
+      stage       = [string]$stage
+      backupDir   = [string]$m.backupDir
+      stageDir    = [string]$m.stageDir
+      confirmFile = [string]$m.confirmFile
+      updatedAt   = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+    } | ConvertTo-Json
+    $tmp = "$sf.tmp"
+    [System.IO.File]::WriteAllText($tmp, $stateObj, (New-Object System.Text.UTF8Encoding($false)))
+    if ([System.IO.File]::Exists($sf)) {
+      Clear-ReadOnly $sf
+      [System.IO.File]::Delete($sf)
+    }
+    [System.IO.File]::Move($tmp, $sf)
+  } catch {}
+}
+
+function Test-UpdateConfirmed([string]$confirmFile, [string]$expectedId) {
+  if (-not $confirmFile -or -not $expectedId) { return $false }
+  if (-not [System.IO.File]::Exists($confirmFile)) { return $false }
+  try {
+    $txt = [System.IO.File]::ReadAllText($confirmFile, (New-Object System.Text.UTF8Encoding($false)))
+    $val = $txt.TrimStart([char]0xFEFF).Trim()
+    return ($val -eq $expectedId)
+  } catch {
+    return $false
+  }
+}
+
 try {
   Write-UpdateLog "Updater script started (PID=$PID, scriptRoot=$PSScriptRoot)"
   $manifestPath = Join-Path $PSScriptRoot 'update_manifest.json'
@@ -863,6 +1060,7 @@ try {
   foreach ($d in $m.protectedDirs) { [void]$protected.Add([string]$d) }
 
   Write-UpdateLog "Applying update v$($m.version) from $($m.payloadDir) to $($m.installDir)"
+  Write-UpdateState 'replacing'
   if (-not [System.IO.Directory]::Exists([string]$m.backupDir)) {
     [System.IO.Directory]::CreateDirectory([string]$m.backupDir) | Out-Null
   }
@@ -907,34 +1105,118 @@ try {
     }
   }
 
-  if ($m.errorFile) {
-    try { Delete-FileForce ([string]$m.errorFile) } catch {}
+  Write-UpdateState 'replaced'
+  Write-UpdateLog "Files replaced for v$($m.version); launching new version and awaiting confirmation..."
+
+  $updateId = [string]$m.updateId
+  $confirmFile = [string]$m.confirmFile
+  $confirmTimeoutMs = 5000
+  if ($null -ne $m.PSObject.Properties['confirmTimeoutMs'] -and [int]$m.confirmTimeoutMs -ge 0) {
+    $confirmTimeoutMs = [int]$m.confirmTimeoutMs
   }
-  Remove-DirForce ([string]$m.backupDir)
-  if ($m.stageDir) {
-    Remove-DirForce (Join-Path ([string]$m.stageDir) 'extracted')
+  $requireConfirm = $true
+  if ($null -ne $m.PSObject.Properties['requireConfirm']) {
+    $requireConfirm = [bool]$m.requireConfirm
   }
-  Write-UpdateLog "Update v$($m.version) applied successfully."
-  Start-Process -FilePath $exePath -WorkingDirectory ([string]$m.installDir) -WindowStyle Normal
+
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $exePath
+  $psi.WorkingDirectory = [string]$m.installDir
+  $psi.UseShellExecute = $false
+  if ($null -ne $m.PSObject.Properties['launchArgs'] -and $m.launchArgs) {
+    $psi.Arguments = [string]$m.launchArgs
+  }
+  if ($updateId) {
+    $psi.EnvironmentVariables['OKM_UPDATE_ID'] = $updateId
+  }
+  if ($confirmFile) {
+    $psi.EnvironmentVariables['OKM_UPDATE_CONFIRM_FILE'] = $confirmFile
+  }
+
+  $newProc = [System.Diagnostics.Process]::Start($psi)
+  if ($null -eq $newProc) {
+    throw "Failed to start new version process: Process.Start returned null"
+  }
+  Write-UpdateState 'launching'
+
+  $confirmed = $false
+  $confirmDeadline = (Get-Date).AddMilliseconds($confirmTimeoutMs)
+  while ($true) {
+    if (Test-UpdateConfirmed $confirmFile $updateId) {
+      $confirmed = $true
+      break
+    }
+    if ($newProc.HasExited) {
+      if (Test-UpdateConfirmed $confirmFile $updateId) {
+        $confirmed = $true
+        break
+      }
+      if ($newProc.ExitCode -ne 0) {
+        throw "New version exited immediately with code $($newProc.ExitCode)"
+      }
+      if ($requireConfirm) {
+        throw "New version exited before confirming startup"
+      }
+      $confirmed = $true
+      break
+    }
+    if ((Get-Date) -ge $confirmDeadline) {
+      break
+    }
+    Start-Sleep -Milliseconds 100
+  }
+  $newProcPid = $newProc.Id
+  $newProc.Dispose()
+
+  if ($confirmed) {
+    if ($m.errorFile) {
+      try { Delete-FileForce ([string]$m.errorFile) } catch {}
+    }
+    if ($confirmFile) {
+      try { Delete-FileForce $confirmFile } catch {}
+    }
+    Remove-DirForce ([string]$m.backupDir)
+    if ($m.stageDir) {
+      Remove-DirForce (Join-Path ([string]$m.stageDir) 'extracted')
+    }
+    Write-UpdateState 'confirmed'
+    Write-UpdateLog "Update v$($m.version) confirmed and applied successfully."
+  } else {
+    Write-UpdateLog "New version still starting (PID=$newProcPid); keeping backup until app confirms startup."
+  }
   exit 0
 } catch {
   $errMsg = $_.Exception.Message
   Write-UpdateLog "Update FAILED: $errMsg; rolling back..."
+  $restoreFailures = New-Object 'System.Collections.Generic.List[string]'
   if ($null -ne $m) {
     foreach ($rel in $backedUp) {
       try {
         $bak = Join-Path ([string]$m.backupDir) $rel
         $dst = Join-Path ([string]$m.installDir) $rel
-        if ([System.IO.File]::Exists($bak)) {
-          Copy-FileForce $bak $dst
+        if (-not [System.IO.File]::Exists($bak)) {
+          $restoreFailures.Add("missing backup for $rel")
+          continue
         }
-      } catch {}
+        Copy-FileForce $bak $dst
+      } catch {
+        $restoreFailures.Add("restore failed for ${rel}: $($_.Exception.Message)")
+      }
     }
     foreach ($rel in $createdNew) {
       try {
         $dst = Join-Path ([string]$m.installDir) $rel
         Delete-FileForce $dst
-      } catch {}
+      } catch {
+        $restoreFailures.Add("delete new failed for ${rel}: $($_.Exception.Message)")
+      }
+    }
+    if ($restoreFailures.Count -eq 0) {
+      Write-UpdateState 'rollback_complete'
+      Write-UpdateLog "Rollback completed cleanly."
+    } else {
+      Write-UpdateState 'rollback_incomplete'
+      Write-UpdateLog "Rollback INCOMPLETE ($($restoreFailures -join '; ')); backup preserved at $($m.backupDir)"
     }
     try {
       $errFile = [string]$m.errorFile
@@ -946,10 +1228,11 @@ try {
         timestamp = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
         version   = [string]$m.version
         error     = [string]$errMsg
+        rollbackIncomplete = ($restoreFailures.Count -gt 0)
       } | ConvertTo-Json
       [System.IO.File]::WriteAllText($errFile, $obj, (New-Object System.Text.UTF8Encoding($false)))
     } catch {}
-    if ($exePath -and [System.IO.File]::Exists($exePath)) {
+    if ($restoreFailures.Count -eq 0 -and $exePath -and [System.IO.File]::Exists($exePath)) {
       try {
         Start-Process -FilePath $exePath -WorkingDirectory ([string]$m.installDir) -WindowStyle Normal
       } catch {}
@@ -974,12 +1257,15 @@ fn resolve_windows_powershell() -> PathBuf {
     PathBuf::from("powershell.exe")
 }
 
-fn prepare_and_spawn_updater_with_retry(
+fn prepare_and_spawn_updater_with_options(
     staged: &StagedUpdateInfo,
     target_install_dir: &Path,
     current_pid: u32,
     copy_retries: u32,
     copy_retry_delay_ms: u64,
+    confirm_timeout_ms: u64,
+    require_confirm: bool,
+    launch_args: Option<&str>,
 ) -> Result<(), CoreError> {
     let stage_dir = PathBuf::from(&staged.stage_dir);
     let payload_dir = PathBuf::from(&staged.payload_dir);
@@ -987,18 +1273,39 @@ fn prepare_and_spawn_updater_with_retry(
         return Err(CoreError::InvalidConfig("暂存更新包已失效，请重新下载".into()));
     }
 
-    let short_id = &Uuid::new_v4().simple().to_string()[..8];
+    let update_id = Uuid::new_v4().simple().to_string()[..12].to_string();
+    let short_id = &update_id[..8];
     let backup_dir = target_install_dir.join(format!(".okm_update_backup_{short_id}"));
+    let state_file = update_state_path_in(target_install_dir);
+    let confirm_file = target_install_dir
+        .join("data")
+        .join(format!("update_confirmed_{update_id}.txt"));
     let manifest_path = stage_dir.join("update_manifest.json");
     let script_path = stage_dir.join("apply_update.ps1");
 
-    let manifest = serde_json::json!({
+    let initial_state = UpdateTaskState {
+        update_id: update_id.clone(),
+        version: staged.version.clone(),
+        stage: "preparing".to_string(),
+        backup_dir: backup_dir.to_string_lossy().into_owned(),
+        stage_dir: stage_dir.to_string_lossy().into_owned(),
+        confirm_file: confirm_file.to_string_lossy().into_owned(),
+        updated_at: now_rfc3339_utc_approx(),
+    };
+    write_update_state_in(target_install_dir, &initial_state)?;
+
+    let mut manifest = serde_json::json!({
+        "updateId": update_id,
         "parentPid": current_pid,
         "version": staged.version,
         "installDir": target_install_dir.to_string_lossy(),
         "payloadDir": payload_dir.to_string_lossy(),
         "backupDir": backup_dir.to_string_lossy(),
         "stageDir": stage_dir.to_string_lossy(),
+        "stateFile": state_file.to_string_lossy(),
+        "confirmFile": confirm_file.to_string_lossy(),
+        "confirmTimeoutMs": confirm_timeout_ms,
+        "requireConfirm": require_confirm,
         "exeName": APP_EXE_NAME,
         "logFile": target_install_dir.join("logs").join("okm-update.log").to_string_lossy(),
         "errorFile": target_install_dir.join("data").join("update_last_error.json").to_string_lossy(),
@@ -1006,6 +1313,9 @@ fn prepare_and_spawn_updater_with_retry(
         "copyRetries": copy_retries,
         "copyRetryDelayMs": copy_retry_delay_ms,
     });
+    if let Some(args) = launch_args {
+        manifest["launchArgs"] = Value::String(args.to_string());
+    }
     fs::write(&manifest_path, serde_json::to_string_pretty(&manifest)?)?;
 
     // UTF-8 BOM ensures Windows PowerShell 5.1 parses the script safely on any system locale
@@ -1054,7 +1364,16 @@ pub fn prepare_and_spawn_updater(
     target_install_dir: &Path,
     current_pid: u32,
 ) -> Result<(), CoreError> {
-    prepare_and_spawn_updater_with_retry(staged, target_install_dir, current_pid, 15, 400)
+    prepare_and_spawn_updater_with_options(
+        staged,
+        target_install_dir,
+        current_pid,
+        15,
+        400,
+        5000,
+        true,
+        None,
+    )
 }
 
 #[cfg(test)]
@@ -1252,9 +1571,9 @@ mod tests {
 
         let sys_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
         let whoami = sys_root.join("System32").join("whoami.exe");
-        let hostname = sys_root.join("System32").join("hostname.exe");
-        assert!(whoami.is_file() && hostname.is_file());
-        let expected_exe_bytes = fs::read(&hostname).unwrap();
+        let ps_exe = resolve_windows_powershell();
+        assert!(whoami.is_file() && ps_exe.is_file());
+        let expected_exe_bytes = fs::read(&ps_exe).unwrap();
 
         let install_dir = std::env::temp_dir().join(format!("okm_upd_e2e_ok_{}", Uuid::new_v4().simple()));
         let stage_dir = install_dir.join(".okm_update_stage_0.3.2_test");
@@ -1267,7 +1586,7 @@ mod tests {
         fs::write(install_dir.join("README.md"), b"old-v1").unwrap();
         fs::write(install_dir.join("data").join("library.json"), b"keep-user-data").unwrap();
 
-        fs::copy(&hostname, payload_dir.join(APP_EXE_NAME)).unwrap();
+        fs::copy(&ps_exe, payload_dir.join(APP_EXE_NAME)).unwrap();
         fs::write(payload_dir.join("README.md"), b"new-v2").unwrap();
         fs::write(payload_dir.join("sub").join("added.txt"), b"extra").unwrap();
 
@@ -1280,8 +1599,8 @@ mod tests {
         };
 
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut dummy_parent = Command::new(resolve_windows_powershell())
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Milliseconds 400"])
+        let mut dummy_parent = Command::new(&ps_exe)
+            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Milliseconds 300"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1290,24 +1609,51 @@ mod tests {
             .unwrap();
         let parent_pid = dummy_parent.id();
 
-        prepare_and_spawn_updater(&staged, &install_dir, parent_pid).unwrap();
+        prepare_and_spawn_updater_with_options(
+            &staged,
+            &install_dir,
+            parent_pid,
+            15,
+            200,
+            6000,
+            true,
+            Some("-NoLogo -NoProfile -NonInteractive -Command \"Start-Sleep -Milliseconds 1800\""),
+        )
+        .unwrap();
 
         let log_path = install_dir.join("logs").join("okm-update.log");
         let deadline = Instant::now() + Duration::from_secs(15);
+        let mut saw_launching_with_backup = false;
+        while Instant::now() < deadline {
+            if let Some(st) = read_update_state_in(&install_dir) {
+                if st.stage == "launching" {
+                    assert!(
+                        Path::new(&st.backup_dir).is_dir(),
+                        "backup dir must remain intact while awaiting startup confirmation"
+                    );
+                    saw_launching_with_backup = true;
+                    confirm_update_startup(&install_dir, "0.3.2");
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(saw_launching_with_backup, "updater never entered launching state with backup intact");
+
         let mut succeeded = false;
         while Instant::now() < deadline {
             if let Ok(text) = fs::read_to_string(&log_path) {
-                if text.contains("applied successfully") {
+                if text.contains("confirmed and applied successfully") {
                     succeeded = true;
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_millis(150));
+            std::thread::sleep(Duration::from_millis(100));
         }
         let _ = dummy_parent.wait();
 
         let log_contents = fs::read_to_string(&log_path).unwrap_or_default();
-        assert!(succeeded, "updater log did not report success:\n{log_contents}");
+        assert!(succeeded, "updater log did not report confirmed success:\n{log_contents}");
         assert_eq!(fs::read_to_string(install_dir.join("README.md")).unwrap(), "new-v2");
         assert_eq!(fs::read_to_string(install_dir.join("sub").join("added.txt")).unwrap(), "extra");
         assert_eq!(fs::read(install_dir.join(APP_EXE_NAME)).unwrap(), expected_exe_bytes);
@@ -1322,9 +1668,214 @@ mod tests {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with(".okm_update_backup_"))
             .collect();
-        assert!(leftovers.is_empty(), "backup dir should be cleaned up: {leftovers:?}");
+        assert!(leftovers.is_empty(), "backup dir should be cleaned up after confirm: {leftovers:?}");
+        assert_eq!(read_update_state_in(&install_dir).unwrap().stage, "confirmed");
 
         let _ = fs::remove_dir_all(&install_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_updater_rolls_back_when_relaunch_fails() {
+        use std::time::{Duration, Instant};
+
+        let sys_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+        let whoami = sys_root.join("System32").join("whoami.exe");
+        assert!(whoami.is_file());
+        let orig_exe = fs::read(&whoami).unwrap();
+
+        let install_dir = std::env::temp_dir().join(format!("okm_upd_e2e_badexe_{}", Uuid::new_v4().simple()));
+        let stage_dir = install_dir.join(".okm_update_stage_0.3.2_badexe");
+        let payload_dir = stage_dir.join("extracted").join("pkg");
+        fs::create_dir_all(install_dir.join("data")).unwrap();
+        fs::create_dir_all(&payload_dir).unwrap();
+
+        fs::copy(&whoami, install_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(install_dir.join("README.md"), b"prev").unwrap();
+        fs::write(install_dir.join("data").join("library.json"), b"keep").unwrap();
+
+        fs::write(payload_dir.join(APP_EXE_NAME), b"not-a-valid-pe").unwrap();
+        fs::write(payload_dir.join("README.md"), b"next").unwrap();
+        fs::write(payload_dir.join("added.txt"), b"remove-me").unwrap();
+
+        let staged = StagedUpdateInfo {
+            version: "0.3.2".into(),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            payload_dir: payload_dir.to_string_lossy().into_owned(),
+            sha256: "0".repeat(64),
+            file_count: 3,
+        };
+
+        prepare_and_spawn_updater_with_options(
+            &staged,
+            &install_dir,
+            999_999_999,
+            2,
+            50,
+            2000,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let log_path = install_dir.join("logs").join("okm-update.log");
+        let err_path = install_dir.join("data").join("update_last_error.json");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut rolled_back = false;
+        while Instant::now() < deadline {
+            if err_path.is_file() {
+                if let Ok(text) = fs::read_to_string(&log_path) {
+                    if text.contains("Rollback completed cleanly") {
+                        rolled_back = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let log_contents = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(rolled_back, "expected clean rollback on relaunch failure:\n{log_contents}");
+        assert!(!log_contents.contains("applied successfully"));
+        assert_eq!(fs::read_to_string(install_dir.join("README.md")).unwrap(), "prev");
+        assert_eq!(fs::read(install_dir.join(APP_EXE_NAME)).unwrap(), orig_exe);
+        assert!(!install_dir.join("added.txt").exists());
+        assert_eq!(fs::read_to_string(install_dir.join("data").join("library.json")).unwrap(), "keep");
+        assert_eq!(read_update_state_in(&install_dir).unwrap().stage, "rollback_complete");
+
+        let _ = fs::remove_dir_all(&install_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn apply_updater_rolls_back_when_new_version_exits_before_confirm() {
+        use std::time::{Duration, Instant};
+
+        let sys_root = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+        let whoami = sys_root.join("System32").join("whoami.exe");
+        let hostname = sys_root.join("System32").join("hostname.exe");
+        assert!(whoami.is_file() && hostname.is_file());
+        let orig_exe = fs::read(&whoami).unwrap();
+
+        let install_dir = std::env::temp_dir().join(format!("okm_upd_e2e_noconfirm_{}", Uuid::new_v4().simple()));
+        let stage_dir = install_dir.join(".okm_update_stage_0.3.2_nc");
+        let payload_dir = stage_dir.join("extracted").join("pkg");
+        fs::create_dir_all(install_dir.join("data")).unwrap();
+        fs::create_dir_all(&payload_dir).unwrap();
+
+        fs::copy(&whoami, install_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(install_dir.join("README.md"), b"prev").unwrap();
+
+        fs::copy(&hostname, payload_dir.join(APP_EXE_NAME)).unwrap();
+        fs::write(payload_dir.join("README.md"), b"next").unwrap();
+        fs::write(payload_dir.join("new.txt"), b"should-rollback").unwrap();
+
+        let staged = StagedUpdateInfo {
+            version: "0.3.2".into(),
+            stage_dir: stage_dir.to_string_lossy().into_owned(),
+            payload_dir: payload_dir.to_string_lossy().into_owned(),
+            sha256: "0".repeat(64),
+            file_count: 3,
+        };
+
+        prepare_and_spawn_updater_with_options(
+            &staged,
+            &install_dir,
+            999_999_999,
+            2,
+            50,
+            4000,
+            true,
+            None,
+        )
+        .unwrap();
+
+        let log_path = install_dir.join("logs").join("okm-update.log");
+        let err_path = install_dir.join("data").join("update_last_error.json");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut rolled_back = false;
+        while Instant::now() < deadline {
+            if err_path.is_file() {
+                if let Ok(text) = fs::read_to_string(&log_path) {
+                    if text.contains("Rollback completed cleanly") {
+                        rolled_back = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        let log_contents = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(rolled_back, "expected rollback when new version exited unconfirmed:\n{log_contents}");
+        assert!(!log_contents.contains("applied successfully"));
+        assert_eq!(fs::read_to_string(install_dir.join("README.md")).unwrap(), "prev");
+        assert_eq!(fs::read(install_dir.join(APP_EXE_NAME)).unwrap(), orig_exe);
+        assert!(!install_dir.join("new.txt").exists());
+
+        let _ = fs::remove_dir_all(&install_dir);
+    }
+
+    #[test]
+    fn cleanup_stale_update_artifacts_preserves_unconfirmed_and_rollback_backups() {
+        let root = std::env::temp_dir().join(format!("okm_upd_clean_{}", Uuid::new_v4().simple()));
+        let backup = root.join(".okm_update_backup_11112222");
+        let stage = root.join(".okm_update_stage_0.3.2_abcd");
+        fs::create_dir_all(&backup).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(backup.join("keep.txt"), b"prev").unwrap();
+
+        write_update_state_in(
+            &root,
+            &UpdateTaskState {
+                update_id: "id1".into(),
+                version: "0.3.2".into(),
+                stage: "launching".into(),
+                backup_dir: backup.to_string_lossy().into_owned(),
+                stage_dir: stage.to_string_lossy().into_owned(),
+                confirm_file: String::new(),
+                updated_at: "1".into(),
+            },
+        )
+        .unwrap();
+        cleanup_stale_update_artifacts(&root);
+        assert!(backup.is_dir());
+        assert!(stage.is_dir());
+
+        write_update_state_in(
+            &root,
+            &UpdateTaskState {
+                update_id: "id1".into(),
+                version: "0.3.2".into(),
+                stage: "rollback_incomplete".into(),
+                backup_dir: backup.to_string_lossy().into_owned(),
+                stage_dir: stage.to_string_lossy().into_owned(),
+                confirm_file: String::new(),
+                updated_at: "2".into(),
+            },
+        )
+        .unwrap();
+        cleanup_stale_update_artifacts(&root);
+        assert!(backup.is_dir());
+
+        write_update_state_in(
+            &root,
+            &UpdateTaskState {
+                update_id: "id1".into(),
+                version: "0.3.2".into(),
+                stage: "confirmed".into(),
+                backup_dir: backup.to_string_lossy().into_owned(),
+                stage_dir: stage.to_string_lossy().into_owned(),
+                confirm_file: String::new(),
+                updated_at: "3".into(),
+            },
+        )
+        .unwrap();
+        cleanup_stale_update_artifacts(&root);
+        assert!(!backup.exists());
+        assert!(!stage.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]
@@ -1367,7 +1918,17 @@ mod tests {
             file_count: 4,
         };
 
-        prepare_and_spawn_updater_with_retry(&staged, &install_dir, 999_999_999, 2, 100).unwrap();
+        prepare_and_spawn_updater_with_options(
+            &staged,
+            &install_dir,
+            999_999_999,
+            2,
+            100,
+            2000,
+            true,
+            None,
+        )
+        .unwrap();
 
         let log_path = install_dir.join("logs").join("okm-update.log");
         let err_path = install_dir.join("data").join("update_last_error.json");
