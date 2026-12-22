@@ -79,13 +79,19 @@ const missingExplicitProvider = computed(() => {
   return !(store.aiSettings?.providers ?? []).some((p) => p.id === providerId.value);
 });
 
+const syncingFromLive = ref(false);
+
 async function syncInitialStatus() {
   const st = await getSessionTranslationStatus(props.sessionId);
   if (st) {
+    syncingFromLive.value = true;
     mode.value = st.mode;
     projectId.value = st.projectId;
     providerId.value = st.providerId ?? "";
     store.realtimeStatusMap = { ...store.realtimeStatusMap, [props.sessionId]: st };
+    setTimeout(() => {
+      syncingFromLive.value = false;
+    }, 0);
   }
 }
 
@@ -125,6 +131,16 @@ async function applyMode(nextMode: RealtimeMode) {
     store.realtimeStatusMap = { ...store.realtimeStatusMap, [props.sessionId]: res };
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
+    const prev = liveStatus.value;
+    syncingFromLive.value = true;
+    mode.value = prev?.mode ?? "off";
+    if (prev) {
+      projectId.value = prev.projectId;
+      providerId.value = prev.providerId ?? "";
+    }
+    setTimeout(() => {
+      syncingFromLive.value = false;
+    }, 0);
   } finally {
     busy.value = false;
   }
@@ -132,7 +148,7 @@ async function applyMode(nextMode: RealtimeMode) {
 
 watch([projectId, providerId], ([nextPid]) => {
   store.activeTranslationProjectId = nextPid;
-  if (mode.value !== "off" && !busy.value) {
+  if (mode.value !== "off" && !busy.value && !syncingFromLive.value) {
     void applyMode(mode.value);
   }
 });

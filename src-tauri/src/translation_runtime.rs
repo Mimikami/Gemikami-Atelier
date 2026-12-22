@@ -97,6 +97,7 @@ struct BatchJobHandle {
 }
 
 struct RealtimeSessionHandle {
+    run_id: u64,
     cancel: Arc<AtomicBool>,
     status: RealtimeTranslationStatus,
 }
@@ -107,6 +108,7 @@ pub struct TranslationRuntime {
     ai_corruption: Mutex<Option<ConfigCorruptionIssue>>,
     pub project_io_lock: Arc<AsyncMutex<()>>,
     next_batch_job_id: AtomicU64,
+    next_realtime_run_id: AtomicU64,
     batch_jobs: Arc<AsyncMutex<HashMap<String, BatchJobHandle>>>,
     realtime_sessions: Arc<AsyncMutex<HashMap<String, RealtimeSessionHandle>>>,
     external_glossary: Arc<Mutex<HashMap<String, String>>>,
@@ -144,6 +146,7 @@ impl TranslationRuntime {
             ai_corruption: Mutex::new(ai_corruption),
             project_io_lock: Arc::new(AsyncMutex::new(())),
             next_batch_job_id: AtomicU64::new(1),
+            next_realtime_run_id: AtomicU64::new(1),
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
             realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             external_glossary: Arc::new(Mutex::new(HashMap::new())),
@@ -976,13 +979,8 @@ impl TranslationRuntime {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        // Cancel previous poller for this session if any
-        if let Some(prev) = self.realtime_sessions.lock().await.remove(&session_id) {
-            prev.cancel.store(true, Ordering::Relaxed);
-        }
-
         if mode == RealtimeMode::Off {
-            let _ = sessions
+            let off_res = sessions
                 .call(
                     &session_id,
                     "translation.configure",
@@ -990,6 +988,19 @@ impl TranslationRuntime {
                     Duration::from_secs(5),
                 )
                 .await;
+            if let Err(e) = off_res {
+                let still_alive = sessions
+                    .list_sessions()
+                    .await
+                    .iter()
+                    .any(|s| s.session_id == session_id);
+                if still_alive {
+                    return Err(format!("关闭游戏内实时翻译失败: {e}"));
+                }
+            }
+            if let Some(prev) = self.realtime_sessions.lock().await.remove(&session_id) {
+                prev.cancel.store(true, Ordering::Relaxed);
+            }
             let st = RealtimeTranslationStatus {
                 session_id: session_id.clone(),
                 project_id,
@@ -1008,7 +1019,6 @@ impl TranslationRuntime {
             return Ok(st);
         }
 
-        // Validate AI provider upfront if LocalPlusAi
         let bound_provider_name: Option<String> = if mode == RealtimeMode::LocalPlusAi {
             let (resolved_cfg, _, _, _, _) =
                 self.resolve_provider_and_key(provider_id.as_deref())?;
@@ -1041,6 +1051,7 @@ impl TranslationRuntime {
             .await
             .map_err(|e| e.to_string())?;
 
+        let run_id = self.next_realtime_run_id.fetch_add(1, Ordering::Relaxed);
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let initial_status = RealtimeTranslationStatus {
             session_id: session_id.clone(),
@@ -1058,13 +1069,16 @@ impl TranslationRuntime {
         };
         {
             let mut guard = self.realtime_sessions.lock().await;
-            guard.insert(
+            if let Some(prev) = guard.insert(
                 session_id.clone(),
                 RealtimeSessionHandle {
+                    run_id,
                     cancel: Arc::clone(&cancel_flag),
                     status: initial_status.clone(),
                 },
-            );
+            ) {
+                prev.cancel.store(true, Ordering::Relaxed);
+            }
         }
         let _ = app_handle.emit("okm:realtime-translation", initial_status.clone());
 
@@ -1093,6 +1107,7 @@ impl TranslationRuntime {
             let mut latest_dict_size = dict_size;
             let mut latest_hit_count = 0u64;
             let mut latest_miss_count = 0u64;
+            let mut exit_reason: Option<String> = None;
 
             while !cancel_flag.load(Ordering::Relaxed) {
                 if mode == RealtimeMode::LocalPlusAi && !ai_paused {
@@ -1122,7 +1137,7 @@ impl TranslationRuntime {
                                     };
                                     let updated = {
                                         let mut guard = runtime.realtime_sessions.lock().await;
-                                        let Some(handle) = guard.get_mut(&session_id) else {
+                                        let Some(handle) = guard.get_mut(&session_id).filter(|h| h.run_id == run_id) else {
                                             break;
                                         };
                                         handle.status.ai_paused = true;
@@ -1319,7 +1334,7 @@ impl TranslationRuntime {
                         }
                         let updated = {
                             let mut guard = runtime.realtime_sessions.lock().await;
-                            let Some(handle) = guard.get_mut(&session_id) else {
+                            let Some(handle) = guard.get_mut(&session_id).filter(|h| h.run_id == run_id) else {
                                 break;
                             };
                             handle.status.dict_size = latest_dict_size;
@@ -1371,6 +1386,7 @@ impl TranslationRuntime {
                                         "ai-trans",
                                         &format!("Realtime poller stopped: session {session_id} disconnected"),
                                     );
+                                    exit_reason = Some("游戏会话已断开".to_string());
                                     break;
                                 }
                                 consecutive_poll_errors += 1;
@@ -1389,6 +1405,7 @@ impl TranslationRuntime {
                                         "ai-trans",
                                         &format!("Realtime poller aborted after 20 consecutive errors for {session_id}"),
                                     );
+                                    exit_reason = Some("实时轮询连续失败 20 次已自动停止".to_string());
                                     break;
                                 }
                                 tokio::time::sleep(Duration::from_millis(350)).await;
@@ -1500,7 +1517,7 @@ impl TranslationRuntime {
 
                         let updated = {
                             let mut guard = runtime.realtime_sessions.lock().await;
-                            let Some(handle) = guard.get_mut(&session_id) else {
+                            let Some(handle) = guard.get_mut(&session_id).filter(|h| h.run_id == run_id) else {
                                 break;
                             };
                             handle.status.dict_size = latest_dict_size;
@@ -1519,6 +1536,24 @@ impl TranslationRuntime {
 
             join_set.abort_all();
             while join_set.join_next().await.is_some() {}
+            if let Some(reason) = exit_reason {
+                if !cancel_flag.load(Ordering::Relaxed) {
+                    let stopped = {
+                        let mut guard = runtime.realtime_sessions.lock().await;
+                        if guard.get(&session_id).is_some_and(|h| h.run_id == run_id) {
+                            let mut st = guard.remove(&session_id).unwrap().status;
+                            st.mode = RealtimeMode::Off;
+                            st.last_error = Some(reason);
+                            Some(st)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(st) = stopped {
+                        let _ = app_handle.emit("okm:realtime-translation", st);
+                    }
+                }
+            }
         });
 
         Ok(initial_status)
@@ -2222,6 +2257,7 @@ mod tests {
             ai_corruption: Mutex::new(None),
             project_io_lock: Arc::new(AsyncMutex::new(())),
             next_batch_job_id: AtomicU64::new(1),
+            next_realtime_run_id: AtomicU64::new(1),
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
             realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             external_glossary: Arc::new(Mutex::new(HashMap::new())),
@@ -2542,6 +2578,71 @@ mod tests {
             .is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn realtime_switch_validation_failure_preserves_existing_handle() {
+        let rt = Arc::new(TranslationRuntime::new());
+        let cancel_old = Arc::new(AtomicBool::new(false));
+        let run1 = rt.next_realtime_run_id.fetch_add(1, Ordering::Relaxed);
+        rt.realtime_sessions.lock().await.insert(
+            "s1".into(),
+            RealtimeSessionHandle {
+                run_id: run1,
+                cancel: Arc::clone(&cancel_old),
+                status: RealtimeTranslationStatus {
+                    session_id: "s1".into(),
+                    project_id: "p1".into(),
+                    mode: RealtimeMode::LocalOnly,
+                    provider_id: None,
+                    provider_name: None,
+                    ai_paused: false,
+                    dict_size: 10,
+                    hit_count: 1,
+                    miss_count: 0,
+                    captured_count: 0,
+                    ai_translated_count: 0,
+                    last_error: None,
+                },
+            },
+        );
+        assert!(rt.resolve_provider_and_key(Some("deleted-provider-id")).is_err());
+        assert!(!cancel_old.load(Ordering::Relaxed));
+        let guard = rt.realtime_sessions.lock().await;
+        assert!(guard.get("s1").is_some_and(|h| h.run_id == run1 && h.status.mode == RealtimeMode::LocalOnly));
+    }
+
+    #[tokio::test]
+    async fn realtime_run_id_guard_prevents_stale_status_update() {
+        let rt = TranslationRuntime::new();
+        let run1 = rt.next_realtime_run_id.fetch_add(1, Ordering::Relaxed);
+        let run2 = rt.next_realtime_run_id.fetch_add(1, Ordering::Relaxed);
+        rt.realtime_sessions.lock().await.insert(
+            "s1".into(),
+            RealtimeSessionHandle {
+                run_id: run2,
+                cancel: Arc::new(AtomicBool::new(false)),
+                status: RealtimeTranslationStatus {
+                    session_id: "s1".into(),
+                    project_id: "p2".into(),
+                    mode: RealtimeMode::LocalOnly,
+                    provider_id: None,
+                    provider_name: None,
+                    ai_paused: false,
+                    dict_size: 42,
+                    hit_count: 0,
+                    miss_count: 0,
+                    captured_count: 0,
+                    ai_translated_count: 0,
+                    last_error: None,
+                },
+            },
+        );
+        {
+            let mut guard = rt.realtime_sessions.lock().await;
+            assert!(guard.get_mut("s1").filter(|h| h.run_id == run1).is_none());
+            assert!(guard.get("s1").is_some_and(|h| h.run_id == run2 && h.status.dict_size == 42));
+        }
     }
 
     #[test]
