@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileArchive,
   FolderOpen,
+  Globe,
   Info,
   Monitor,
   Moon,
@@ -46,12 +47,15 @@ const exportedZip = ref<string | null>(null);
 const exportError = ref<string | null>(null);
 const copiedRepo = ref(false);
 
-const showNetworkOptions = ref(false);
+const showMirrorOptions = ref(false);
 const proxyDraft = ref("");
+const savingProxy = ref(false);
+const proxySavedNotice = ref(false);
+const proxyError = ref<string | null>(null);
 const mirrorDraft = ref("");
-const savingNetwork = ref(false);
-const networkSavedNotice = ref(false);
-const networkError = ref<string | null>(null);
+const savingMirror = ref(false);
+const mirrorSavedNotice = ref(false);
+const mirrorError = ref<string | null>(null);
 
 const hasStagedForLatest = computed(
   () =>
@@ -73,48 +77,67 @@ watch(
 
 async function handleToggleAutoCheck(ev: Event) {
   const checked = (ev.target as HTMLInputElement).checked;
-  networkError.value = null;
+  mirrorError.value = null;
   try {
     await store.saveUpdateSettingsAction({
       ...store.updateSettings,
       autoCheckOnStartup: checked,
     });
   } catch (err) {
-    networkError.value = err instanceof Error ? err.message : String(err);
+    mirrorError.value = err instanceof Error ? err.message : String(err);
   }
 }
 
 async function handleToggleOnlineCovers(ev: Event) {
   const checked = (ev.target as HTMLInputElement).checked;
-  networkError.value = null;
+  proxyError.value = null;
   try {
     await store.saveUpdateSettingsAction({
       ...store.updateSettings,
       allowOnlineCovers: checked,
     });
   } catch (err) {
-    networkError.value = err instanceof Error ? err.message : String(err);
+    proxyError.value = err instanceof Error ? err.message : String(err);
   }
 }
 
-async function handleSaveNetworkSettings() {
-  savingNetwork.value = true;
-  networkError.value = null;
-  networkSavedNotice.value = false;
+async function handleSaveProxySettings() {
+  savingProxy.value = true;
+  proxyError.value = null;
+  proxySavedNotice.value = false;
   try {
     await store.saveUpdateSettingsAction({
       ...store.updateSettings,
       proxyUrl: proxyDraft.value.trim(),
-      mirrorPrefix: mirrorDraft.value.trim(),
     });
-    networkSavedNotice.value = true;
+    proxySavedNotice.value = true;
     setTimeout(() => {
-      networkSavedNotice.value = false;
+      proxySavedNotice.value = false;
     }, 2000);
   } catch (err) {
-    networkError.value = err instanceof Error ? err.message : String(err);
+    proxyError.value = err instanceof Error ? err.message : String(err);
   } finally {
-    savingNetwork.value = false;
+    savingProxy.value = false;
+  }
+}
+
+async function handleSaveMirrorSettings() {
+  savingMirror.value = true;
+  mirrorError.value = null;
+  mirrorSavedNotice.value = false;
+  try {
+    await store.saveUpdateSettingsAction({
+      ...store.updateSettings,
+      mirrorPrefix: mirrorDraft.value.trim(),
+    });
+    mirrorSavedNotice.value = true;
+    setTimeout(() => {
+      mirrorSavedNotice.value = false;
+    }, 2000);
+  } catch (err) {
+    mirrorError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    savingMirror.value = false;
   }
 }
 
@@ -126,7 +149,7 @@ function isMirrorPresetActive(val: string): boolean {
 
 async function handleSelectMirrorPreset(val: string) {
   mirrorDraft.value = val;
-  await handleSaveNetworkSettings();
+  await handleSaveMirrorSettings();
 }
 
 function formatBytesMb(bytes: number): string {
@@ -237,47 +260,54 @@ async function handleCopyRepo() {
       </div>
     </div>
 
-    <!-- Diagnostics & Debug Logs -->
+    <!-- Network & Covers -->
     <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
-      <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 class="flex items-center gap-2 text-base font-semibold text-white">
-            <FileArchive class="h-4 w-4 text-indigo-400" />
-            {{ t("settings.logsTitle") }}
-          </h2>
-          <p class="mt-1 text-sm text-slate-400">{{ t("settings.logsDesc") }}</p>
-          <p v-if="logsDir" class="mt-1 font-mono text-xs text-slate-500">
-            {{ t("settings.logsDirLabel") }}: {{ logsDir }}
-          </p>
-        </div>
-
-        <div class="flex shrink-0 flex-wrap items-center gap-2">
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
-            @click="openLogsDir()"
-          >
-            <FolderOpen class="h-4 w-4" />
-            {{ t("settings.openLogsDir") }}
-          </button>
-          <button
-            type="button"
-            :disabled="exporting"
-            class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
-            @click="handleExport()"
-          >
-            <FileArchive class="h-4 w-4" />
-            {{ exporting ? t("settings.exporting") : t("settings.exportDebugZip") }}
-          </button>
-        </div>
+      <div>
+        <h2 class="flex items-center gap-2 text-base font-semibold text-white">
+          <Globe class="h-4 w-4 text-indigo-400" />
+          {{ t("settings.networkCoversTitle") }}
+        </h2>
+        <p class="mt-1 text-sm text-slate-400">{{ t("settings.networkCoversDesc") }}</p>
       </div>
 
-      <p v-if="exportedZip" class="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 font-mono text-xs text-emerald-300">
-        {{ t("settings.exportedTo", { path: exportedZip }) }}
-      </p>
-      <p v-if="exportError" class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-300">
-        {{ exportError }}
-      </p>
+      <label class="flex w-fit cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
+        <input
+          type="checkbox"
+          :checked="store.updateSettings.allowOnlineCovers"
+          class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-500"
+          @change="handleToggleOnlineCovers"
+        />
+        <span>{{ t("settings.allowOnlineCovers") }}</span>
+      </label>
+
+      <div class="space-y-1.5">
+        <label class="block text-xs font-medium text-slate-300">
+          {{ t("settings.updateProxyLabel") }}
+        </label>
+        <div class="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <input
+            v-model="proxyDraft"
+            type="text"
+            placeholder="http://127.0.0.1:7890"
+            class="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950/70 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+            @keydown.enter="handleSaveProxySettings"
+          />
+          <div class="flex shrink-0 items-center gap-2">
+            <span v-if="proxySavedNotice" class="text-[11px] text-emerald-300">
+              {{ t("settings.updateNetworkSaved") }}
+            </span>
+            <button
+              type="button"
+              :disabled="savingProxy"
+              class="rounded-lg bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-100 ring-1 ring-slate-700 transition hover:bg-slate-700 disabled:opacity-50"
+              @click="handleSaveProxySettings"
+            >
+              {{ t("settings.saveProxy") }}
+            </button>
+          </div>
+        </div>
+        <p v-if="proxyError" class="text-xs text-rose-300">{{ proxyError }}</p>
+      </div>
     </div>
 
     <!-- Software Updates -->
@@ -312,10 +342,10 @@ async function handleCopyRepo() {
           <button
             type="button"
             class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-800"
-            @click="showNetworkOptions = !showNetworkOptions"
+            @click="showMirrorOptions = !showMirrorOptions"
           >
             {{ t("settings.updateNetworkToggle") }}
-            <ChevronUp v-if="showNetworkOptions" class="h-3.5 w-3.5" />
+            <ChevronUp v-if="showMirrorOptions" class="h-3.5 w-3.5" />
             <ChevronDown v-else class="h-3.5 w-3.5" />
           </button>
           <button
@@ -330,55 +360,32 @@ async function handleCopyRepo() {
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-x-6 gap-y-2">
-        <label class="flex w-fit cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
-          <input
-            type="checkbox"
-            :checked="store.updateSettings.autoCheckOnStartup"
-            class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-500"
-            @change="handleToggleAutoCheck"
-          />
-          <span>{{ t("settings.updateAutoCheck") }}</span>
-        </label>
-        <label class="flex w-fit cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
-          <input
-            type="checkbox"
-            :checked="store.updateSettings.allowOnlineCovers"
-            class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-500"
-            @change="handleToggleOnlineCovers"
-          />
-          <span>{{ t("settings.allowOnlineCovers") }}</span>
-        </label>
-      </div>
+      <label class="flex w-fit cursor-pointer items-center gap-2 text-xs text-slate-300 select-none">
+        <input
+          type="checkbox"
+          :checked="store.updateSettings.autoCheckOnStartup"
+          class="h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-500"
+          @change="handleToggleAutoCheck"
+        />
+        <span>{{ t("settings.updateAutoCheck") }}</span>
+      </label>
 
-      <!-- Collapsible Network / Proxy / Mirror Options -->
+      <!-- Collapsible GitHub Mirror Options -->
       <div
-        v-if="showNetworkOptions"
+        v-if="showMirrorOptions"
         class="rounded-lg border border-slate-800 bg-slate-950/60 p-4 space-y-3"
       >
-        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div>
-            <label class="mb-1 block text-xs font-medium text-slate-300">
-              {{ t("settings.updateProxyLabel") }}
-            </label>
-            <input
-              v-model="proxyDraft"
-              type="text"
-              placeholder="http://127.0.0.1:7890"
-              class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-            />
-          </div>
-          <div>
-            <label class="mb-1 block text-xs font-medium text-slate-300">
-              {{ t("settings.updateMirrorLabel") }}
-            </label>
-            <input
-              v-model="mirrorDraft"
-              type="text"
-              placeholder="https://gh-proxy.com/"
-              class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
-            />
-          </div>
+        <div>
+          <label class="mb-1 block text-xs font-medium text-slate-300">
+            {{ t("settings.updateMirrorLabel") }}
+          </label>
+          <input
+            v-model="mirrorDraft"
+            type="text"
+            placeholder="https://gh-proxy.com/"
+            class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
+            @keydown.enter="handleSaveMirrorSettings"
+          />
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
           <span class="text-[11px] text-slate-400">{{ t("settings.updateMirrorPresetsLabel") }}</span>
@@ -386,7 +393,7 @@ async function handleCopyRepo() {
             v-for="preset in MIRROR_PRESETS"
             :key="preset.value || 'direct'"
             type="button"
-            :disabled="savingNetwork"
+            :disabled="savingMirror"
             :title="preset.value || ''"
             class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition disabled:opacity-50"
             :class="
@@ -405,20 +412,20 @@ async function handleCopyRepo() {
             {{ t("settings.updateShaHint") }}
           </span>
           <div class="flex items-center gap-2">
-            <span v-if="networkSavedNotice" class="text-[11px] text-emerald-300">
+            <span v-if="mirrorSavedNotice" class="text-[11px] text-emerald-300">
               {{ t("settings.updateNetworkSaved") }}
             </span>
             <button
               type="button"
-              :disabled="savingNetwork"
+              :disabled="savingMirror"
               class="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 ring-1 ring-slate-700 transition hover:bg-slate-700 disabled:opacity-50"
-              @click="handleSaveNetworkSettings"
+              @click="handleSaveMirrorSettings"
             >
               {{ t("settings.updateSaveNetwork") }}
             </button>
           </div>
         </div>
-        <p v-if="networkError" class="text-xs text-rose-300">{{ networkError }}</p>
+        <p v-if="mirrorError" class="text-xs text-rose-300">{{ mirrorError }}</p>
       </div>
 
       <!-- Last rollback error alert -->
@@ -563,6 +570,49 @@ async function handleCopyRepo() {
           {{ t("settings.updateOpenReleases") }}
         </button>
       </div>
+    </div>
+
+    <!-- Diagnostics & Debug Logs -->
+    <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
+      <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 class="flex items-center gap-2 text-base font-semibold text-white">
+            <FileArchive class="h-4 w-4 text-indigo-400" />
+            {{ t("settings.logsTitle") }}
+          </h2>
+          <p class="mt-1 text-sm text-slate-400">{{ t("settings.logsDesc") }}</p>
+          <p v-if="logsDir" class="mt-1 font-mono text-xs text-slate-500">
+            {{ t("settings.logsDirLabel") }}: {{ logsDir }}
+          </p>
+        </div>
+
+        <div class="flex shrink-0 flex-wrap items-center gap-2">
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+            @click="openLogsDir()"
+          >
+            <FolderOpen class="h-4 w-4" />
+            {{ t("settings.openLogsDir") }}
+          </button>
+          <button
+            type="button"
+            :disabled="exporting"
+            class="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-medium text-white hover:bg-indigo-500 disabled:opacity-50"
+            @click="handleExport()"
+          >
+            <FileArchive class="h-4 w-4" />
+            {{ exporting ? t("settings.exporting") : t("settings.exportDebugZip") }}
+          </button>
+        </div>
+      </div>
+
+      <p v-if="exportedZip" class="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 font-mono text-xs text-emerald-300">
+        {{ t("settings.exportedTo", { path: exportedZip }) }}
+      </p>
+      <p v-if="exportError" class="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 font-mono text-xs text-rose-300">
+        {{ exportError }}
+      </p>
     </div>
 
     <!-- About -->
