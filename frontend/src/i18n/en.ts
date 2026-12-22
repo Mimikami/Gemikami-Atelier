@@ -710,7 +710,7 @@ export default {
       labelPlaceholder: "Label (optional)",
       pin: "Pin",
       addBtn: "Add",
-      privacyNote: "Passwords stay strictly local in data/unpack_passwords.json and are never uploaded. Probe order: Pinned > Hit Count > Added Order.",
+      privacyNote: "Passwords stay strictly local and are never uploaded. Dictionary entries live in data/unpack_passwords.json. When auto-save is enabled, hit passwords are also stored in unpack history (data/unpack_history.json); when disabled, history only records whether a password was used without plaintext. Probe order: Pinned > Hit Count > Added Order.",
       searchPlaceholder: "Search passwords or labels...",
       empty: "Your local password dictionary is empty. Add entries or import JSON / TXT.",
       pinnedBadge: "Pinned",
@@ -733,6 +733,7 @@ export default {
       empty: "No extraction history yet.",
       scanGames: "Scan Games",
       noGamesFound: "No game executables detected in this directory.",
+      usedPasswordBadge: "Password used",
     },
   },
 };

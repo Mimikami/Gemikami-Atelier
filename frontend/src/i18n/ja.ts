@@ -710,7 +710,7 @@ export default {
       labelPlaceholder: "メモ（任意）",
       pin: "固定",
       addBtn: "追加",
-      privacyNote: "パスワードはローカルの data/unpack_passwords.json のみに保存され、外部へ送信されません。優先順：固定 > 使用回数 > 追加順。",
+      privacyNote: "パスワードはローカルのみに保存され、外部へ送信されません。辞書は data/unpack_passwords.json に保存されます。自動保存がオンの場合、一致パスワードは解凍履歴（data/unpack_history.json）にも保存されます。オフの場合は使用有無のみ記録し平文は保存しません。優先順：固定 > 使用回数 > 追加順。",
       searchPlaceholder: "パスワード・メモを検索...",
       empty: "辞書は空です。手動追加または JSON / TXT をインポートしてください。",
       pinnedBadge: "固定",
@@ -733,6 +733,7 @@ export default {
       empty: "解凍履歴はありません。",
       scanGames: "ゲーム検出",
       noGamesFound: "実行ファイルが見つかりませんでした。",
+      usedPasswordBadge: "パスワード使用",
     },
   },
 };

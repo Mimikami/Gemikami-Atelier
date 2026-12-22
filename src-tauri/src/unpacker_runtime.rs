@@ -22,6 +22,33 @@ fn next_task_id() -> String {
     format!("unpack_{ts}_{seq}")
 }
 
+fn build_history_entry_from_result(
+    r: &okm_core::unpacker::SingleExtractResult,
+    auto_save_password: bool,
+) -> UnpackHistoryEntry {
+    let used_pw = !r.password_used.is_empty();
+    UnpackHistoryEntry {
+        id: String::new(),
+        timestamp: 0,
+        file_name: r.file_name.clone(),
+        src_path: r.src_path.clone(),
+        output_dir: r.output_dir.clone(),
+        ok: r.ok,
+        layers: r.layers,
+        files: r.files,
+        blocked_entries: r.blocked_entries,
+        elapsed_sec: r.elapsed_sec,
+        password_used: if auto_save_password {
+            r.password_used.clone()
+        } else {
+            String::new()
+        },
+        used_password: used_pw,
+        message: r.message.clone(),
+        engine_used: r.engine_used.clone(),
+    }
+}
+
 pub struct UnpackerRuntime {
     passwords_path: PathBuf,
     settings_path: PathBuf,
@@ -242,21 +269,7 @@ impl UnpackerRuntime {
 
             if let Ok(mut hg) = runtime.history.lock() {
                 for r in &batch.results {
-                    hg.push(UnpackHistoryEntry {
-                        id: String::new(),
-                        timestamp: 0,
-                        file_name: r.file_name.clone(),
-                        src_path: r.src_path.clone(),
-                        output_dir: r.output_dir.clone(),
-                        ok: r.ok,
-                        layers: r.layers,
-                        files: r.files,
-                        blocked_entries: r.blocked_entries,
-                        elapsed_sec: r.elapsed_sec,
-                        password_used: r.password_used.clone(),
-                        message: r.message.clone(),
-                        engine_used: r.engine_used.clone(),
-                    });
+                    hg.push(build_history_entry_from_result(r, settings.auto_save_password));
                 }
                 let _ = hg.save_atomic(&runtime.history_path);
             }
@@ -551,4 +564,67 @@ pub async fn pick_single_file_dialog(
     _default_ext: String,
 ) -> Result<Option<String>, String> {
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_entry_respects_auto_save_password_flag() {
+        let dir = std::env::temp_dir().join(format!(
+            "okm_test_hist_pw_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hist_path = dir.join("unpack_history.json");
+        let dummy_pw = "FAKE_TEST_SECRET_123";
+        let res = okm_core::unpacker::SingleExtractResult {
+            src_path: "a.zip".into(),
+            file_name: "a.zip".into(),
+            output_dir: "out".into(),
+            ok: true,
+            needs_password: false,
+            inner_paused: false,
+            pending_password_paths: Vec::new(),
+            blocked_package: false,
+            cancelled: false,
+            layers: 1,
+            files: 1,
+            skipped_conflicts: 0,
+            blocked_entries: 0,
+            elapsed_sec: 0.1,
+            password_used: dummy_pw.into(),
+            engine_used: "builtin".into(),
+            message: "ok".into(),
+            logs: Vec::new(),
+            detected_games: Vec::new(),
+        };
+
+        let mut store = UnpackHistoryStore::default();
+        store.push(build_history_entry_from_result(&res, false));
+        store.save_atomic(&hist_path).unwrap();
+        let raw_off = std::fs::read_to_string(&hist_path).unwrap();
+        assert!(!raw_off.contains(dummy_pw), "plaintext leaked when auto_save=false");
+        assert!(store.entries[0].used_password);
+        assert!(store.entries[0].password_used.is_empty());
+
+        store.clear();
+        store.push(build_history_entry_from_result(&res, true));
+        store.save_atomic(&hist_path).unwrap();
+        let raw_on = std::fs::read_to_string(&hist_path).unwrap();
+        assert!(raw_on.contains(dummy_pw));
+        assert!(store.entries[0].used_password);
+
+        store.clear();
+        store.save_atomic(&hist_path).unwrap();
+        let raw_cleared = std::fs::read_to_string(&hist_path).unwrap();
+        assert!(!raw_cleared.contains(dummy_pw));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

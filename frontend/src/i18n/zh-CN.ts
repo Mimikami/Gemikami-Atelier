@@ -710,7 +710,7 @@ export default {
       labelPlaceholder: "备注（可选）",
       pin: "置顶",
       addBtn: "添加",
-      privacyNote: "所有密码仅保存在本地 data/unpack_passwords.json，不会上传至任何第三方服务器。探测顺序：置顶 > 命中次数 > 添加顺序。",
+      privacyNote: "密码仅保存在本地 data/unpack_passwords.json，不会上传至任何第三方服务器。开启自动保存时，解压历史（data/unpack_history.json）也会留存命中密码；关闭后历史仅标记是否使用密码，不保存明文。探测顺序：置顶 > 命中次数 > 添加顺序。",
       searchPlaceholder: "搜索密码或备注...",
       empty: "本地密码字典为空，可手动添加或导入 JSON / TXT。",
       pinnedBadge: "置顶",
@@ -733,6 +733,7 @@ export default {
       empty: "暂无解压记录。",
       scanGames: "扫描游戏",
       noGamesFound: "未在目录中检测到可执行游戏文件。",
+      usedPasswordBadge: "已使用密码",
     },
   },
 };

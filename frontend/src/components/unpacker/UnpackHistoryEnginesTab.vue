@@ -208,6 +208,12 @@ onMounted(() => {
                 >
                   {{ h.passwordUsed }}
                 </span>
+                <span
+                  v-else-if="h.usedPassword"
+                  class="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300"
+                >
+                  {{ t("unpacker.history.usedPasswordBadge") }}
+                </span>
               </div>
               <div class="mt-0.5 text-[11px] text-slate-400">
                 {{ formatTime(h.timestamp) }} · {{ h.message }}

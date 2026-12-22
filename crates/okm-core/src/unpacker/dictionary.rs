@@ -462,6 +462,8 @@ pub struct UnpackHistoryEntry {
     pub blocked_entries: usize,
     pub elapsed_sec: f64,
     pub password_used: String,
+    #[serde(default)]
+    pub used_password: bool,
     pub message: String,
     #[serde(default)]
     pub engine_used: String,
@@ -478,7 +480,12 @@ impl UnpackHistoryStore {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;
-        let entries: Vec<UnpackHistoryEntry> = serde_json::from_str(&raw)?;
+        let mut entries: Vec<UnpackHistoryEntry> = serde_json::from_str(&raw)?;
+        for e in &mut entries {
+            if !e.password_used.is_empty() {
+                e.used_password = true;
+            }
+        }
         Ok(Self { entries })
     }
 
@@ -492,6 +499,9 @@ impl UnpackHistoryStore {
         }
         if entry.timestamp == 0 {
             entry.timestamp = now_unix_secs();
+        }
+        if !entry.password_used.is_empty() {
+            entry.used_password = true;
         }
         self.entries.insert(0, entry);
         if self.entries.len() > MAX_HISTORY_ENTRIES {

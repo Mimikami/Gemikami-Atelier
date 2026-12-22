@@ -1175,6 +1175,7 @@ export interface UnpackHistoryEntry {
   blockedEntries: number;
   elapsedSec: number;
   passwordUsed: string;
+  usedPassword?: boolean;
   message: string;
   engineUsed: string;
 }
