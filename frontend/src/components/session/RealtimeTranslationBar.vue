@@ -207,6 +207,10 @@ async function handleSyncDict() {
     const refreshed = await getSessionTranslationStatus(props.sessionId).catch(() => null);
     if (refreshed) {
       store.realtimeStatusMap = { ...store.realtimeStatusMap, [props.sessionId]: refreshed };
+    } else if (store.realtimeStatusMap[props.sessionId]) {
+      const nextMap = { ...store.realtimeStatusMap };
+      delete nextMap[props.sessionId];
+      store.realtimeStatusMap = nextMap;
     }
     noticeMsg.value = t("translation.pushedToGame", { count });
   } catch (err) {
@@ -231,7 +235,7 @@ function openWorkbench() {
     class="rounded-xl border px-4 py-3 space-y-2.5 transition-colors"
     :class="
       needsResync
-        ? 'border-rose-500/60 bg-rose-950/20'
+        ? 'border-rose-500/60 bg-rose-500/10'
         : 'border-indigo-500/25 bg-slate-900/70'
     "
   >
@@ -354,7 +358,7 @@ function openWorkbench() {
     <p
       v-if="needsResync"
       role="status"
-      class="flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-950/35 px-2.5 py-1.5 text-[11px] text-rose-200"
+      class="flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-2.5 py-1.5 text-[11px] text-rose-200"
     >
       <AlertTriangle class="h-3.5 w-3.5 shrink-0 text-rose-400" />
       <span>{{ t("translation.needsResyncHint") }}</span>

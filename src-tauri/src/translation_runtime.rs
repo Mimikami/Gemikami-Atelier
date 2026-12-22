@@ -932,16 +932,18 @@ impl TranslationRuntime {
                                     && !h.status.needs_resync
                             })
                         };
-                        if !still_bound {
-                            continue;
+                        if still_bound {
+                            let _ = sessions
+                                .call(
+                                    &sid,
+                                    "translation.setEntries",
+                                    json!({ "entries": Value::Object(delta_entries.clone()), "replace": false }),
+                                    Duration::from_secs(5),
+                                )
+                                .await;
                         }
-                        let _ = sessions
-                            .call(
-                                &sid,
-                                "translation.setEntries",
-                                json!({ "entries": Value::Object(delta_entries.clone()), "replace": false }),
-                                Duration::from_secs(5),
-                            )
+                        runtime
+                            .prune_session_lock_if_idle(&sid, Some(&sess_lock))
                             .await;
                     }
                 }
@@ -1135,6 +1137,102 @@ impl TranslationRuntime {
             .map_err(|e| e.message)
     }
 
+    async fn record_needs_resync_unlocked(
+        &self,
+        app_handle: Option<&AppHandle>,
+        session_id: &str,
+        fallback: ResyncFallbackMeta<'_>,
+        err_msg: &str,
+    ) -> RealtimeTranslationStatus {
+        let st = {
+            let mut guard = self.realtime_sessions.lock().await;
+            if let Some(h) = guard.get_mut(session_id) {
+                h.status.needs_resync = true;
+                h.status.last_error = Some(err_msg.to_string());
+                h.status.clone()
+            } else {
+                let st = RealtimeTranslationStatus {
+                    session_id: session_id.to_string(),
+                    project_id: fallback.project_id.to_string(),
+                    mode: RealtimeMode::Off,
+                    provider_id: fallback.provider_id.map(str::to_string),
+                    provider_name: fallback.provider_name.map(str::to_string),
+                    ai_paused: false,
+                    needs_resync: true,
+                    dict_size: 0,
+                    hit_count: 0,
+                    miss_count: 0,
+                    captured_count: 0,
+                    ai_translated_count: 0,
+                    last_error: Some(err_msg.to_string()),
+                };
+                guard.insert(
+                    session_id.to_string(),
+                    RealtimeSessionHandle {
+                        run_id: 0,
+                        cancel: Arc::new(AtomicBool::new(true)),
+                        title: fallback.title.to_string(),
+                        extra_glossary_path: fallback.extra_glossary_path.map(str::to_string),
+                        status: st.clone(),
+                    },
+                );
+                st
+            }
+        };
+        if let Some(app) = app_handle {
+            let _ = app.emit("okm:realtime-translation", st.clone());
+        }
+        st
+    }
+
+    async fn update_poller_join_status(
+        &self,
+        session_id: &str,
+        run_id: u64,
+        ai_done_now: usize,
+        ai_paused: bool,
+        ai_err_now: Option<String>,
+    ) -> Option<RealtimeTranslationStatus> {
+        let mut guard = self.realtime_sessions.lock().await;
+        let handle = guard.get_mut(session_id).filter(|h| h.run_id == run_id)?;
+        handle.status.ai_translated_count += ai_done_now;
+        if ai_paused {
+            handle.status.ai_paused = true;
+        }
+        if !handle.status.needs_resync {
+            if ai_err_now.is_some() {
+                handle.status.last_error = ai_err_now;
+            } else if ai_done_now > 0 {
+                handle.status.last_error = None;
+            }
+        }
+        Some(handle.status.clone())
+    }
+
+    async fn update_poller_poll_status(
+        &self,
+        session_id: &str,
+        run_id: u64,
+        metrics: PollMetricsUpdate,
+        capture_save_err: Option<String>,
+    ) -> Result<Option<RealtimeTranslationStatus>, ()> {
+        let mut guard = self.realtime_sessions.lock().await;
+        let Some(handle) = guard.get_mut(session_id).filter(|h| h.run_id == run_id) else {
+            return Err(());
+        };
+        if handle.status.needs_resync {
+            return Ok(None);
+        }
+        handle.status.dict_size = metrics.dict_size;
+        handle.status.hit_count = metrics.hit_count;
+        handle.status.miss_count = metrics.miss_count;
+        handle.status.captured_count += metrics.captured_added;
+        if capture_save_err.is_some() {
+            handle.status.last_error = capture_save_err;
+        }
+        Ok(Some(handle.status.clone()))
+    }
+
     async fn apply_sync_session_dict_unlocked(
         &self,
         app_handle: Option<&AppHandle>,
@@ -1147,20 +1245,35 @@ impl TranslationRuntime {
             Ok(dict_size) => {
                 let updated = {
                     let mut guard = self.realtime_sessions.lock().await;
-                    guard
-                        .get_mut(session_id)
-                        .filter(|h| {
-                            h.status.mode != RealtimeMode::Off && h.status.project_id == project_id
-                        })
-                        .map(|h| {
-                            let was_needs_resync = h.status.needs_resync;
+                    let is_matching_off_placeholder = guard.get(session_id).is_some_and(|h| {
+                        h.status.mode == RealtimeMode::Off
+                            && h.status.needs_resync
+                            && h.status.project_id == project_id
+                    });
+                    if is_matching_off_placeholder {
+                        guard.remove(session_id).map(|mut h| {
                             h.status.dict_size = dict_size;
                             h.status.needs_resync = false;
-                            if was_needs_resync || !h.status.ai_paused {
-                                h.status.last_error = None;
-                            }
-                            h.status.clone()
+                            h.status.last_error = None;
+                            h.status
                         })
+                    } else {
+                        guard
+                            .get_mut(session_id)
+                            .filter(|h| {
+                                h.status.mode != RealtimeMode::Off
+                                    && h.status.project_id == project_id
+                            })
+                            .map(|h| {
+                                let was_needs_resync = h.status.needs_resync;
+                                h.status.dict_size = dict_size;
+                                h.status.needs_resync = false;
+                                if was_needs_resync || !h.status.ai_paused {
+                                    h.status.last_error = None;
+                                }
+                                h.status.clone()
+                            })
+                    }
                 };
                 if let (Some(app), Some(st)) = (app_handle, updated) {
                     let _ = app.emit("okm:realtime-translation", st);
@@ -1173,20 +1286,20 @@ impl TranslationRuntime {
                         "同步词典结果不确定 ({})，请重新同步词典",
                         push_err.message
                     );
-                    let updated = {
-                        let mut guard = self.realtime_sessions.lock().await;
-                        guard
-                            .get_mut(session_id)
-                            .filter(|h| h.status.mode != RealtimeMode::Off)
-                            .map(|h| {
-                                h.status.needs_resync = true;
-                                h.status.last_error = Some(msg.clone());
-                                h.status.clone()
-                            })
-                    };
-                    if let (Some(app), Some(st)) = (app_handle, updated) {
-                        let _ = app.emit("okm:realtime-translation", st);
-                    }
+                    let _ = self
+                        .record_needs_resync_unlocked(
+                            app_handle,
+                            session_id,
+                            ResyncFallbackMeta {
+                                project_id,
+                                title: project_id,
+                                provider_id: None,
+                                provider_name: None,
+                                extra_glossary_path: None,
+                            },
+                            &msg,
+                        )
+                        .await;
                     msg
                 } else {
                     push_err.message
@@ -1207,11 +1320,25 @@ impl TranslationRuntime {
     ) -> Result<usize, String> {
         let sess_lock = self.session_lock(session_id).await;
         let _sess_guard = sess_lock.lock().await;
-        let dict = self
+        let res = match self
             .build_merged_dictionary(project_id, title, extra_glossary_path)
-            .await?;
-        self.apply_sync_session_dict_unlocked(app_handle, sessions, session_id, project_id, &dict)
             .await
+        {
+            Ok(dict) => {
+                self.apply_sync_session_dict_unlocked(
+                    app_handle,
+                    sessions,
+                    session_id,
+                    project_id,
+                    &dict,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        self.prune_session_lock_if_idle(session_id, Some(&sess_lock))
+            .await;
+        res
     }
 
     #[allow(dead_code)]
@@ -1308,7 +1435,7 @@ impl TranslationRuntime {
                             true,
                         ));
                     }
-                    PrevDictRollback::NotNeeded => {
+                    PrevDictRollback::NotNeeded | PrevDictRollback::FromOff => {
                         return Err((
                             format!("推送词典结果不确定 ({})，请重新同步词典", push_err.message),
                             true,
@@ -1350,6 +1477,47 @@ impl TranslationRuntime {
                         ),
                         true,
                     ));
+                }
+                PrevDictRollback::FromOff => {
+                    if matches!(conf_err, okm_core::CoreError::SessionNotFound(_)) {
+                        return Err((conf_err.to_string(), false));
+                    }
+                    let off_res = sessions
+                        .call(
+                            session_id,
+                            "translation.configure",
+                            json!({ "enabled": false, "captureUntranslated": false }),
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                    let clear_res = if off_res.is_ok() {
+                        let empty = HashMap::new();
+                        Self::push_dictionary_to_session_detailed(sessions, session_id, &empty)
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| e.message)
+                    } else {
+                        Ok(())
+                    };
+                    match (off_res, clear_res) {
+                        (Ok(_), Ok(())) => return Err((conf_err.to_string(), false)),
+                        (Err(off_err), _) => {
+                            return Err((
+                                format!(
+                                    "启用实时翻译配置失败 ({conf_err})，且回滚关闭失败 ({off_err})，请重新同步词典"
+                                ),
+                                true,
+                            ));
+                        }
+                        (Ok(_), Err(clear_err)) => {
+                            return Err((
+                                format!(
+                                    "启用实时翻译配置失败 ({conf_err})，且清空词典回滚失败 ({clear_err})，请重新同步词典"
+                                ),
+                                true,
+                            ));
+                        }
+                    }
                 }
                 PrevDictRollback::NotNeeded => {
                     return Err((conf_err.to_string(), false));
@@ -1421,6 +1589,8 @@ impl TranslationRuntime {
                     .iter()
                     .any(|s| s.session_id == session_id);
                 if still_alive {
+                    self.prune_session_lock_if_idle(&session_id, Some(&sess_lock))
+                        .await;
                     return Err(format!("关闭游戏内实时翻译失败: {e}"));
                 }
             }
@@ -1462,9 +1632,17 @@ impl TranslationRuntime {
                 })
         };
 
-        let next_dict = self
+        let next_dict = match self
             .build_merged_dictionary(&project_id, &title, extra_glossary_path.as_deref())
-            .await?;
+            .await
+        {
+            Ok(d) => d,
+            Err(e) => {
+                self.prune_session_lock_if_idle(&session_id, Some(&sess_lock))
+                    .await;
+                return Err(e);
+            }
+        };
         let prev_rollback_owned: Option<Result<HashMap<String, String>, String>> =
             if let Some((ref prev_pid, ref prev_title, ref prev_glossary)) = prev_active {
                 if prev_pid != &project_id || prev_glossary != &extra_glossary_path {
@@ -1481,6 +1659,7 @@ impl TranslationRuntime {
         let prev_rollback = match prev_rollback_owned.as_ref() {
             Some(Ok(d)) => PrevDictRollback::Loaded(d),
             Some(Err(e)) => PrevDictRollback::LoadFailed(e.clone()),
+            None if prev_active.is_none() => PrevDictRollback::FromOff,
             None => PrevDictRollback::NotNeeded,
         };
 
@@ -1495,17 +1674,23 @@ impl TranslationRuntime {
             Ok(n) => n,
             Err((err_msg, needs_resync)) => {
                 if needs_resync {
-                    let updated_prev = {
-                        let mut guard = self.realtime_sessions.lock().await;
-                        guard.get_mut(&session_id).map(|h| {
-                            h.status.needs_resync = true;
-                            h.status.last_error = Some(err_msg.clone());
-                            h.status.clone()
-                        })
-                    };
-                    if let Some(st) = updated_prev {
-                        let _ = app_handle.emit("okm:realtime-translation", st);
-                    }
+                    let _ = self
+                        .record_needs_resync_unlocked(
+                            Some(&app_handle),
+                            &session_id,
+                            ResyncFallbackMeta {
+                                project_id: &project_id,
+                                title: &title,
+                                provider_id: provider_id.as_deref(),
+                                provider_name: bound_provider_name.as_deref(),
+                                extra_glossary_path: extra_glossary_path.as_deref(),
+                            },
+                            &err_msg,
+                        )
+                        .await;
+                } else {
+                    self.prune_session_lock_if_idle(&session_id, Some(&sess_lock))
+                        .await;
                 }
                 return Err(err_msg);
             }
@@ -1568,9 +1753,6 @@ impl TranslationRuntime {
             let mut consecutive_poll_errors = 0u32;
             let mut ai_paused = false;
             let mut set_entries_batches = 0u32;
-            let mut latest_dict_size = dict_size;
-            let mut latest_hit_count = 0u64;
-            let mut latest_miss_count = 0u64;
             let mut exit_reason: Option<String> = None;
 
             while !cancel_flag.load(Ordering::Relaxed) {
@@ -1863,26 +2045,17 @@ impl TranslationRuntime {
                                 }
                             }
                         }
-                        let updated = {
-                            let mut guard = runtime.realtime_sessions.lock().await;
-                            let Some(handle) = guard.get_mut(&session_id).filter(|h| h.run_id == run_id) else {
-                                break;
-                            };
-                            handle.status.dict_size = latest_dict_size;
-                            handle.status.hit_count = latest_hit_count;
-                            handle.status.miss_count = latest_miss_count;
-                            handle.status.ai_translated_count += ai_done_now;
-                            if ai_paused {
-                                handle.status.ai_paused = true;
-                            }
-                            if !handle.status.needs_resync {
-                                if ai_err_now.is_some() {
-                                    handle.status.last_error = ai_err_now;
-                                } else if ai_done_now > 0 {
-                                    handle.status.last_error = None;
-                                }
-                            }
-                            handle.status.clone()
+                        let Some(updated) = runtime
+                            .update_poller_join_status(
+                                &session_id,
+                                run_id,
+                                ai_done_now,
+                                ai_paused,
+                                ai_err_now,
+                            )
+                            .await
+                        else {
+                            break;
                         };
                         let _ = app_handle.emit("okm:realtime-translation", updated);
                         continue;
@@ -1928,6 +2101,12 @@ impl TranslationRuntime {
                                     exit_reason = Some("游戏会话已断开".to_string());
                                     break;
                                 }
+                                if runtime
+                                    .is_realtime_run_resync_paused(&session_id, run_id)
+                                    .await
+                                {
+                                    continue;
+                                }
                                 consecutive_poll_errors += 1;
                                 if consecutive_poll_errors == 1 || consecutive_poll_errors % 5 == 0 {
                                     okm_core::logging::append_default_log(
@@ -1952,9 +2131,9 @@ impl TranslationRuntime {
                             }
                         };
 
-                        latest_hit_count = val["hitCount"].as_u64().unwrap_or(0);
-                        latest_miss_count = val["missCount"].as_u64().unwrap_or(0);
-                        latest_dict_size =
+                        let latest_hit_count = val["hitCount"].as_u64().unwrap_or(0);
+                        let latest_miss_count = val["missCount"].as_u64().unwrap_or(0);
+                        let latest_dict_size =
                             val["dictSize"].as_u64().unwrap_or(dict_size as u64) as usize;
 
                         let mut newly_captured = Vec::new();
@@ -2091,21 +2270,26 @@ impl TranslationRuntime {
                             }
                         }
 
-                        let updated = {
-                            let mut guard = runtime.realtime_sessions.lock().await;
-                            let Some(handle) = guard.get_mut(&session_id).filter(|h| h.run_id == run_id) else {
-                                break;
-                            };
-                            handle.status.dict_size = latest_dict_size;
-                            handle.status.hit_count = latest_hit_count;
-                            handle.status.miss_count = latest_miss_count;
-                            handle.status.captured_count += newly_captured.len();
-                            if !handle.status.needs_resync && capture_save_err.is_some() {
-                                handle.status.last_error = capture_save_err;
+                        match runtime
+                            .update_poller_poll_status(
+                                &session_id,
+                                run_id,
+                                PollMetricsUpdate {
+                                    dict_size: latest_dict_size,
+                                    hit_count: latest_hit_count,
+                                    miss_count: latest_miss_count,
+                                    captured_added: newly_captured.len(),
+                                },
+                                capture_save_err,
+                            )
+                            .await
+                        {
+                            Ok(Some(updated)) => {
+                                let _ = app_handle.emit("okm:realtime-translation", updated);
                             }
-                            handle.status.clone()
-                        };
-                        let _ = app_handle.emit("okm:realtime-translation", updated);
+                            Ok(None) => {}
+                            Err(()) => break,
+                        }
                     }
                 }
             }
@@ -2144,8 +2328,24 @@ struct PushDictionaryError {
 
 enum PrevDictRollback<'a> {
     NotNeeded,
+    FromOff,
     Loaded(&'a HashMap<String, String>),
     LoadFailed(String),
+}
+
+struct ResyncFallbackMeta<'a> {
+    project_id: &'a str,
+    title: &'a str,
+    provider_id: Option<&'a str>,
+    provider_name: Option<&'a str>,
+    extra_glossary_path: Option<&'a str>,
+}
+
+struct PollMetricsUpdate {
+    dict_size: usize,
+    hit_count: u64,
+    miss_count: u64,
+    captured_added: usize,
 }
 
 const REALTIME_MAX_DIALOGUE_ITEMS: usize = 4;
@@ -4414,5 +4614,243 @@ mod tests {
             !rt.session_locks.lock().await.contains_key("sess-busy"),
             "session lock must be reclaimed once last external holder drops"
         );
+    }
+
+    #[tokio::test]
+    async fn off_to_active_resync_tracking_poller_guard_and_session_lock_reclamation() {
+        let rt = TranslationRuntime::new();
+        let sessions = SessionManager::new();
+        let (send, mut recv) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let (reply, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let sid = sessions.register_channels("off-resync", send, rx).await;
+
+        let next_dict = HashMap::from([("k1".to_string(), "v1".to_string())]);
+
+        // 1) Off -> Active configure failure attempts rollback (configure off + clear dict);
+        //    when rollback succeeds, game is clean and needs_resync=false.
+        {
+            let mut active = Map::new();
+            let mut enabled = false;
+            let fut = TranslationRuntime::push_and_configure_with_rollback_inner(
+                &sessions,
+                &sid,
+                &next_dict,
+                PrevDictRollback::FromOff,
+            );
+            tokio::pin!(fut);
+            let res = loop {
+                tokio::select! {
+                    r = &mut fut => break r,
+                    Some(raw) = recv.recv() => {
+                        let req: Value = serde_json::from_slice(&raw).unwrap();
+                        let resp = match req["method"].as_str().unwrap_or("") {
+                            "translation.setEntries" => {
+                                if req["params"]["replace"] == true {
+                                    active.clear();
+                                }
+                                active.extend(req["params"]["entries"].as_object().unwrap().clone());
+                                json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"dictSize":active.len()}})
+                            }
+                            "translation.configure" => {
+                                if req["params"]["enabled"] == true {
+                                    json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":"enable failed"}})
+                                } else {
+                                    enabled = false;
+                                    json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true}})
+                                }
+                            }
+                            other => panic!("unexpected rpc {other}"),
+                        };
+                        reply.send(serde_json::to_vec(&resp).unwrap()).await.unwrap();
+                    }
+                }
+            };
+            let (msg, needs_resync) = res.unwrap_err();
+            assert!(msg.contains("enable failed"));
+            assert!(!needs_resync, "clean Off->Active rollback must not flag needs_resync");
+            assert!(!enabled && active.is_empty(), "Off->Active rollback must clear active dict");
+        }
+
+        // 2) Off -> Active post-swap push failure returns needs_resync=true; recording it inserts
+        //    a mode=Off placeholder with needs_resync=true so UI & get_realtime_status surface it.
+        {
+            let fut = TranslationRuntime::push_and_configure_with_rollback_inner(
+                &sessions,
+                &sid,
+                &next_dict,
+                PrevDictRollback::FromOff,
+            );
+            tokio::pin!(fut);
+            let res = loop {
+                tokio::select! {
+                    r = &mut fut => break r,
+                    Some(raw) = recv.recv() => {
+                        let req: Value = serde_json::from_slice(&raw).unwrap();
+                        let resp = json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":"post-swap boom"}});
+                        reply.send(serde_json::to_vec(&resp).unwrap()).await.unwrap();
+                    }
+                }
+            };
+            let (err_msg, needs_resync) = res.unwrap_err();
+            assert!(needs_resync);
+            rt.record_needs_resync_unlocked(
+                None,
+                &sid,
+                ResyncFallbackMeta {
+                    project_id: "proj-off",
+                    title: "Proj Off",
+                    provider_id: None,
+                    provider_name: None,
+                    extra_glossary_path: None,
+                },
+                &err_msg,
+            )
+            .await;
+
+            let st = rt.get_realtime_status(&sid).await.expect("placeholder status must exist");
+            assert_eq!(st.mode, RealtimeMode::Off);
+            assert_eq!(st.project_id, "proj-off");
+            assert!(st.needs_resync);
+            assert!(st.last_error.as_deref().unwrap_or("").contains("请重新同步词典"));
+
+            // Cross-project sync must NOT clear the Off placeholder's needs_resync
+            let fut_other =
+                rt.apply_sync_session_dict_unlocked(None, &sessions, &sid, "proj-other", &next_dict);
+            tokio::pin!(fut_other);
+            let res_other = loop {
+                tokio::select! {
+                    r = &mut fut_other => break r,
+                    Some(raw) = recv.recv() => {
+                        let req: Value = serde_json::from_slice(&raw).unwrap();
+                        let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"dictSize":1}});
+                        reply.send(serde_json::to_vec(&resp).unwrap()).await.unwrap();
+                    }
+                }
+            };
+            assert_eq!(res_other.unwrap(), 1);
+            assert!(rt.get_realtime_status(&sid).await.unwrap().needs_resync);
+
+            // Matching-project sync clears and removes the Off placeholder handle cleanly
+            let fut_match =
+                rt.apply_sync_session_dict_unlocked(None, &sessions, &sid, "proj-off", &next_dict);
+            tokio::pin!(fut_match);
+            let res_match = loop {
+                tokio::select! {
+                    r = &mut fut_match => break r,
+                    Some(raw) = recv.recv() => {
+                        let req: Value = serde_json::from_slice(&raw).unwrap();
+                        let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"dictSize":1}});
+                        reply.send(serde_json::to_vec(&resp).unwrap()).await.unwrap();
+                    }
+                }
+            };
+            assert_eq!(res_match.unwrap(), 1);
+            assert!(
+                rt.get_realtime_status(&sid).await.is_none(),
+                "matching sync on mode=Off resync placeholder should remove placeholder cleanly"
+            );
+        }
+
+        // 3) Poller status updates: join_set must not clobber fresh dict_size from sync_session_dict,
+        //    and in-flight pollCaptured must not overwrite dict_size/emit once needs_resync=true.
+        {
+            let run_id = rt.next_realtime_run_id.fetch_add(1, Ordering::Relaxed);
+            rt.realtime_sessions.lock().await.insert(
+                sid.clone(),
+                RealtimeSessionHandle {
+                    run_id,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    title: "Proj A".into(),
+                    extra_glossary_path: None,
+                    status: RealtimeTranslationStatus {
+                        session_id: sid.clone(),
+                        project_id: "proj-a".into(),
+                        mode: RealtimeMode::LocalPlusAi,
+                        provider_id: None,
+                        provider_name: None,
+                        ai_paused: false,
+                        needs_resync: false,
+                        dict_size: 420,
+                        hit_count: 5,
+                        miss_count: 1,
+                        captured_count: 2,
+                        ai_translated_count: 0,
+                        last_error: None,
+                    },
+                },
+            );
+
+            // join_set completion preserves dict_size=420 updated by sync_session_dict
+            let after_join = rt
+                .update_poller_join_status(&sid, run_id, 3, false, None)
+                .await
+                .unwrap();
+            assert_eq!(after_join.dict_size, 420);
+            assert_eq!(after_join.ai_translated_count, 3);
+
+            // Flip needs_resync=true; an in-flight pollCaptured returning dict_size=501 must be ignored
+            rt.record_needs_resync_unlocked(
+                None,
+                &sid,
+                ResyncFallbackMeta {
+                    project_id: "proj-a",
+                    title: "Proj A",
+                    provider_id: None,
+                    provider_name: None,
+                    extra_glossary_path: None,
+                },
+                "推送词典结果不确定，请重新同步词典",
+            )
+            .await;
+
+            let suppressed = rt
+                .update_poller_poll_status(
+                    &sid,
+                    run_id,
+                    PollMetricsUpdate {
+                        dict_size: 501,
+                        hit_count: 99,
+                        miss_count: 88,
+                        captured_added: 4,
+                    },
+                    Some("transient capture error".into()),
+                )
+                .await
+                .unwrap();
+            assert!(suppressed.is_none(), "poll status update must be suppressed while needs_resync=true");
+            let st_paused = rt.get_realtime_status(&sid).await.unwrap();
+            assert_eq!(st_paused.dict_size, 420, "dict_size must not be clobbered by in-flight poll");
+            assert!(st_paused.needs_resync);
+            assert!(st_paused.last_error.as_deref().unwrap_or("").contains("请重新同步词典"));
+
+            // join_set completing while needs_resync=true must NOT clear last_error
+            let after_join_paused = rt
+                .update_poller_join_status(&sid, run_id, 1, false, None)
+                .await
+                .unwrap();
+            assert!(after_join_paused.needs_resync);
+            assert!(after_join_paused.last_error.as_deref().unwrap_or("").contains("请重新同步词典"));
+
+            rt.stop_session(&sid).await;
+        }
+
+        // 4) sync_session_dict_with_app on an inactive session must not leak session_locks
+        {
+            let res = rt
+                .sync_session_dict_with_app(
+                    None,
+                    &sessions,
+                    "sess-inactive-sync",
+                    "__nonexistent_unit_test_proj__",
+                    "UnitTest",
+                    None,
+                )
+                .await;
+            assert!(res.is_err()); // session not registered -> SessionNotFound (pre-swap, no placeholder)
+            assert!(
+                !rt.session_locks.lock().await.contains_key("sess-inactive-sync"),
+                "inactive sync_session_dict_with_app must prune idle session_lock"
+            );
+        }
     }
 }
