@@ -472,18 +472,29 @@ impl TranslationRuntime {
             self.resolve_provider_and_key(provider_id)?;
         let start_gen = self.current_project_generation(project_id);
 
-        let (ctx, terms, proj_src, proj_tgt) = {
+        let (ctx, terms, proj_src, proj_tgt, existed_before, entry_guard) = {
             let _io = self.project_io_lock.lock().await;
             let proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
             let existing = proj.entries.iter().find(|e| e.original == original);
             if existing.is_some_and(|e| e.locked) {
                 return Err("该条目已锁定，请先解锁后再使用 AI 翻译".to_string());
             }
-            let ctx = existing
-                .map(|e| e.context.clone())
-                .unwrap_or_default();
+            let (existed_before, entry_guard, ctx) = if let Some(e) = existing {
+                (
+                    true,
+                    Some(EntryWriteGuard {
+                        expected_translated: e.translated.clone(),
+                        expected_status: e.status,
+                        expected_context: e.context.clone(),
+                        require_empty: false,
+                    }),
+                    e.context.clone(),
+                )
+            } else {
+                (false, None, String::new())
+            };
             let (eff_src, eff_tgt) = resolve_project_langs(&proj, &src_lang, &tgt_lang);
-            (ctx, proj.term_glossary.clone(), eff_src, eff_tgt)
+            (ctx, proj.term_glossary.clone(), eff_src, eff_tgt, existed_before, entry_guard)
         };
 
         let items = vec![BatchTranslateItem {
@@ -516,28 +527,18 @@ impl TranslationRuntime {
             return Err("翻译项目已被清空或删除，本次翻译已取消".to_string());
         }
         let mut proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
-        let updated_entry = if let Some(entry) = proj.entries.iter_mut().find(|e| e.original == original) {
-            if entry.locked {
-                return Err("该条目已锁定，请先解锁后再使用 AI 翻译".to_string());
-            }
-            entry.translated = translated;
-            entry.status = TranslationStatus::Machine;
-            entry.warning = warning;
-            entry.updated_at = now;
-            entry.clone()
-        } else {
-            let entry = TranslationEntry {
-                original: original.to_string(),
-                translated,
-                context: String::new(),
-                status: TranslationStatus::Machine,
-                locked: false,
-                warning,
-                updated_at: now,
-            };
-            proj.entries.push(entry.clone());
-            entry
-        };
+        let (_, cur_tgt) = resolve_project_langs(&proj, &src_lang, &tgt_lang);
+        let updated_entry = apply_single_entry_guarded(
+            &mut proj,
+            original,
+            translated,
+            warning,
+            now,
+            existed_before,
+            entry_guard.as_ref(),
+            &proj_tgt,
+            &cur_tgt,
+        )?;
         proj.updated_at = now;
         save_project_atomic(&proj).map_err(|e| e.to_string())?;
         self.emit_project_updated(app_handle, &proj.project_id, 0, 1, proj.entries.len());
@@ -618,7 +619,7 @@ impl TranslationRuntime {
                 }
             };
 
-        let (items_to_translate, terms, src_lang, tgt_lang) = {
+        let (items_to_translate, entry_guards, terms, src_lang, tgt_lang) = {
             let _io = self.project_io_lock.lock().await;
             let proj = match load_or_create_project(&project_id, &title) {
                 Ok(p) => p,
@@ -629,6 +630,7 @@ impl TranslationRuntime {
             };
             let selected_set: HashSet<String> = selected_originals.into_iter().collect();
             let mut items = Vec::new();
+            let mut guards: HashMap<usize, EntryWriteGuard> = HashMap::new();
             for (idx, entry) in proj.entries.iter().enumerate() {
                 let take = match scope {
                     BatchScope::UntranslatedOnly => {
@@ -643,10 +645,19 @@ impl TranslationRuntime {
                         original: entry.original.clone(),
                         context: entry.context.clone(),
                     });
+                    guards.insert(
+                        idx,
+                        EntryWriteGuard {
+                            expected_translated: entry.translated.clone(),
+                            expected_status: entry.status,
+                            expected_context: entry.context.clone(),
+                            require_empty: scope == BatchScope::UntranslatedOnly,
+                        },
+                    );
                 }
             }
             let (eff_src, eff_tgt) = resolve_project_langs(&proj, &default_src, &default_tgt);
-            (items, proj.term_glossary.clone(), eff_src, eff_tgt)
+            (items, guards, proj.term_glossary.clone(), eff_src, eff_tgt)
         };
 
         let total = items_to_translate.len();
@@ -760,12 +771,14 @@ impl TranslationRuntime {
                             while join_set.join_next().await.is_some() {}
                             break;
                         }
-                        match apply_batch_chunk_and_save_in(
+                        match apply_batch_chunk_guarded_in(
                             &okm_core::storage::default_data_dir(),
                             &project_id,
                             &title,
                             &chunk_vec,
                             &out,
+                            Some(&entry_guards),
+                            Some((&tgt_lang, &default_src, &default_tgt)),
                         ) {
                             Ok((saved_ok, saved_fail, saved_skipped, saved_delta, total_entries)) => {
                                 ok_count = saved_ok;
@@ -1063,6 +1076,9 @@ impl TranslationRuntime {
             let mut join_set: tokio::task::JoinSet<(
                 Vec<(String, String)>,
                 u64,
+                String,
+                String,
+                String,
                 std::time::Instant,
                 Result<okm_core::ai_client::BatchTranslateOutput, okm_core::CoreError>,
             )> = tokio::task::JoinSet::new();
@@ -1136,7 +1152,7 @@ impl TranslationRuntime {
                                 let (eff_src, eff_tgt) = resolve_project_langs(&proj, &def_src, &def_tgt);
                                 (proj.term_glossary, eff_src, eff_tgt)
                             } else {
-                                (HashMap::new(), def_src, def_tgt)
+                                (HashMap::new(), def_src.clone(), def_tgt.clone())
                             }
                         };
 
@@ -1152,6 +1168,7 @@ impl TranslationRuntime {
 
                         join_set.spawn(async move {
                             let started = std::time::Instant::now();
+                            let expected_tgt = tgt_l.clone();
                             let res = translate_batch(
                                 &p_cfg,
                                 &p_key,
@@ -1162,7 +1179,7 @@ impl TranslationRuntime {
                                 &terms,
                             )
                             .await;
-                            (batch_pairs, rt_gen, started, res)
+                            (batch_pairs, rt_gen, expected_tgt, def_src, def_tgt, started, res)
                         });
                     }
                 }
@@ -1172,7 +1189,7 @@ impl TranslationRuntime {
                     Some(joined) = join_set.join_next(), if !join_set.is_empty() => {
                         let mut ai_done_now = 0usize;
                         let mut ai_err_now: Option<String> = None;
-                        if let Ok((batch_pairs, rt_gen, started, res)) = joined {
+                        if let Ok((batch_pairs, rt_gen, expected_tgt, rt_def_src, rt_def_tgt, started, res)) = joined {
                             let elapsed = started.elapsed();
                             if elapsed >= Duration::from_secs(10) {
                                 okm_core::logging::append_default_log(
@@ -1199,12 +1216,13 @@ impl TranslationRuntime {
                                         for (orig, _) in &batch_pairs {
                                             in_flight.remove(orig);
                                         }
-                                        match apply_realtime_batch_and_save_in(
+                                        match apply_realtime_batch_guarded_in(
                                             &okm_core::storage::default_data_dir(),
                                             &project_id,
                                             &title,
                                             &batch_pairs,
                                             &out,
+                                            Some((&expected_tgt, &rt_def_src, &rt_def_tgt)),
                                         ) {
                                             Ok((saved_done, saved_delta, total_entries)) => {
                                                 if saved_done > 0 {
@@ -1533,6 +1551,67 @@ pub fn resolve_project_langs(
     (src, tgt)
 }
 
+#[derive(Debug, Clone)]
+struct EntryWriteGuard {
+    expected_translated: String,
+    expected_status: TranslationStatus,
+    expected_context: String,
+    require_empty: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_single_entry_guarded(
+    proj: &mut TranslationProject,
+    original: &str,
+    translated: String,
+    warning: Option<String>,
+    now: u64,
+    existed_before: bool,
+    guard: Option<&EntryWriteGuard>,
+    expected_target_lang: &str,
+    current_target_lang: &str,
+) -> Result<TranslationEntry, String> {
+    if !expected_target_lang.is_empty() && expected_target_lang != current_target_lang {
+        return Err("目标语言已变更，本次 AI 翻译结果已放弃".to_string());
+    }
+    if let Some(entry) = proj.entries.iter_mut().find(|e| e.original == original) {
+        if entry.locked {
+            return Err("该条目已锁定，请先解锁后再使用 AI 翻译".to_string());
+        }
+        if let Some(g) = guard {
+            let matches = entry.translated == g.expected_translated
+                && entry.status == g.expected_status
+                && entry.context == g.expected_context;
+            if !matches {
+                return Err("该条目在翻译期间已被修改或导入，已保留最新译文".to_string());
+            }
+        } else if !entry.translated.trim().is_empty()
+            || entry.status != TranslationStatus::Untranslated
+        {
+            return Err("该条目在翻译期间已被修改或导入，已保留最新译文".to_string());
+        }
+        entry.translated = translated;
+        entry.status = TranslationStatus::Machine;
+        entry.warning = warning;
+        entry.updated_at = now;
+        Ok(entry.clone())
+    } else if existed_before {
+        Err("该条目在翻译期间已被删除，本次结果已跳过".to_string())
+    } else {
+        let entry = TranslationEntry {
+            original: original.to_string(),
+            translated,
+            context: String::new(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning,
+            updated_at: now,
+        };
+        proj.entries.push(entry.clone());
+        Ok(entry)
+    }
+}
+
 fn apply_batch_chunk_and_save_in(
     base_dir: &std::path::Path,
     project_id: &str,
@@ -1540,8 +1619,31 @@ fn apply_batch_chunk_and_save_in(
     chunk_vec: &[BatchTranslateItem],
     out: &BatchTranslateOutput,
 ) -> Result<(usize, usize, usize, Map<String, Value>, usize), String> {
+    apply_batch_chunk_guarded_in(base_dir, project_id, title, chunk_vec, out, None, None)
+}
+
+fn apply_batch_chunk_guarded_in(
+    base_dir: &std::path::Path,
+    project_id: &str,
+    title: &str,
+    chunk_vec: &[BatchTranslateItem],
+    out: &BatchTranslateOutput,
+    guards: Option<&HashMap<usize, EntryWriteGuard>>,
+    expected_target_lang: Option<(&str, &str, &str)>,
+) -> Result<(usize, usize, usize, Map<String, Value>, usize), String> {
     let mut proj =
         load_or_create_project_in(base_dir, project_id, title).map_err(|e| format!("读取翻译项目失败: {e}"))?;
+    if let Some((exp_tgt, def_src, def_tgt)) = expected_target_lang {
+        let (_, cur_tgt) = resolve_project_langs(&proj, def_src, def_tgt);
+        if cur_tgt != exp_tgt {
+            let skipped_all = chunk_vec
+                .iter()
+                .filter(|item| out.translations.contains_key(&item.index))
+                .count();
+            let fail_all = chunk_vec.len().saturating_sub(skipped_all);
+            return Ok((0, fail_all, skipped_all, Map::new(), proj.entries.len()));
+        }
+    }
     let now = now_unix_secs();
     let index_map: HashMap<String, usize> = proj
         .entries
@@ -1558,6 +1660,26 @@ fn apply_batch_chunk_and_save_in(
             match index_map.get(&item.original) {
                 Some(&ei) if !proj.entries[ei].locked => {
                     let entry = &mut proj.entries[ei];
+                    let allowed = match guards.and_then(|gs| gs.get(&item.index)) {
+                        Some(g) if g.require_empty => {
+                            entry.translated.trim().is_empty()
+                                && entry.status == TranslationStatus::Untranslated
+                        }
+                        Some(g) => {
+                            entry.translated == g.expected_translated
+                                && entry.status == g.expected_status
+                                && entry.context == g.expected_context
+                        }
+                        None => {
+                            entry.translated.trim().is_empty()
+                                && entry.status == TranslationStatus::Untranslated
+                        }
+                    };
+                    if !allowed {
+                        // Entry was edited, imported, or changed state while the batch request was in flight.
+                        skipped_count += 1;
+                        continue;
+                    }
                     entry.translated = tr.clone();
                     entry.status = TranslationStatus::Machine;
                     entry.warning = out.warnings.get(&item.index).cloned();
@@ -1651,8 +1773,25 @@ fn apply_realtime_batch_and_save_in(
     batch_pairs: &[(String, String)],
     out: &BatchTranslateOutput,
 ) -> Result<(usize, Map<String, Value>, usize), String> {
+    apply_realtime_batch_guarded_in(base_dir, project_id, title, batch_pairs, out, None)
+}
+
+fn apply_realtime_batch_guarded_in(
+    base_dir: &std::path::Path,
+    project_id: &str,
+    title: &str,
+    batch_pairs: &[(String, String)],
+    out: &BatchTranslateOutput,
+    expected_target_lang: Option<(&str, &str, &str)>,
+) -> Result<(usize, Map<String, Value>, usize), String> {
     let mut proj = load_or_create_project_in(base_dir, project_id, title)
         .map_err(|e| format!("读取翻译项目失败: {e}"))?;
+    if let Some((exp_tgt, def_src, def_tgt)) = expected_target_lang {
+        let (_, cur_tgt) = resolve_project_langs(&proj, def_src, def_tgt);
+        if cur_tgt != exp_tgt {
+            return Ok((0, Map::new(), proj.entries.len()));
+        }
+    }
     let now = now_unix_secs();
     let mut index_map: HashMap<String, usize> = proj
         .entries
@@ -1666,6 +1805,12 @@ fn apply_realtime_batch_and_save_in(
         .filter(|e| e.locked)
         .map(|e| e.original.clone())
         .collect();
+    let protected_nonempty_set: HashSet<String> = proj
+        .entries
+        .iter()
+        .filter(|e| !e.translated.trim().is_empty() || e.status != TranslationStatus::Untranslated)
+        .map(|e| e.original.clone())
+        .collect();
 
     let mut staged_delta = Map::new();
     let mut staged_done = 0usize;
@@ -1674,7 +1819,10 @@ fn apply_realtime_batch_and_save_in(
             continue;
         };
         let accepted = if let Some(&ei) = index_map.get(orig) {
-            if proj.entries[ei].locked {
+            if proj.entries[ei].locked
+                || !proj.entries[ei].translated.trim().is_empty()
+                || proj.entries[ei].status != TranslationStatus::Untranslated
+            {
                 false
             } else {
                 proj.entries[ei].translated = tr.clone();
@@ -1713,6 +1861,7 @@ fn apply_realtime_batch_and_save_in(
                     if !ol.trim().is_empty()
                         && !tl.trim().is_empty()
                         && !locked_set.contains(ol)
+                        && !protected_nonempty_set.contains(ol)
                     {
                         staged_delta.insert(ol.to_string(), Value::String(tl.to_string()));
                     }
@@ -2393,5 +2542,262 @@ mod tests {
             .is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_newly_imported_translation_survives_pending_ai_result() {
+        use okm_core::translation::{import_project_text, ImportFormat, ImportMergeMode};
+        let base = std::env::temp_dir().join(format!(
+            "okm_audit_import_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid = "audit_translation";
+        let mut proj = TranslationProject::new(pid, "Audit");
+        let original = "こんにちは";
+        proj.entries.push(TranslationEntry {
+            original: original.into(),
+            translated: String::new(),
+            context: "dialogue".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: 0,
+        });
+        save_project_atomic_in(&base, &proj).unwrap();
+        let chunk = [BatchTranslateItem {
+            index: 0,
+            original: original.into(),
+            context: "dialogue".into(),
+        }];
+        let raw = serde_json::json!({ "こんにちは": "人工校对" }).to_string();
+        let rep = import_project_text(
+            &mut proj,
+            &raw,
+            ImportFormat::ManualTransJson,
+            ImportMergeMode::FillUntranslated,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep.updated, 1);
+        assert!(!proj.entries[0].locked);
+        save_project_atomic_in(&base, &proj).unwrap();
+        let out = BatchTranslateOutput {
+            translations: HashMap::from([(0, "过期机器译文".into())]),
+            warnings: HashMap::new(),
+        };
+        let result = apply_batch_chunk_and_save_in(&base, pid, "Audit", &chunk, &out).unwrap();
+        let reloaded = load_or_create_project_in(&base, pid, "Audit").unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(reloaded.entries[0].translated, "人工校对");
+        assert_eq!(reloaded.entries[0].status, TranslationStatus::Reviewed);
+        assert_eq!((result.0, result.2), (0, 1));
+        assert!(result.3.is_empty());
+    }
+
+    #[test]
+    fn batch_all_unlocked_skips_entry_modified_while_in_flight() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_test_guard_all_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid = "guard_all";
+        let mut proj = TranslationProject::new(pid, "Guard All");
+        proj.entries.push(TranslationEntry {
+            original: "Hi".into(),
+            translated: "旧译".into(),
+            context: "dialogue".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        let chunk = [BatchTranslateItem {
+            index: 0,
+            original: "Hi".into(),
+            context: "dialogue".into(),
+        }];
+        let guards = HashMap::from([(
+            0usize,
+            EntryWriteGuard {
+                expected_translated: "旧译".into(),
+                expected_status: TranslationStatus::Machine,
+                expected_context: "dialogue".into(),
+                require_empty: false,
+            },
+        )]);
+        // Simulate concurrent update before AI response returns
+        proj.entries[0].translated = "新校对".into();
+        proj.entries[0].status = TranslationStatus::Reviewed;
+        save_project_atomic_in(&base, &proj).unwrap();
+
+        let out = BatchTranslateOutput {
+            translations: HashMap::from([(0, "过期机翻".into())]),
+            warnings: HashMap::new(),
+        };
+        let (ok, fail, skipped, delta, _) =
+            apply_batch_chunk_guarded_in(&base, pid, "Guard All", &chunk, &out, Some(&guards), None)
+                .unwrap();
+        assert_eq!((ok, fail, skipped), (0, 0, 1));
+        assert!(delta.is_empty());
+        let reloaded = load_or_create_project_in(&base, pid, "Guard All").unwrap();
+        assert_eq!(reloaded.entries[0].translated, "新校对");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_writeback_skips_when_target_lang_changed() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_test_guard_lang_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid = "guard_lang";
+        let mut proj = TranslationProject::new(pid, "Guard Lang");
+        proj.target_lang = "en".into();
+        proj.entries.push(TranslationEntry {
+            original: "おはよう".into(),
+            translated: String::new(),
+            context: "dialogue".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: 0,
+        });
+        save_project_atomic_in(&base, &proj).unwrap();
+        let chunk = [BatchTranslateItem {
+            index: 0,
+            original: "おはよう".into(),
+            context: "dialogue".into(),
+        }];
+        let out = BatchTranslateOutput {
+            translations: HashMap::from([(0, "早上好".into())]),
+            warnings: HashMap::new(),
+        };
+        let (ok, fail, skipped, delta, _) = apply_batch_chunk_guarded_in(
+            &base,
+            pid,
+            "Guard Lang",
+            &chunk,
+            &out,
+            None,
+            Some(("zh-CN", "ja", "zh-CN")),
+        )
+        .unwrap();
+        assert_eq!((ok, fail, skipped), (0, 0, 1));
+        assert!(delta.is_empty());
+        let reloaded = load_or_create_project_in(&base, pid, "Guard Lang").unwrap();
+        assert_eq!(reloaded.entries[0].translated, "");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn single_entry_writeback_does_not_recreate_deleted_entry_or_overwrite_import() {
+        let mut proj = TranslationProject::new("single_guard", "Single");
+        // Deleted while in flight -> must NOT recreate
+        let guard = EntryWriteGuard {
+            expected_translated: String::new(),
+            expected_status: TranslationStatus::Untranslated,
+            expected_context: "dialogue".into(),
+            require_empty: false,
+        };
+        let del_res = apply_single_entry_guarded(
+            &mut proj,
+            "Gone",
+            "已删".into(),
+            None,
+            10,
+            true,
+            Some(&guard),
+            "zh-CN",
+            "zh-CN",
+        );
+        assert!(del_res.is_err());
+        assert!(proj.entries.is_empty());
+
+        // Imported while in flight -> must NOT overwrite
+        proj.entries.push(TranslationEntry {
+            original: "Line".into(),
+            translated: "人工校对".into(),
+            context: "dialogue".into(),
+            status: TranslationStatus::Reviewed,
+            locked: false,
+            warning: None,
+            updated_at: 2,
+        });
+        let imp_res = apply_single_entry_guarded(
+            &mut proj,
+            "Line",
+            "过期机翻".into(),
+            None,
+            10,
+            true,
+            Some(&guard),
+            "zh-CN",
+            "zh-CN",
+        );
+        assert!(imp_res.is_err());
+        assert_eq!(proj.entries[0].translated, "人工校对");
+
+        // Target language changed -> must reject
+        let lang_res = apply_single_entry_guarded(
+            &mut proj,
+            "Line",
+            "Stale".into(),
+            None,
+            10,
+            true,
+            Some(&guard),
+            "zh-CN",
+            "en",
+        );
+        assert!(lang_res.is_err());
+    }
+
+    #[test]
+    fn realtime_writeback_skips_entry_imported_while_in_flight() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_test_rt_imp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid = "rt_imp";
+        let mut proj = TranslationProject::new(pid, "RT Imp");
+        proj.entries.push(TranslationEntry {
+            original: "Hello".into(),
+            translated: "人工译文".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Reviewed,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        save_project_atomic_in(&base, &proj).unwrap();
+
+        let batch = vec![("Hello".into(), "renpy.say".into())];
+        let out = BatchTranslateOutput {
+            translations: HashMap::from([(0, "过期机翻".into())]),
+            warnings: HashMap::new(),
+        };
+        let (done, delta, _) =
+            apply_realtime_batch_and_save_in(&base, pid, "RT Imp", &batch, &out).unwrap();
+        assert_eq!(done, 0);
+        assert!(delta.is_empty());
+        let reloaded = load_or_create_project_in(&base, pid, "RT Imp").unwrap();
+        assert_eq!(reloaded.entries[0].translated, "人工译文");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
