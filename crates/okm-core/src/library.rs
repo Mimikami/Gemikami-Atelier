@@ -91,6 +91,14 @@ pub fn default_library_path() -> PathBuf {
     PathBuf::from("data").join("library.json")
 }
 
+fn normalize_exe_path(path: &str) -> String {
+    let mut s = path.replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
 impl LibraryStore {
     pub fn load_or_default(path: &Path) -> Result<Self, CoreError> {
         if !path.exists() {
@@ -112,12 +120,15 @@ impl LibraryStore {
     }
 
     pub fn upsert_from_detection(&mut self, report: DetectionReport) -> GameEntry {
-        let norm = report.exe_path.to_ascii_lowercase();
-        let id = sha256_str(&norm)[..16].to_string();
+        let norm = normalize_exe_path(&report.exe_path);
         let is_64_bit = report.arch == PeArch::X64 || report.arch == PeArch::Arm64;
         let exe_exists = Path::new(&report.exe_path).is_file();
 
-        if let Some(existing) = self.games.iter_mut().find(|g| g.id == id) {
+        if let Some(existing) = self
+            .games
+            .iter_mut()
+            .find(|g| normalize_exe_path(&g.exe_path) == norm)
+        {
             existing.work_dir = report.work_dir;
             existing.detected_engine = report.engine_id;
             existing.is_64_bit = is_64_bit;
@@ -132,6 +143,11 @@ impl LibraryStore {
             return existing.clone();
         }
 
+        let mut id = sha256_str(&norm)[..16].to_string();
+        while self.games.iter().any(|g| g.id == id) {
+            let salted = format!("{norm}#{}", uuid::Uuid::new_v4().simple());
+            id = sha256_str(&salted)[..16].to_string();
+        }
         let has_cover = crate::covers::find_cached_cover(&id).is_some();
         let entry = GameEntry {
             id,
@@ -186,11 +202,11 @@ impl LibraryStore {
     }
 
     pub fn relocate_game(&mut self, id: &str, report: DetectionReport) -> Result<GameEntry, CoreError> {
-        let new_norm = report.exe_path.replace('/', "\\").to_ascii_lowercase();
+        let new_norm = normalize_exe_path(&report.exe_path);
         if self
             .games
             .iter()
-            .any(|g| g.id != id && g.exe_path.replace('/', "\\").to_ascii_lowercase() == new_norm)
+            .any(|g| g.id != id && normalize_exe_path(&g.exe_path) == new_norm)
         {
             return Err(CoreError::InvalidConfig(
                 "所选游戏路径已在游戏库中存在".into(),
@@ -311,6 +327,56 @@ mod tests {
         assert_eq!(relocated.title, "自定义标题");
         assert_eq!(relocated.exe_path, exe_c.to_str().unwrap());
         assert!(relocated.exe_exists);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_readding_relocated_path_keeps_identity() {
+        let mut store = LibraryStore::default();
+        let old = store.upsert_from_detection(sample_report(r"D:\A\Game.exe", "Old"));
+        store.rename_game(&old.id, "Custom").unwrap();
+        let moved = sample_report(r"D:\B\Game.exe", "New");
+        store.relocate_game(&old.id, moved.clone()).unwrap();
+        let again = store.upsert_from_detection(moved);
+        assert_eq!(store.games.len(), 1, "re-add created a duplicate game");
+        assert_eq!(again.id, old.id);
+        assert_eq!(again.title, "Custom");
+    }
+
+    #[test]
+    fn audit_old_path_can_be_reused_by_a_different_game() {
+        let mut store = LibraryStore::default();
+        let old = store.upsert_from_detection(sample_report(r"D:\A\Game.exe", "Old"));
+        store
+            .relocate_game(&old.id, sample_report(r"D:\B\Game.exe", "Moved"))
+            .unwrap();
+        let other = store.upsert_from_detection(sample_report(r"D:\A\Game.exe", "Other"));
+        assert_eq!(other.exe_path, r"D:\A\Game.exe");
+        assert_ne!(old.id, other.id);
+        assert_eq!(store.games.len(), 2);
+    }
+
+    #[test]
+    fn library_normalizes_slashes_case_and_persists_same_name_dirs() {
+        let dir = std::env::temp_dir().join(format!("okm_lib_norm_{}", uuid::Uuid::new_v4().simple()));
+        let path = dir.join("library.json");
+        let mut store = LibraryStore::default();
+        let g1 = store.upsert_from_detection(sample_report(r"D:\Games\One\Game.exe", "One"));
+        store.rename_game(&g1.id, "CustomOne").unwrap();
+        let g1_slash = store.upsert_from_detection(sample_report("d:/games/one/game.exe", "Dup"));
+        assert_eq!(g1_slash.id, g1.id);
+        assert_eq!(g1_slash.title, "CustomOne");
+        let g2 = store.upsert_from_detection(sample_report(r"D:\Games\Two\Game.exe", "Two"));
+        assert_ne!(g1.id, g2.id);
+        store.save_atomic(&path).unwrap();
+
+        let mut reloaded = LibraryStore::load_or_default(&path).unwrap();
+        assert_eq!(reloaded.games.len(), 2);
+        let g1_again = reloaded.upsert_from_detection(sample_report(r"D:\GAMES\ONE\GAME.EXE", "X"));
+        assert_eq!(g1_again.id, g1.id);
+        assert_eq!(g1_again.title, "CustomOne");
+        assert_eq!(reloaded.games.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
