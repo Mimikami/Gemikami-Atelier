@@ -30,7 +30,12 @@ pub struct LaunchedProcess {
 }
 
 /// Injects `dll_path` into an open process handle using VirtualAllocEx + LoadLibraryW.
-pub fn inject_dll_into_handle(process: HANDLE, dll_path: &Path) -> Result<(), InjectorError> {
+///
+/// # Safety
+/// `process` must be a valid Windows process handle opened with `PROCESS_CREATE_THREAD`,
+/// `PROCESS_VM_OPERATION`, and `PROCESS_VM_WRITE` permissions for a live target process
+/// matching this injector's architecture.
+pub unsafe fn inject_dll_into_handle(process: HANDLE, dll_path: &Path) -> Result<(), InjectorError> {
     let dll_str = dll_path.to_string_lossy();
     let wide = to_wide_null(&dll_str);
     let byte_len = wide.len() * 2;
