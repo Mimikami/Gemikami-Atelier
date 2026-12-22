@@ -133,18 +133,30 @@ const themeOptions: { id: ThemeMode; labelKey: string; icon: unknown }[] = [
             </button>
           </div>
         </div>
-        <div class="flex items-center gap-2">
-          <span
-            class="h-2 w-2 rounded-full"
-            :class="store.readySessions.length > 0 ? 'bg-emerald-400' : 'bg-slate-500'"
-          />
-          <span>
-            {{
-              store.readySessions.length > 0
-                ? t("app.gameConnected", { count: store.readySessions.length })
-                : t("app.gameIdle")
-            }}
+        <button
+          v-if="store.activeSession"
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-slate-800/70 hover:text-slate-200"
+          :title="t('app.gameConnectedTooltip', { title: store.connectedGameTitle || 'Game' })"
+          @click="store.activeTab = 'session'"
+        >
+          <span class="h-2 w-2 shrink-0 rounded-full bg-emerald-400" />
+          <span class="min-w-0 truncate">
+            {{ t("app.gameConnected", { title: store.connectedGameTitle || "Game" }) }}
           </span>
+        </button>
+        <button
+          v-else-if="store.hasActiveSession"
+          type="button"
+          class="flex w-full items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-slate-800/70 hover:text-slate-200"
+          @click="store.activeTab = 'session'"
+        >
+          <span class="h-2 w-2 shrink-0 rounded-full bg-amber-400 animate-pulse" />
+          <span class="min-w-0 truncate">{{ t("app.gameConnecting") }}</span>
+        </button>
+        <div v-else class="flex items-center gap-2 px-1.5 py-1">
+          <span class="h-2 w-2 shrink-0 rounded-full bg-slate-500" />
+          <span class="min-w-0 truncate">{{ t("app.gameIdle") }}</span>
         </div>
       </div>
     </aside>

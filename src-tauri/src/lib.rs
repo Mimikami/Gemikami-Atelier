@@ -519,12 +519,24 @@ fn list_wolf_signatures() -> Result<Vec<WolfSignatureFile>, String> {
     Ok(Vec::new())
 }
 
+fn validate_single_active_session(active_count: usize) -> Result<(), String> {
+    if active_count > 0 {
+        return Err("已有游戏正在连接中，请先断开当前游戏后再启动或附着新游戏".to_string());
+    }
+    Ok(())
+}
+
+async fn ensure_no_active_session(sessions: &SessionManager) -> Result<(), String> {
+    validate_single_active_session(sessions.list_sessions().await.len())
+}
+
 #[tauri::command]
 async fn launch_game(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     game_id: String,
 ) -> Result<LaunchResult, String> {
+    ensure_no_active_session(&state.sessions).await?;
     let game = {
         let mut guard = state.library.lock().map_err(|e| e.to_string())?;
         let idx = guard
@@ -582,6 +594,7 @@ async fn attach_process(
     engine_id: EngineId,
     cdp_port: Option<u16>,
 ) -> Result<LaunchResult, String> {
+    ensure_no_active_session(&state.sessions).await?;
     let proc_info = list_running_processes()
         .ok()
         .and_then(|list| list.into_iter().find(|p| p.pid == pid));
@@ -2236,5 +2249,12 @@ mod tests {
         assert!(validate_extract_session_binding("custom_1", false, false, Some("game_b")).is_ok());
         // Missing session game_id (e.g. demo/unmapped attach) is allowed.
         assert!(validate_extract_session_binding("proj_c", true, true, None).is_ok());
+    }
+
+    #[test]
+    fn validate_single_active_session_blocks_concurrent_games() {
+        assert!(validate_single_active_session(0).is_ok());
+        assert!(validate_single_active_session(1).is_err());
+        assert!(validate_single_active_session(2).is_err());
     }
 }

@@ -2,7 +2,7 @@
 import { nextTick, onMounted, onUnmounted, ref } from "vue";
 import { useI18n } from "vue-i18n";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Upload, FolderOpen, SlidersHorizontal, Trash2, AlertTriangle, Play, Languages, Pencil, Check, X } from "lucide-vue-next";
+import { Upload, FolderOpen, SlidersHorizontal, Trash2, AlertTriangle, Play, Languages, Pencil, Check, X, Unplug, ArrowRight } from "lucide-vue-next";
 import { useAppStore } from "../stores/app";
 import { isTranslationSupportedEngine, pickGameExe, type GameEntry, type TranslationLaunchMode } from "../api/tauri";
 import GameConfigDrawer from "../components/GameConfigDrawer.vue";
@@ -110,6 +110,10 @@ async function setGameTranslationMode(game: GameEntry, mode: TranslationLaunchMo
     translationLaunchMode: mode,
   });
 }
+
+function isConnectedGame(game: GameEntry): boolean {
+  return store.hasActiveSession && store.connectedGameId === game.id;
+}
 </script>
 
 <template>
@@ -145,6 +149,49 @@ async function setGameTranslationMode(game: GameEntry, mode: TranslationLaunchMo
       </p>
     </div>
 
+    <!-- Active Session Banner -->
+    <div
+      v-if="store.hasActiveSession"
+      class="flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs"
+      :class="
+        store.activeSession
+          ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+          : 'border-amber-500/35 bg-amber-500/10 text-amber-200'
+      "
+    >
+      <div class="flex min-w-0 items-center gap-2">
+        <span
+          class="h-2 w-2 shrink-0 rounded-full"
+          :class="store.activeSession ? 'bg-emerald-400' : 'bg-amber-400 animate-pulse'"
+        />
+        <span class="truncate font-medium">
+          {{
+            store.activeSession
+              ? t("library.activeBannerConnected", { title: store.connectedGameTitle || "Game" })
+              : t("library.activeBannerConnecting", { title: store.connectedGameTitle || "Game" })
+          }}
+        </span>
+      </div>
+      <div class="flex shrink-0 items-center gap-2">
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-1 font-medium text-white hover:bg-indigo-500"
+          @click="store.activeTab = 'session'"
+        >
+          <ArrowRight class="h-3.5 w-3.5" />
+          {{ t("library.goToWorkspace") }}
+        </button>
+        <button
+          type="button"
+          class="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 px-3 py-1 font-medium text-rose-200 hover:bg-rose-500/15"
+          @click="store.closeAllSessions()"
+        >
+          <Unplug class="h-3.5 w-3.5" />
+          {{ t("library.disconnectGame") }}
+        </button>
+      </div>
+    </div>
+
     <!-- Library Cards -->
     <div v-if="store.library.length === 0" class="rounded-xl border border-slate-800/80 bg-slate-900/30 p-8 text-center text-sm text-slate-400">
       {{ t("library.empty") }}
@@ -154,7 +201,14 @@ async function setGameTranslationMode(game: GameEntry, mode: TranslationLaunchMo
       <div
         v-for="game in store.library"
         :key="game.id"
-        class="flex flex-col justify-between rounded-xl border border-slate-800 bg-slate-900/60 p-4"
+        class="flex flex-col justify-between rounded-xl border bg-slate-900/60 p-4"
+        :class="
+          isConnectedGame(game)
+            ? store.activeSession
+              ? 'border-emerald-500/40 ring-1 ring-emerald-500/20'
+              : 'border-amber-500/40 ring-1 ring-amber-500/20'
+            : 'border-slate-800'
+        "
       >
         <div>
           <div class="flex items-start justify-between gap-2">
@@ -211,9 +265,22 @@ async function setGameTranslationMode(game: GameEntry, mode: TranslationLaunchMo
               </div>
               <div class="mt-0.5 truncate font-mono text-[11px] text-slate-400">{{ game.exePath }}</div>
             </div>
-            <span class="shrink-0 rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
-              {{ game.is64Bit ? "x64" : "x86" }}
-            </span>
+            <div class="flex shrink-0 items-center gap-1.5">
+              <span
+                v-if="isConnectedGame(game)"
+                class="rounded px-2 py-0.5 text-[11px] font-medium"
+                :class="
+                  store.activeSession
+                    ? 'bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30'
+                    : 'bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30'
+                "
+              >
+                {{ store.activeSession ? t("library.connectedBadge") : t("library.connectingBadge") }}
+              </span>
+              <span class="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-300">
+                {{ game.is64Bit ? "x64" : "x86" }}
+              </span>
+            </div>
           </div>
 
           <div class="mt-3 flex flex-wrap gap-1.5 text-[11px]">
@@ -263,11 +330,31 @@ async function setGameTranslationMode(game: GameEntry, mode: TranslationLaunchMo
           </div>
         </div>
 
-        <div class="mt-4 flex items-center justify-end gap-2 border-t border-slate-800/80 pt-3">
+        <div class="mt-4 flex flex-wrap items-center justify-end gap-2 border-t border-slate-800/80 pt-3">
+          <template v-if="isConnectedGame(game)">
+            <button
+              type="button"
+              class="flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-500"
+              @click="store.activeTab = 'session'"
+            >
+              <ArrowRight class="h-3.5 w-3.5" />
+              {{ t("library.goToWorkspace") }}
+            </button>
+            <button
+              type="button"
+              class="flex items-center gap-1 rounded-lg border border-rose-500/35 px-2.5 py-1 text-xs font-medium text-rose-300 hover:bg-rose-500/15"
+              @click="store.closeAllSessions()"
+            >
+              <Unplug class="h-3.5 w-3.5" />
+              {{ t("library.disconnectGame") }}
+            </button>
+          </template>
           <button
+            v-else
             type="button"
-            :disabled="store.launching"
-            class="flex items-center gap-1.5 rounded-lg bg-emerald-600/85 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+            :disabled="store.launching || store.hasActiveSession"
+            :title="store.hasActiveSession ? t('library.disconnectFirstHint') : ''"
+            class="flex items-center gap-1.5 rounded-lg bg-emerald-600/85 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-45"
             @click="store.startGameFromLibrary(game.id)"
           >
             <Play class="h-3.5 w-3.5" />

@@ -45,9 +45,7 @@ onMounted(() => {
   void store.refreshLaunchLogs();
 });
 
-const currentSession = computed(() =>
-  store.readySessions.find((s) => s.sessionId === store.activeSessionId) ?? store.readySessions[0] ?? null
-);
+const currentSession = computed(() => store.activeSession);
 
 watch(
   () => [currentSession.value?.sessionId, currentSession.value?.ready?.engineId] as const,
@@ -162,7 +160,7 @@ const formatName = (raw: string) => store.formatWithGlossary(raw);
         <button
           type="button"
           class="flex items-center gap-1 rounded-lg border border-rose-500/30 px-2.5 py-1 text-xs text-rose-300 hover:bg-rose-500/15"
-          @click="store.closeSession(currentSession.sessionId)"
+          @click="store.closeAllSessions()"
         >
           <Unplug class="h-3.5 w-3.5" />
           {{ t("workspace.disconnect") }}

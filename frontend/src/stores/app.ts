@@ -141,6 +141,41 @@ export const useAppStore = defineStore("app", () => {
   const sessions = ref<SessionSummary[]>([]);
   const readySessions = computed(() => sessions.value.filter((s) => s.ready !== null));
   const activeSessionId = ref<string | null>(null);
+  const activeSession = computed(
+    () =>
+      readySessions.value.find((s) => s.sessionId === activeSessionId.value) ??
+      readySessions.value[0] ??
+      null
+  );
+  const hasActiveSession = computed(() => sessions.value.length > 0);
+  const connectedGameId = computed<string | null>(() => {
+    if (!hasActiveSession.value) return null;
+    const directId = activeSession.value?.meta?.gameId ?? sessions.value[0]?.meta?.gameId ?? null;
+    if (directId) return directId;
+    const rawDir = activeSession.value?.meta?.gameDir ?? sessions.value[0]?.meta?.gameDir ?? null;
+    if (rawDir) {
+      const norm = rawDir.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      const matched = library.value.find(
+        (g) => g.workDir.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() === norm
+      );
+      if (matched) return matched.id;
+    }
+    return activeGameId.value;
+  });
+  const connectedGameTitle = computed<string | null>(() => {
+    if (!hasActiveSession.value) return null;
+    const gid = connectedGameId.value;
+    if (gid) {
+      const g = library.value.find((item) => item.id === gid);
+      if (g?.title) return g.title;
+    }
+    return (
+      activeSession.value?.meta?.gameTitle ||
+      activeSession.value?.ready?.gameTitle ||
+      sessions.value[0]?.meta?.gameTitle ||
+      null
+    );
+  });
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let sessionWatchTimer: ReturnType<typeof setInterval> | null = null;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -538,6 +573,10 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function startGameFromLibrary(gameId: string) {
+    if (hasActiveSession.value) {
+      launchError.value = "已有游戏处于连接状态，请先断开当前游戏";
+      return;
+    }
     launching.value = true;
     launchError.value = null;
     const g = library.value.find((item) => item.id === gameId);
@@ -561,6 +600,10 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function attachToPid(pid: number, engineId: string) {
+    if (hasActiveSession.value) {
+      launchError.value = "已有游戏处于连接状态，请先断开当前游戏";
+      return;
+    }
     launching.value = true;
     launchError.value = null;
     try {
@@ -844,6 +887,10 @@ export const useAppStore = defineStore("app", () => {
     sessions,
     readySessions,
     activeSessionId,
+    activeSession,
+    hasActiveSession,
+    connectedGameId,
+    connectedGameTitle,
     toast,
     showToast,
     dismissToast,
