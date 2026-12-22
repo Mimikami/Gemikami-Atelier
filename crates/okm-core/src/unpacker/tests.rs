@@ -692,3 +692,156 @@ fn normal_game_images_and_exe_preserved_during_recursion() {
     assert!(out.join("Game.exe").is_file());
     assert!(!out.join("fake.txt").exists());
 }
+
+#[test]
+fn format_flag_distinguishes_rar4_and_rar5() {
+    use super::engines::{build_extract_args, format_flag_for_kind, needs_forced_format, EngineInfo, EngineKind};
+
+    assert_eq!(format_flag_for_kind("rar4"), "rar");
+    assert_eq!(format_flag_for_kind("rar5"), "rar5");
+    assert!(!needs_forced_format(Path::new("猫、兔子、狐狸的生活.rar"), "rar5"));
+    assert!(needs_forced_format(Path::new("猫、兔子、狐狸的生活rrr"), "rar5"));
+
+    let sz = EngineInfo {
+        id: "7z".into(),
+        name: "7-Zip".into(),
+        kind: EngineKind::SevenZip,
+        path: "7z.exe".into(),
+        available: true,
+        source: "system".into(),
+        download_url: String::new(),
+    };
+    let args = build_extract_args(
+        &sz,
+        Path::new("猫、兔子、狐狸的生活rrr"),
+        Path::new("out"),
+        "pw",
+        "rar5",
+    );
+    assert!(args.iter().any(|a| a == "-sccUTF-8"), "missing -sccUTF-8: {args:?}");
+    assert!(args.iter().any(|a| a == "-trar5"), "missing -trar5: {args:?}");
+}
+
+#[test]
+fn rar5_pw_check_and_compression_method_helpers() {
+    use super::engines::{is_compressed_method, is_safe_7z_entry_filter, rar5_has_pw_check};
+
+    assert!(rar5_has_pw_check("rar5", "v6:m3:32M AES:15:3"));
+    assert!(rar5_has_pw_check("rar5", "v6:m0 AES:15:1"));
+    assert!(!rar5_has_pw_check("rar5", "v6:m3:32M AES:15:2"));
+    assert!(!rar5_has_pw_check("rar4", "AES:15:3"));
+
+    assert!(is_compressed_method("LZMA2:24 7zAES:19"));
+    assert!(is_compressed_method("v6:m3:32M AES:15:3"));
+    assert!(!is_compressed_method(""));
+    assert!(!is_compressed_method("Copy"));
+    assert!(!is_compressed_method("Store"));
+    assert!(!is_compressed_method("v6:m0 AES:15:3"));
+
+    assert!(is_safe_7z_entry_filter("猫与兔子与狐狸的生活rrr"));
+    assert!(!is_safe_7z_entry_filter("-bad"));
+    assert!(!is_safe_7z_entry_filter("@list"));
+    assert!(!is_safe_7z_entry_filter("a*b"));
+    assert!(!is_safe_7z_entry_filter("a?b"));
+}
+
+#[test]
+fn encrypted_7z_chinese_filename_and_large_prefix_probe() {
+    use super::engines::{list_archive_7z, EngineKind};
+    use std::process::Command;
+    use std::time::Duration;
+
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+    let sz = match engines.iter().find(|e| e.available && e.kind == EngineKind::SevenZip) {
+        Some(e) => e,
+        None => return,
+    };
+
+    let td = TempDir::new("enc_7z_cjk_large");
+    let inner_name = "猫与兔子与狐狸的生活rrr";
+    let payload_path = td.path().join(inner_name);
+    let size = 9 * 1024 * 1024usize;
+    let mut data = Vec::with_capacity(size);
+    let mut x = 0x1234_5678_9ABC_DEF0u64;
+    for _ in 0..size {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        data.push(x as u8);
+    }
+    fs::write(&payload_path, &data).unwrap();
+
+    let real_7z = td.path().join("source.7z");
+    let status = Command::new(&sz.path)
+        .args([
+            "a",
+            "-t7z",
+            "-mx=1",
+            "-pTestPass123",
+            "-mhe=off",
+            "-sccUTF-8",
+            "-y",
+        ])
+        .arg(&real_7z)
+        .arg(&payload_path)
+        .status()
+        .expect("run 7z a");
+    assert!(status.success(), "7z a failed");
+
+    let spoofed = td.path().join("测试包rrr");
+    fs::rename(&real_7z, &spoofed).unwrap();
+
+    // UTF-8 filename listing must preserve CJK name exactly
+    let items = list_archive_7z(sz, &spoofed, "", "7z", Duration::from_secs(10)).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].path, inner_name);
+    assert!(items[0].encrypted);
+
+    // Wrong dictionary password must report needs_password (no false positive / no dropped GBK stderr)
+    let cancel = AtomicBool::new(false);
+    let out_wrong = td.path().join("out_wrong");
+    let wrong_dict = vec!["yejiang".to_string()];
+    let r_wrong = extract_universal(
+        &spoofed,
+        &default_req(&spoofed, Some(&out_wrong)),
+        &settings,
+        &engines,
+        &wrong_dict,
+        1,
+        1,
+        "t_wrong",
+        &cancel,
+        |_| {},
+    );
+    assert!(
+        !r_wrong.ok && r_wrong.needs_password,
+        "expected needs_password=true, got ok={} needs_pw={} msg={}",
+        r_wrong.ok,
+        r_wrong.needs_password,
+        r_wrong.message
+    );
+
+    // Correct password succeeds through the >8 MiB prefix-probe fast path
+    let out_ok = td.path().join("out_ok");
+    let mut req_ok = default_req(&spoofed, Some(&out_ok));
+    req_ok.manual_password = "TestPass123".into();
+    req_ok.recursive = false;
+    let r_ok = extract_universal(
+        &spoofed,
+        &req_ok,
+        &settings,
+        &engines,
+        &[],
+        1,
+        1,
+        "t_ok",
+        &cancel,
+        |_| {},
+    );
+    assert!(r_ok.ok, "expected ok=true, got msg={}", r_ok.message);
+    assert_eq!(r_ok.files, 1);
+    let extracted_bytes = fs::read(out_ok.join(inner_name)).unwrap();
+    assert_eq!(extracted_bytes.len(), data.len());
+    assert_eq!(extracted_bytes, data);
+}

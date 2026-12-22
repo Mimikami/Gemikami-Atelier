@@ -3,10 +3,11 @@ use crate::unpacker::dictionary::UnpackSettings;
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -52,6 +53,7 @@ pub struct TechnicalEntry {
     pub size: u64,
     pub is_folder: bool,
     pub encrypted: bool,
+    pub method: String,
     pub volume_index: Option<u32>,
 }
 
@@ -243,7 +245,8 @@ pub fn resolve_engines(settings: &UnpackSettings) -> Vec<EngineInfo> {
 pub fn format_flag_for_kind(kind: &str) -> &'static str {
     match kind {
         "zip" | "zip_empty" | "zip_spanned" => "zip",
-        "rar4" | "rar5" => "rar",
+        "rar4" => "rar",
+        "rar5" => "rar5",
         "7z" => "7z",
         "gzip" => "gzip",
         "bzip2" => "bzip2",
@@ -272,7 +275,7 @@ pub fn needs_forced_format(archive: &Path, kind: &str) -> bool {
         .unwrap_or_default();
     let allowed: &[&str] = match fmt {
         "zip" => &[".zip"],
-        "rar" => &[".rar"],
+        "rar" | "rar5" => &[".rar"],
         "7z" => &[".7z"],
         "gzip" => &[".gz", ".tgz"],
         "bzip2" => &[".bz2", ".tbz2"],
@@ -320,6 +323,91 @@ pub struct ProcessRunResult {
     pub timed_out: bool,
 }
 
+pub(crate) fn rar5_has_pw_check(kind: &str, method: &str) -> bool {
+    if kind != "rar5" {
+        return false;
+    }
+    for tok in method.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("AES:") {
+            let mut parts = rest.split(':');
+            let _rounds = parts.next();
+            if let Some(flags_s) = parts.next() {
+                if let Ok(flags) = flags_s.parse::<u32>() {
+                    if (flags & 1) != 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn is_compressed_method(method: &str) -> bool {
+    let trimmed = method.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    for tok in trimmed.split_whitespace() {
+        let low = tok.to_ascii_lowercase();
+        if low == "copy" || low == "store" || low == "m0" || low.ends_with(":m0") || low.contains(":m0:") {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn is_safe_7z_entry_filter(entry: &str) -> bool {
+    !entry.is_empty()
+        && !entry.starts_with('-')
+        && !entry.starts_with('@')
+        && !entry.contains('*')
+        && !entry.contains('?')
+}
+
+fn spawn_lossy_line_reader<R: Read + Send + 'static>(
+    stream: R,
+    tx: std::sync::mpsc::Sender<String>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut buf = [0u8; 4096];
+        let mut pending = Vec::new();
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for &b in &buf[..n] {
+                        if b == b'\n' || b == b'\r' {
+                            if !pending.is_empty() {
+                                let s = String::from_utf8_lossy(&pending).into_owned();
+                                pending.clear();
+                                if tx.send(s).is_err() {
+                                    return;
+                                }
+                            }
+                        } else {
+                            pending.push(b);
+                            if pending.len() >= 16_384 {
+                                let s = String::from_utf8_lossy(&pending).into_owned();
+                                pending.clear();
+                                if tx.send(s).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        if !pending.is_empty() {
+            let s = String::from_utf8_lossy(&pending).into_owned();
+            let _ = tx.send(s);
+        }
+    })
+}
+
 /// Runs an external engine process without console window, splitting output on BOTH `\r` and `\n`
 /// so 7-Zip `-bsp1` progress updates stream smoothly. Supports abort on wrong password, cancel, and timeout.
 pub fn run_engine_process<F>(
@@ -352,61 +440,15 @@ where
     let stderr = child.stderr.take();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
 
-    let tx_err = tx.clone();
-    let t_err = stderr.map(|err| {
-        std::thread::spawn(move || {
-            let reader = BufReader::new(err);
-            for line in reader.lines().flatten() {
-                let _ = tx_err.send(line);
-            }
-        })
-    });
-
-    let t_out = stdout.map(|out| {
-        std::thread::spawn(move || {
-            let mut reader = BufReader::new(out);
-            let mut buf = [0u8; 4096];
-            let mut pending = Vec::new();
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        for &b in &buf[..n] {
-                            if b == b'\n' || b == b'\r' {
-                                if !pending.is_empty() {
-                                    let s = String::from_utf8_lossy(&pending).into_owned();
-                                    pending.clear();
-                                    if tx.send(s).is_err() {
-                                        return;
-                                    }
-                                }
-                            } else {
-                                pending.push(b);
-                                if pending.len() >= 16_384 {
-                                    let s = String::from_utf8_lossy(&pending).into_owned();
-                                    pending.clear();
-                                    if tx.send(s).is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            if !pending.is_empty() {
-                let s = String::from_utf8_lossy(&pending).into_owned();
-                let _ = tx.send(s);
-            }
-        })
-    });
+    let t_err = stderr.map(|err| spawn_lossy_line_reader(err, tx.clone()));
+    let t_out = stdout.map(|out| spawn_lossy_line_reader(out, tx));
 
     let started = Instant::now();
     let mut output_lines = Vec::new();
     let mut aborted_wrong_pw = false;
     let mut cancelled = false;
     let mut timed_out = false;
+    let mut exited_at: Option<Instant> = None;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -425,7 +467,9 @@ where
             Ok(line) => {
                 if abort_on_wrong_pw && line_has_wrong_password(&line) {
                     aborted_wrong_pw = true;
-                    output_lines.push(line);
+                    if output_lines.len() < 400 {
+                        output_lines.push(line);
+                    }
                     let _ = child.kill();
                     break;
                 }
@@ -439,18 +483,12 @@ where
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if let Ok(Some(_)) = child.try_wait() {
-                    // Drain any buffered lines
-                    while let Ok(line) = rx.try_recv() {
-                        if abort_on_wrong_pw && line_has_wrong_password(&line) {
-                            aborted_wrong_pw = true;
-                        }
-                        let _ = on_line(&line);
-                        if output_lines.len() < 400 {
-                            output_lines.push(line);
-                        }
+                if let Some(t) = exited_at {
+                    if t.elapsed() >= Duration::from_millis(500) {
+                        break;
                     }
-                    break;
+                } else if let Ok(Some(_)) = child.try_wait() {
+                    exited_at = Some(Instant::now());
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -464,6 +502,17 @@ where
     }
     if let Some(h) = t_err {
         let _ = h.join();
+    }
+    while let Ok(line) = rx.try_recv() {
+        if abort_on_wrong_pw && line_has_wrong_password(&line) {
+            aborted_wrong_pw = true;
+        }
+        if !aborted_wrong_pw && !cancelled && !timed_out {
+            let _ = on_line(&line);
+        }
+        if output_lines.len() < 400 {
+            output_lines.push(line);
+        }
     }
     Ok(ProcessRunResult {
         exit_code,
@@ -491,6 +540,7 @@ pub fn build_extract_args(
                 format!("-o{out_s}"),
                 "-y".to_string(),
                 "-bsp1".to_string(),
+                "-sccUTF-8".to_string(),
                 "-aoa".to_string(),
                 "-snl-".to_string(), // Disable symlink extraction
                 "-snh-".to_string(), // Disable hardlink extraction
@@ -573,6 +623,7 @@ pub fn list_archive_7z(
         "l".to_string(),
         "-slt".to_string(),
         "-mmt=1".to_string(),
+        "-sccUTF-8".to_string(),
         archive.to_string_lossy().into_owned(),
         if password.is_empty() {
             "-p-".to_string()
@@ -624,6 +675,7 @@ pub fn list_archive_7z(
                     "Size" => e.size = v.trim().parse::<u64>().unwrap_or(0),
                     "Folder" => e.is_folder = v.trim() == "+",
                     "Encrypted" => e.encrypted = v.trim() == "+",
+                    "Method" => e.method = v.to_string(),
                     "Volume Index" => e.volume_index = v.trim().parse::<u32>().ok(),
                     _ => {}
                 }
@@ -668,7 +720,134 @@ pub enum EngineProbeResult {
     NotFound,
 }
 
-/// Multi-core header/entry probing for RAR/7Z encrypted archives with early wrong-password abort.
+fn probe_7z_extract_prefix(
+    exe: &str,
+    args: &[String],
+    min_stdout_bytes: u64,
+    cancel: &AtomicBool,
+    abort: &AtomicBool,
+    timeout: Duration,
+) -> bool {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+
+    let err_detected = Arc::new(AtomicBool::new(false));
+    let enough_bytes = Arc::new(AtomicBool::new(false));
+    let done_flag = Arc::new(AtomicBool::new(false));
+    let bytes_read = Arc::new(AtomicU64::new(0));
+
+    let t_err = child.stderr.take().map(|err| {
+        let err_flag = Arc::clone(&err_detected);
+        std::thread::spawn(move || {
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let reader_handle = spawn_lossy_line_reader(err, tx);
+            for line in rx {
+                let low = line.to_ascii_lowercase();
+                if line_has_wrong_password(&line)
+                    || low.contains("no files to process")
+                    || low.contains("error:")
+                    || low.contains("can not open")
+                    || low.contains("cannot open")
+                {
+                    err_flag.store(true, Ordering::Relaxed);
+                }
+            }
+            let _ = reader_handle.join();
+        })
+    });
+
+    let t_out = child.stdout.take().map(|mut out| {
+        let counter = Arc::clone(&bytes_read);
+        let enough = Arc::clone(&enough_bytes);
+        let err_flag = Arc::clone(&err_detected);
+        let done = Arc::clone(&done_flag);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                if err_flag.load(Ordering::Relaxed) || done.load(Ordering::Relaxed) {
+                    break;
+                }
+                match out.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let total = counter.fetch_add(n as u64, Ordering::Relaxed) + n as u64;
+                        if total >= min_stdout_bytes {
+                            enough.store(true, Ordering::Relaxed);
+                            // Keep stdout pipe open until the main thread kills the child,
+                            // preventing a spurious broken-pipe error on stderr.
+                            while !done.load(Ordering::Relaxed) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    });
+
+    let started = Instant::now();
+    let result = loop {
+        if cancel.load(Ordering::Relaxed)
+            || abort.load(Ordering::Relaxed)
+            || err_detected.load(Ordering::Relaxed)
+        {
+            let _ = child.kill();
+            break false;
+        }
+        if enough_bytes.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+            let ok = !err_detected.load(Ordering::Relaxed);
+            let _ = child.kill();
+            break ok;
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = child.wait();
+            done_flag.store(true, Ordering::Relaxed);
+            if let Some(h) = t_err {
+                let _ = h.join();
+            }
+            if let Some(h) = t_out {
+                let _ = h.join();
+            }
+            return status.code() == Some(0)
+                && bytes_read.load(Ordering::Relaxed) > 0
+                && !err_detected.load(Ordering::Relaxed);
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let _ = child.wait();
+    done_flag.store(true, Ordering::Relaxed);
+    if let Some(h) = t_err {
+        let _ = h.join();
+    }
+    if let Some(h) = t_out {
+        let _ = h.join();
+    }
+    result && !err_detected.load(Ordering::Relaxed)
+}
+
+/// Multi-core header/entry probing for RAR/7Z encrypted archives with early wrong-password abort
+/// and fast prefix verification for large (>8 MiB) encrypted entries.
 pub fn probe_engine_password_parallel(
     engines: &[EngineInfo],
     archive: &Path,
@@ -692,17 +871,30 @@ pub fn probe_engine_password_parallel(
 
     // Determine whether header-encrypted or content-encrypted
     let mut header_encrypted = false;
-    let mut smallest_encrypted_entry: Option<String> = None;
+    let mut entry_filter: Option<String> = None;
+    let mut entry_size: u64 = 0;
+    let mut entry_method = String::new();
 
     if engine.kind == EngineKind::SevenZip {
-        match list_archive_7z(engine, archive, "", kind, Duration::from_secs(5)) {
+        match list_archive_7z(engine, archive, "", kind, Duration::from_secs(10)) {
             Ok(items) => {
-                if let Some(enc) = items
+                let non_folder_count = items.iter().filter(|i| !i.is_folder).count();
+                let chosen = items
                     .iter()
-                    .filter(|i| i.encrypted && !i.is_folder)
+                    .filter(|i| i.encrypted && !i.is_folder && i.size > 0)
                     .min_by_key(|i| i.size)
-                {
-                    smallest_encrypted_entry = Some(enc.path.clone());
+                    .or_else(|| {
+                        items
+                            .iter()
+                            .filter(|i| i.encrypted && !i.is_folder)
+                            .min_by_key(|i| i.size)
+                    });
+                if let Some(enc) = chosen {
+                    entry_size = enc.size;
+                    entry_method = enc.method.clone();
+                    if non_folder_count > 1 && is_safe_7z_entry_filter(&enc.path) {
+                        entry_filter = Some(enc.path.clone());
+                    }
                 } else {
                     return EngineProbeResult::NotEncrypted;
                 }
@@ -723,11 +915,11 @@ pub fn probe_engine_password_parallel(
             "-mt1".into(),
             archive.to_string_lossy().into_owned(),
         ];
-        if let Ok(res) = run_engine_process(&engine.path, &args, cancel, Some(Duration::from_secs(5)), true, |_| true) {
+        if let Ok(res) = run_engine_process(&engine.path, &args, cancel, Some(Duration::from_secs(10)), true, |_| true) {
             if res.aborted_wrong_pw || res.exit_code != 0 {
                 header_encrypted = true;
             } else if res.output.to_ascii_lowercase().contains("encrypted") {
-                smallest_encrypted_entry = None; // test whole archive / headers
+                entry_filter = None; // test whole archive / headers
             } else {
                 return EngineProbeResult::NotEncrypted;
             }
@@ -737,6 +929,34 @@ pub fn probe_engine_password_parallel(
     if candidates.is_empty() {
         return EngineProbeResult::NotFound;
     }
+
+    const PREFIX_PROBE_THRESHOLD: u64 = 8 * 1024 * 1024;
+    let use_prefix_probe = engine.kind == EngineKind::SevenZip
+        && !header_encrypted
+        && entry_size > PREFIX_PROBE_THRESHOLD
+        && (rar5_has_pw_check(kind, &entry_method) || is_compressed_method(&entry_method));
+    let min_prefix_bytes = if rar5_has_pw_check(kind, &entry_method) {
+        64 * 1024
+    } else {
+        256 * 1024
+    };
+
+    if engine.kind == EngineKind::SevenZip
+        && !header_encrypted
+        && entry_size > 64 * 1024 * 1024
+        && !use_prefix_probe
+        && candidates.len() == 1
+    {
+        return EngineProbeResult::Matched(candidates[0].clone());
+    }
+
+    let std_timeout = if engine.kind == EngineKind::SevenZip && !header_encrypted && entry_size > PREFIX_PROBE_THRESHOLD {
+        Duration::from_secs(if entry_size <= 64 * 1024 * 1024 { 30 } else { 60 })
+    } else if engine.kind == EngineKind::UnRar && !header_encrypted {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(10)
+    };
 
     let hit = AtomicIsize::new(-1);
     let local_abort = AtomicBool::new(false);
@@ -750,7 +970,7 @@ pub fn probe_engine_password_parallel(
         for t in 0..workers {
             let hit_ref = &hit;
             let abort_ref = &local_abort;
-            let target_entry = smallest_encrypted_entry.as_deref();
+            let target_entry = entry_filter.as_deref();
             s.spawn(move || {
                 let mut i = t;
                 while i < candidates.len() {
@@ -761,12 +981,48 @@ pub fn probe_engine_password_parallel(
                         return;
                     }
                     let pw = &candidates[i];
+                    if use_prefix_probe {
+                        let mut a = vec![
+                            "e".into(),
+                            "-so".into(),
+                            "-mmt=1".into(),
+                            "-y".into(),
+                            "-sccUTF-8".into(),
+                            archive.to_string_lossy().into_owned(),
+                            format!("-p{pw}"),
+                        ];
+                        let fmt = format_flag_for_kind(kind);
+                        if !fmt.is_empty() && needs_forced_format(archive, kind) {
+                            a.push(format!("-t{fmt}"));
+                        }
+                        if let Some(entry) = target_entry {
+                            a.push(entry.to_string());
+                        }
+                        if probe_7z_extract_prefix(
+                            &engine.path,
+                            &a,
+                            min_prefix_bytes,
+                            cancel,
+                            abort_ref,
+                            Duration::from_secs(15),
+                        ) {
+                            if hit_ref
+                                .compare_exchange(-1, i as isize, Ordering::SeqCst, Ordering::Relaxed)
+                                .is_ok()
+                            {
+                                abort_ref.store(true, Ordering::Relaxed);
+                            }
+                            return;
+                        }
+                        i += workers;
+                        continue;
+                    }
                     let args = match engine.kind {
                         EngineKind::SevenZip => {
                             let mut a = if header_encrypted {
-                                vec!["l".into(), "-slt".into(), "-mmt=1".into()]
+                                vec!["l".into(), "-slt".into(), "-mmt=1".into(), "-sccUTF-8".into()]
                             } else {
-                                vec!["t".into(), "-mmt=1".into(), "-y".into()]
+                                vec!["t".into(), "-mmt=1".into(), "-y".into(), "-sccUTF-8".into()]
                             };
                             a.push(archive.to_string_lossy().into_owned());
                             a.push(format!("-p{pw}"));
@@ -797,11 +1053,19 @@ pub fn probe_engine_password_parallel(
                         &engine.path,
                         &args,
                         abort_ref,
-                        Some(Duration::from_secs(5)),
+                        Some(std_timeout),
                         true,
                         |_| !cancel.load(Ordering::Relaxed),
                     ) {
-                        if !res.aborted_wrong_pw && !res.timed_out && !res.cancelled && res.exit_code == 0 {
+                        let out_low = res.output.to_ascii_lowercase();
+                        let false_positive = out_low.contains("no files to process")
+                            || out_low.contains("files: 0");
+                        if !res.aborted_wrong_pw
+                            && !res.timed_out
+                            && !res.cancelled
+                            && res.exit_code == 0
+                            && !false_positive
+                        {
                             if hit_ref
                                 .compare_exchange(-1, i as isize, Ordering::SeqCst, Ordering::Relaxed)
                                 .is_ok()

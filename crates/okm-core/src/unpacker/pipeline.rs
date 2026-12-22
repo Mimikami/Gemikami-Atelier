@@ -1145,6 +1145,30 @@ where
         String::new()
     };
 
+fn summarize_engine_error(output: &str) -> String {
+    let mut last_non_empty = "";
+    for raw in output.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        last_non_empty = line;
+        let low = line.to_ascii_lowercase();
+        if low.contains("open error:")
+            || low.contains("error:")
+            || low.contains("can not open")
+            || low.contains("cannot open")
+        {
+            return line.to_string();
+        }
+    }
+    if last_non_empty.is_empty() {
+        output.trim().to_string()
+    } else {
+        last_non_empty.to_string()
+    }
+}
+
     // ---- Stage 5: Extract into isolated staging directory
     let stage = match ScopedTempDir::create_near(out_dir, ".okm_stage_") {
         Ok(s) => s,
@@ -1325,14 +1349,14 @@ where
     drop(_assembled_guard);
 
     if !extracted {
-        if last_wrong_pw {
+        if last_wrong_pw || crate::unpacker::engines::line_has_wrong_password(&last_err) {
             out.needs_password = true;
             out.message = "密码错误，请重新输入密码".into();
         } else {
             out.message = if last_err.trim().is_empty() {
                 "未找到可用的底层解压引擎或压缩包结构已损坏".into()
             } else {
-                format!("解压失败：{}", last_err.lines().last().unwrap_or(&last_err))
+                format!("解压失败：{}", summarize_engine_error(&last_err))
             };
         }
         return out;
