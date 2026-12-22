@@ -161,6 +161,7 @@
     dict: Object.create(null),
     numTemplates: Object.create(null),
     outputs: Object.create(null),
+    staged: null,
     captured: [],
     capturedSet: Object.create(null),
     lastMessageRaw: "",
@@ -894,14 +895,14 @@
     }
   }
 
-  function registerNumTemplate(orig, tr) {
+  function registerNumTemplate(orig, tr, targetMap) {
     if (!/\d/.test(orig) || /^\s*\d+\s*$/.test(orig)) return;
     var oNums = orig.match(/\d+/g);
     var tNums = tr.match(/\d+/g);
     if (!oNums || !tNums || oNums.length !== tNums.length) return;
     var oKey = orig.replace(/\d+/g, "\u0000N\u0000");
     var tVal = tr.replace(/\d+/g, "\u0000N\u0000");
-    transState.numTemplates[oKey] = tVal;
+    (targetMap || transState.numTemplates)[oKey] = tVal;
   }
 
   function tryNumTemplate(raw) {
@@ -2566,13 +2567,62 @@
       };
     }
     if (method === "translation.setEntries") {
+      var txId = typeof params.txId === "string" ? params.txId : "";
+      if (params.abort) {
+        if (transState.staged && (!txId || !transState.staged.txId || transState.staged.txId === txId)) {
+          transState.staged = null;
+        }
+        return { ok: true, aborted: true, dictSize: Object.keys(transState.dict).length };
+      }
+      var incoming = params.entries || {};
+      var keys = Object.keys(incoming);
+      if (params.staged || params.commit) {
+        if (params.replace || !transState.staged) {
+          transState.staged = {
+            txId: txId,
+            dict: Object.create(null),
+            numTemplates: Object.create(null),
+            outputs: Object.create(null),
+          };
+        } else if (txId && transState.staged.txId && transState.staged.txId !== txId) {
+          throw new Error("translation.setEntries staged txId mismatch");
+        }
+        var stCount = 0;
+        for (var si = 0; si < keys.length; si++) {
+          var sk = keys[si];
+          var sv = incoming[sk];
+          if (typeof sk === "string" && typeof sv === "string" && sv !== "") {
+            transState.staged.dict[sk] = sv;
+            registerNumTemplate(sk, sv, transState.staged.numTemplates);
+            transState.staged.outputs[sv] = true;
+            stCount++;
+          }
+        }
+        if (params.commit) {
+          var nextStaged = transState.staged;
+          transState.dict = nextStaged.dict;
+          transState.numTemplates = nextStaged.numTemplates;
+          transState.outputs = nextStaged.outputs;
+          transState.staged = null;
+          if (transState.enabled) {
+            refreshOpenWindows(null);
+          }
+          return { ok: true, added: stCount, committed: true, dictSize: Object.keys(transState.dict).length };
+        }
+        return {
+          ok: true,
+          added: stCount,
+          staged: true,
+          stagedSize: Object.keys(transState.staged.dict).length,
+          dictSize: Object.keys(transState.dict).length,
+        };
+      }
       if (params.replace) {
+        transState.staged = null;
         transState.dict = Object.create(null);
         transState.numTemplates = Object.create(null);
         transState.outputs = Object.create(null);
       }
-      var incoming = params.entries || {};
-      var keys = Object.keys(incoming);
       var count = 0;
       for (var ti = 0; ti < keys.length; ti++) {
         var tk = keys[ti];

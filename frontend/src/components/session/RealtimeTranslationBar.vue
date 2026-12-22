@@ -115,10 +115,10 @@ watch(
 );
 
 async function applyMode(nextMode: RealtimeMode) {
+  const prevActiveProjectId = store.activeTranslationProjectId;
   busy.value = true;
   errorMsg.value = null;
   noticeMsg.value = null;
-  store.activeTranslationProjectId = projectId.value;
   try {
     const res = await setSessionTranslation(
       props.sessionId,
@@ -128,6 +128,7 @@ async function applyMode(nextMode: RealtimeMode) {
       providerId.value || null
     );
     mode.value = res.mode;
+    store.activeTranslationProjectId = res.projectId || projectId.value;
     store.realtimeStatusMap = { ...store.realtimeStatusMap, [props.sessionId]: res };
   } catch (err) {
     errorMsg.value = err instanceof Error ? err.message : String(err);
@@ -137,6 +138,9 @@ async function applyMode(nextMode: RealtimeMode) {
     if (prev) {
       projectId.value = prev.projectId;
       providerId.value = prev.providerId ?? "";
+      store.activeTranslationProjectId = prev.projectId;
+    } else {
+      store.activeTranslationProjectId = prevActiveProjectId;
     }
     setTimeout(() => {
       syncingFromLive.value = false;
@@ -147,10 +151,11 @@ async function applyMode(nextMode: RealtimeMode) {
 }
 
 watch([projectId, providerId], ([nextPid]) => {
-  store.activeTranslationProjectId = nextPid;
   if (mode.value !== "off" && !busy.value && !syncingFromLive.value) {
     void applyMode(mode.value);
+    return;
   }
+  store.activeTranslationProjectId = nextPid;
 });
 
 async function handleExtractInGame() {

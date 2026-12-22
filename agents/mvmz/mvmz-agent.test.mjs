@@ -527,7 +527,50 @@ async function runTest() {
       const pingAfter = await rpc(35, "session.ping");
       assert.ok(typeof pingAfter.result.uptimeMs === "number");
 
-      console.log("mvmz-agent E2E test passed (35/35 RPCs + frame lock + RM parity + snapshot hardening + circuit breaker verified)");
+      // Staged multi-batch translation.setEntries: abort preserves previous dict, commit swaps atomically
+      const initSet = await rpc(36, "translation.setEntries", { entries: { "古い言葉": "旧词" }, replace: true });
+      assert.equal(initSet.result.dictSize, 1);
+      const st1 = await rpc(37, "translation.setEntries", {
+        entries: { "新しいA": "新A" },
+        replace: true,
+        staged: true,
+        commit: false,
+        txId: "tx-abort",
+      });
+      assert.equal(st1.result.staged, true);
+      assert.equal(st1.result.dictSize, 1); // active dict untouched
+      const stAbort = await rpc(38, "translation.setEntries", { entries: {}, abort: true, txId: "tx-abort" });
+      assert.equal(stAbort.result.aborted, true);
+      assert.equal(stAbort.result.dictSize, 1);
+
+      const stc1 = await rpc(39, "translation.setEntries", {
+        entries: { "新しいA": "新A" },
+        replace: true,
+        staged: true,
+        commit: false,
+        txId: "tx-ok",
+      });
+      assert.equal(stc1.result.stagedSize, 1);
+      assert.equal(stc1.result.dictSize, 1);
+      const stBadTx = await rpc(40, "translation.setEntries", {
+        entries: { "不正": "错" },
+        replace: false,
+        staged: true,
+        commit: true,
+        txId: "tx-wrong",
+      });
+      assert.ok(stBadTx.error, "mismatched txId must fail");
+      const stc2 = await rpc(41, "translation.setEntries", {
+        entries: { "新しいB": "新B" },
+        replace: false,
+        staged: true,
+        commit: true,
+        txId: "tx-ok",
+      });
+      assert.equal(stc2.result.committed, true);
+      assert.equal(stc2.result.dictSize, 2);
+
+      console.log("mvmz-agent E2E test passed (41/41 RPCs + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
       transport.close();
       server.close();
     })().catch((err) => {

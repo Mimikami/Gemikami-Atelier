@@ -27,6 +27,7 @@ _TRANS = {
     "outputs": set(),
     "interp_output_res": [],
     "interp_output_seen": set(),
+    "staged": None,
     "captured": [],
     "captured_set": set(),
     "live_texts": [],
@@ -92,7 +93,7 @@ def _to_wire(s):
     return s
 
 
-def _register_num_template(orig, tr):
+def _register_num_template(orig, tr, target_tpl=None):
     if not _NUM_RE.search(orig) or orig.strip().isdigit():
         return
     onums = _NUM_RE.findall(orig)
@@ -101,7 +102,7 @@ def _register_num_template(orig, tr):
         return
     okey = _NUM_RE.sub("\x00N\x00", orig)
     tval = _NUM_RE.sub("\x00N\x00", tr)
-    _TRANS["num_tpl"][okey] = tval
+    (target_tpl if target_tpl is not None else _TRANS["num_tpl"])[okey] = tval
 
 
 def _is_renpy_file_time_text(raw):
@@ -266,14 +267,15 @@ def _is_safe_renpy_translation(orig, tr):
     return True
 
 
-def _register_translated_output(tv):
+def _register_translated_output(tv, state=None):
+    st = state if state is not None else _TRANS
     txt = _safe_text(tv)
     if not txt:
         return
-    _TRANS["outputs"].add(txt)
+    st["outputs"].add(txt)
     plain = _RENPY_TAG_ONLY_RE.sub("", txt.replace("{{", "\x00LB\x00")).replace("\x00LB\x00", "{{")
     if plain and plain != txt:
-        _TRANS["outputs"].add(plain)
+        st["outputs"].add(plain)
     seen_cand = set()
     for cand in (txt, plain):
         if not cand or cand in seen_cand:
@@ -290,10 +292,10 @@ def _register_translated_output(tv):
             if len(anchor.strip()) < 2:
                 continue
             key = tuple(parts)
-            if key not in _TRANS["interp_output_seen"] and len(_TRANS["interp_output_res"]) < 4000:
-                _TRANS["interp_output_seen"].add(key)
+            if key not in st["interp_output_seen"] and len(st["interp_output_res"]) < 4000:
+                st["interp_output_seen"].add(key)
                 rx = re.compile("^" + ".*?".join([re.escape(p) for p in parts]) + "$", re.DOTALL)
-                _TRANS["interp_output_res"].append((anchor, rx))
+                st["interp_output_res"].append((anchor, rx))
 
 
 def _is_known_translated_output(val):
@@ -2252,45 +2254,120 @@ def __okm_renpy_dispatch(method, params_json):
                 "hooksInstalled": _TRANS["hooked"],
             }
         elif method == "translation.setEntries":
-            if params.get("replace"):
-                _TRANS["dict"].clear()
-                _TRANS["num_tpl"].clear()
-                _TRANS["outputs"].clear()
-                _TRANS["interp_output_res"][:] = []
-                _TRANS["interp_output_seen"].clear()
-            incoming = params.get("entries") or {}
-            added = 0
-            rejected_unsafe = 0
-            for k, v in incoming.items():
-                tk = _safe_text(k)
-                tv = _safe_text(v)
-                if tk and tv:
-                    if not _is_safe_renpy_translation(tk, tv):
-                        rejected_unsafe += 1
-                        continue
-                    _TRANS["dict"][tk] = tv
-                    _register_num_template(tk, tv)
-                    _register_translated_output(tv)
-                    added += 1
-            if added > 0 and _TRANS["enabled"]:
-                _install_periodic_pump(_get_renpy())
-                _sync_window_title()
-                _refresh_live_renpy_texts(force_restart=True)
-            res = {
-                "ok": True,
-                "added": added,
-                "rejectedUnsafe": rejected_unsafe,
-                "dictSize": len(_TRANS["dict"]),
-                "debug": {
-                    "periodicInstalled": _TRANS["periodic_installed"],
-                    "periodicTicks": _TRANS["periodic_ticks"],
-                    "refreshRuns": _TRANS["refresh_runs"],
-                    "scopesHit": _TRANS["refresh_scopes_hit"],
-                    "widgetsHit": _TRANS["refresh_widgets_hit"],
-                    "screens": _TRANS["refresh_last_screens"],
-                    "lastErr": _TRANS["refresh_last_err"],
-                },
-            }
+            tx_id = _safe_text(params.get("txId")) if params.get("txId") else ""
+            if params.get("abort"):
+                staged = _TRANS.get("staged")
+                if staged is not None and (not tx_id or not staged.get("tx_id") or staged.get("tx_id") == tx_id):
+                    _TRANS["staged"] = None
+                res = {
+                    "ok": True,
+                    "aborted": True,
+                    "dictSize": len(_TRANS["dict"]),
+                }
+            elif params.get("staged") or params.get("commit"):
+                if params.get("replace") or _TRANS.get("staged") is None:
+                    _TRANS["staged"] = {
+                        "tx_id": tx_id,
+                        "dict": {},
+                        "num_tpl": {},
+                        "outputs": set(),
+                        "interp_output_res": [],
+                        "interp_output_seen": set(),
+                    }
+                elif tx_id and _TRANS["staged"].get("tx_id") and _TRANS["staged"]["tx_id"] != tx_id:
+                    raise RuntimeError("translation.setEntries staged txId mismatch")
+                st_buf = _TRANS["staged"]
+                incoming = params.get("entries") or {}
+                added = 0
+                rejected_unsafe = 0
+                for k, v in incoming.items():
+                    tk = _safe_text(k)
+                    tv = _safe_text(v)
+                    if tk and tv:
+                        if not _is_safe_renpy_translation(tk, tv):
+                            rejected_unsafe += 1
+                            continue
+                        st_buf["dict"][tk] = tv
+                        _register_num_template(tk, tv, st_buf["num_tpl"])
+                        _register_translated_output(tv, st_buf)
+                        added += 1
+                if params.get("commit"):
+                    _TRANS["dict"] = st_buf["dict"]
+                    _TRANS["num_tpl"] = st_buf["num_tpl"]
+                    _TRANS["outputs"] = st_buf["outputs"]
+                    _TRANS["interp_output_res"] = st_buf["interp_output_res"]
+                    _TRANS["interp_output_seen"] = st_buf["interp_output_seen"]
+                    _TRANS["staged"] = None
+                    if _TRANS["enabled"]:
+                        _install_periodic_pump(_get_renpy())
+                        _sync_window_title()
+                        _refresh_live_renpy_texts(force_restart=True)
+                    res = {
+                        "ok": True,
+                        "added": added,
+                        "committed": True,
+                        "rejectedUnsafe": rejected_unsafe,
+                        "dictSize": len(_TRANS["dict"]),
+                        "debug": {
+                            "periodicInstalled": _TRANS["periodic_installed"],
+                            "periodicTicks": _TRANS["periodic_ticks"],
+                            "refreshRuns": _TRANS["refresh_runs"],
+                            "scopesHit": _TRANS["refresh_scopes_hit"],
+                            "widgetsHit": _TRANS["refresh_widgets_hit"],
+                            "screens": _TRANS["refresh_last_screens"],
+                            "lastErr": _TRANS["refresh_last_err"],
+                        },
+                    }
+                else:
+                    res = {
+                        "ok": True,
+                        "added": added,
+                        "staged": True,
+                        "stagedSize": len(st_buf["dict"]),
+                        "rejectedUnsafe": rejected_unsafe,
+                        "dictSize": len(_TRANS["dict"]),
+                    }
+            else:
+                if params.get("replace"):
+                    _TRANS["staged"] = None
+                    _TRANS["dict"].clear()
+                    _TRANS["num_tpl"].clear()
+                    _TRANS["outputs"].clear()
+                    _TRANS["interp_output_res"][:] = []
+                    _TRANS["interp_output_seen"].clear()
+                incoming = params.get("entries") or {}
+                added = 0
+                rejected_unsafe = 0
+                for k, v in incoming.items():
+                    tk = _safe_text(k)
+                    tv = _safe_text(v)
+                    if tk and tv:
+                        if not _is_safe_renpy_translation(tk, tv):
+                            rejected_unsafe += 1
+                            continue
+                        _TRANS["dict"][tk] = tv
+                        _register_num_template(tk, tv)
+                        _register_translated_output(tv)
+                        added += 1
+                if added > 0 and _TRANS["enabled"]:
+                    _install_periodic_pump(_get_renpy())
+                    _sync_window_title()
+                    _refresh_live_renpy_texts(force_restart=True)
+                res = {
+                    "ok": True,
+                    "added": added,
+                    "rejectedUnsafe": rejected_unsafe,
+                    "dictSize": len(_TRANS["dict"]),
+                    "debug": {
+                        "periodicInstalled": _TRANS["periodic_installed"],
+                        "periodicTicks": _TRANS["periodic_ticks"],
+                        "refreshRuns": _TRANS["refresh_runs"],
+                        "scopesHit": _TRANS["refresh_scopes_hit"],
+                        "widgetsHit": _TRANS["refresh_widgets_hit"],
+                        "screens": _TRANS["refresh_last_screens"],
+                        "lastErr": _TRANS["refresh_last_err"],
+                    },
+                }
         elif method == "translation.pollCaptured":
             lim = max(1, min(500, int(params.get("limit") or 100)))
             batch = _TRANS["captured"][:lim]

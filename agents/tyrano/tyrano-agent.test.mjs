@@ -312,4 +312,40 @@ assert.throws(
   /placeholder/
 );
 
+// 6) Staged multi-batch translation.setEntries: abort preserves previous dict, commit swaps atomically
+const tyrInit = handleRpc("translation.setEntries", { entries: { "旧台詞": "旧台词" }, replace: true });
+assert.equal(tyrInit.dictSize, 1);
+const tyrSt1 = handleRpc("translation.setEntries", {
+  entries: { "新台詞1": "新台词1" },
+  replace: true,
+  staged: true,
+  commit: false,
+  txId: "tyr-1",
+});
+assert.equal(tyrSt1.staged, true);
+assert.equal(tyrSt1.dictSize, 1);
+const tyrAb = handleRpc("translation.setEntries", { entries: {}, abort: true, txId: "tyr-1" });
+assert.equal(tyrAb.aborted, true);
+assert.equal(tyrAb.dictSize, 1);
+handleRpc("translation.setEntries", {
+  entries: { "新台詞1": "新台词1" },
+  replace: true,
+  staged: true,
+  commit: false,
+  txId: "tyr-2",
+});
+assert.throws(
+  () => handleRpc("translation.setEntries", { entries: { "x": "y" }, staged: true, commit: true, txId: "tyr-bad" }),
+  /txId mismatch/
+);
+const tyrCommit = handleRpc("translation.setEntries", {
+  entries: { "新台詞2": "新台词2" },
+  replace: false,
+  staged: true,
+  commit: true,
+  txId: "tyr-2",
+});
+assert.equal(tyrCommit.committed, true);
+assert.equal(tyrCommit.dictSize, 2);
+
 console.log("tyrano-agent.test.mjs: ALL TESTS PASSED");

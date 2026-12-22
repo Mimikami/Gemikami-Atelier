@@ -267,4 +267,36 @@ globalThis.root.getBaseScene = () => 0; // SceneType.TITLE
 const extTitle = callRpc("translation.extractRuntime");
 assert.ok(extTitle.items.some((it) => it.original === "Iron Sword"));
 
+// 5) Staged multi-batch translation.setEntries: abort preserves active dict, commit swaps atomically
+const srpgInit = callRpc("translation.setEntries", { entries: { "Old Sword": "旧剑" }, replace: true });
+assert.equal(srpgInit.dictSize, 1);
+const srpgSt = callRpc("translation.setEntries", {
+  entries: { "New Axe": "新斧" },
+  replace: true,
+  staged: true,
+  commit: false,
+  txId: "srpg-1",
+});
+assert.equal(srpgSt.staged, true);
+assert.equal(srpgSt.dictSize, 1);
+const srpgAb = callRpc("translation.setEntries", { entries: {}, abort: true, txId: "srpg-1" });
+assert.equal(srpgAb.aborted, true);
+assert.equal(srpgAb.dictSize, 1);
+callRpc("translation.setEntries", {
+  entries: { "New Axe": "新斧" },
+  replace: true,
+  staged: true,
+  commit: false,
+  txId: "srpg-2",
+});
+const srpgCommit = callRpc("translation.setEntries", {
+  entries: { "New Bow": "新弓" },
+  replace: false,
+  staged: true,
+  commit: true,
+  txId: "srpg-2",
+});
+assert.equal(srpgCommit.committed, true);
+assert.equal(srpgCommit.dictSize, 2);
+
 console.log("srpg-agent.test.mjs: ALL TESTS PASSED");

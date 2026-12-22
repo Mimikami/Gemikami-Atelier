@@ -23,7 +23,8 @@
     hookedNames: [],
     hookScanCount: 0,
     origWindowTitle: "",
-    inHook: false
+    inHook: false,
+    staged: null
   };
 
   function isSingleJunkChar(trimmed) {
@@ -40,12 +41,12 @@
     return String(s).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   }
 
-  function registerNumTemplate(orig, tr) {
+  function registerNumTemplate(orig, tr, targetMap) {
     if (!/\d/.test(orig) || /^\s*\d+\s*$/.test(orig)) return;
     var oNums = orig.match(/\d+/g);
     var tNums = tr.match(/\d+/g);
     if (!oNums || !tNums || oNums.length !== tNums.length) return;
-    transState.numTemplates[orig.replace(/\d+/g, "\u0000N\u0000")] = tr.replace(/\d+/g, "\u0000N\u0000");
+    (targetMap || transState.numTemplates)[orig.replace(/\d+/g, "\u0000N\u0000")] = tr.replace(/\d+/g, "\u0000N\u0000");
   }
 
   function tryNumTemplate(raw) {
@@ -714,33 +715,85 @@
           hookedTargets: transState.hookedNames
         };
       } else if (method === "translation.setEntries") {
-        if (params.replace) {
-          transState.dict = {};
-          transState.numTemplates = {};
-          transState.outputs = {};
-        }
-        if (transState.enabled) installTranslationHooks();
-        var incoming = params.entries || {};
-        var tAdded = 0;
-        for (var tk in incoming) {
-          if (!Object.prototype.hasOwnProperty.call(incoming, tk)) continue;
-          var tv = incoming[tk];
-          if (typeof tk === "string" && typeof tv === "string" && tv !== "") {
-            var uk = normalizeLines(tk);
-            var uv = normalizeLines(tv);
-            if (isSingleJunkChar(uk.replace(/^\s+|\s+$/g, ""))) continue;
-            transState.dict[uk] = uv;
-            registerNumTemplate(uk, uv);
-            transState.outputs[uv] = true;
-            tAdded++;
+        var txId = typeof params.txId === "string" ? params.txId : "";
+        if (params.abort) {
+          if (transState.staged && (!txId || !transState.staged.txId || transState.staged.txId === txId)) {
+            transState.staged = null;
           }
+          var dAbort = 0;
+          for (var dka in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dka)) dAbort++; }
+          res = { ok: true, aborted: true, dictSize: dAbort };
+        } else if (params.staged || params.commit) {
+          if (params.replace || !transState.staged) {
+            transState.staged = { txId: txId, dict: {}, numTemplates: {}, outputs: {} };
+          } else if (txId && transState.staged.txId && transState.staged.txId !== txId) {
+            throw new Error("translation.setEntries staged txId mismatch");
+          }
+          var stIncoming = params.entries || {};
+          var stAdded = 0;
+          for (var sk in stIncoming) {
+            if (!Object.prototype.hasOwnProperty.call(stIncoming, sk)) continue;
+            var sv = stIncoming[sk];
+            if (typeof sk === "string" && typeof sv === "string" && sv !== "") {
+              var suk = normalizeLines(sk);
+              var suv = normalizeLines(sv);
+              if (isSingleJunkChar(suk.replace(/^\s+|\s+$/g, ""))) continue;
+              transState.staged.dict[suk] = suv;
+              registerNumTemplate(suk, suv, transState.staged.numTemplates);
+              transState.staged.outputs[suv] = true;
+              stAdded++;
+            }
+          }
+          if (params.commit) {
+            var nextStaged = transState.staged;
+            transState.dict = nextStaged.dict;
+            transState.numTemplates = nextStaged.numTemplates;
+            transState.outputs = nextStaged.outputs;
+            transState.staged = null;
+            if (transState.enabled) {
+              installTranslationHooks();
+              syncWindowTitle();
+            }
+            var dCommit = 0;
+            for (var dkc in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dkc)) dCommit++; }
+            res = { ok: true, added: stAdded, committed: true, dictSize: dCommit };
+          } else {
+            var dStaged = 0;
+            for (var dks in transState.staged.dict) { if (Object.prototype.hasOwnProperty.call(transState.staged.dict, dks)) dStaged++; }
+            var dCur = 0;
+            for (var dka2 in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dka2)) dCur++; }
+            res = { ok: true, added: stAdded, staged: true, stagedSize: dStaged, dictSize: dCur };
+          }
+        } else {
+          if (params.replace) {
+            transState.staged = null;
+            transState.dict = {};
+            transState.numTemplates = {};
+            transState.outputs = {};
+          }
+          if (transState.enabled) installTranslationHooks();
+          var incoming = params.entries || {};
+          var tAdded = 0;
+          for (var tk in incoming) {
+            if (!Object.prototype.hasOwnProperty.call(incoming, tk)) continue;
+            var tv = incoming[tk];
+            if (typeof tk === "string" && typeof tv === "string" && tv !== "") {
+              var uk = normalizeLines(tk);
+              var uv = normalizeLines(tv);
+              if (isSingleJunkChar(uk.replace(/^\s+|\s+$/g, ""))) continue;
+              transState.dict[uk] = uv;
+              registerNumTemplate(uk, uv);
+              transState.outputs[uv] = true;
+              tAdded++;
+            }
+          }
+          if (tAdded > 0 && transState.enabled) {
+            syncWindowTitle();
+          }
+          var dSize = 0;
+          for (var dk2 in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dk2)) dSize++; }
+          res = { ok: true, added: tAdded, dictSize: dSize };
         }
-        if (tAdded > 0 && transState.enabled) {
-          syncWindowTitle();
-        }
-        var dSize = 0;
-        for (var dk2 in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dk2)) dSize++; }
-        res = { ok: true, added: tAdded, dictSize: dSize };
       } else if (method === "translation.pollCaptured") {
         if (transState.enabled) {
           transState.hookScanCount++;

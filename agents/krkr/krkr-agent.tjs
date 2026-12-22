@@ -10,6 +10,7 @@ if (typeof global.__okmKrkrInstalled == "undefined") {
         "maxCaptured" => 2000,
         "dict" => %[],
         "outputs" => %[],
+        "staged" => void,
         "captured" => [],
         "capturedSet" => %[],
         "hits" => 0,
@@ -1229,30 +1230,79 @@ if (typeof global.__okmKrkrInstalled == "undefined") {
                 ];
             } else if (method == "translation.setEntries") {
                 var st = global.__okmTrans;
-                if (params["replace"]) {
-                    st["dict"] = %[];
-                    st["outputs"] = %[];
-                }
-                var incoming = params["entries"];
-                var tAdded = 0;
-                if (incoming !== void && incoming !== null && (incoming instanceof "Dictionary")) {
-                    var ks = __okmDictKeys(incoming);
-                    for (var i = 0; i < ks.count; i++) {
-                        var tk = ks[i];
-                        var tv = incoming[tk];
-                        if (typeof tv == "String" && tv != "" && !__okmKrkrIsSingleJunkChar(__okmTrim(tk))) {
-                            st["dict"][tk] = tv;
-                            st["outputs"][tv] = 1;
-                            tAdded++;
+                var txId = typeof params["txId"] == "String" ? params["txId"] : "";
+                if (params["abort"]) {
+                    if (st["staged"] !== void && st["staged"] !== null) {
+                        var stTx = st["staged"]["txId"];
+                        if (txId == "" || stTx == "" || stTx == txId) {
+                            st["staged"] = void;
                         }
                     }
+                    var dKeysA = __okmDictKeys(st["dict"]);
+                    res = %["ok" => 1, "aborted" => 1, "dictSize" => dKeysA.count];
+                } else if (params["staged"] || params["commit"]) {
+                    if (params["replace"] || st["staged"] === void || st["staged"] === null) {
+                        st["staged"] = %["txId" => txId, "dict" => %[], "outputs" => %[]];
+                    } else if (txId != "" && st["staged"]["txId"] != "" && st["staged"]["txId"] != txId) {
+                        throw new Exception("translation.setEntries staged txId mismatch");
+                    }
+                    var stBuf = st["staged"];
+                    var incoming = params["entries"];
+                    var stAdded = 0;
+                    if (incoming !== void && incoming !== null && (incoming instanceof "Dictionary")) {
+                        var ks = __okmDictKeys(incoming);
+                        for (var i = 0; i < ks.count; i++) {
+                            var tk = ks[i];
+                            var tv = incoming[tk];
+                            if (typeof tv == "String" && tv != "" && !__okmKrkrIsSingleJunkChar(__okmTrim(tk))) {
+                                stBuf["dict"][tk] = tv;
+                                stBuf["outputs"][tv] = 1;
+                                stAdded++;
+                            }
+                        }
+                    }
+                    if (params["commit"]) {
+                        st["dict"] = stBuf["dict"];
+                        st["outputs"] = stBuf["outputs"];
+                        st["staged"] = void;
+                        if (st["enabled"]) {
+                            if (!st["hooked"] || !st["buttonHooked"] || !st["drawTextHooked"]) __okmKrkrInstallTransHooks();
+                            __okmKrkrSyncWindowTitle();
+                        }
+                        var dKeysC = __okmDictKeys(st["dict"]);
+                        res = %["ok" => 1, "added" => stAdded, "committed" => 1, "dictSize" => dKeysC.count];
+                    } else {
+                        var sKeys = __okmDictKeys(stBuf["dict"]);
+                        var dKeysS = __okmDictKeys(st["dict"]);
+                        res = %["ok" => 1, "added" => stAdded, "staged" => 1, "stagedSize" => sKeys.count, "dictSize" => dKeysS.count];
+                    }
+                } else {
+                    if (params["replace"]) {
+                        st["staged"] = void;
+                        st["dict"] = %[];
+                        st["outputs"] = %[];
+                    }
+                    var incoming = params["entries"];
+                    var tAdded = 0;
+                    if (incoming !== void && incoming !== null && (incoming instanceof "Dictionary")) {
+                        var ks = __okmDictKeys(incoming);
+                        for (var i = 0; i < ks.count; i++) {
+                            var tk = ks[i];
+                            var tv = incoming[tk];
+                            if (typeof tv == "String" && tv != "" && !__okmKrkrIsSingleJunkChar(__okmTrim(tk))) {
+                                st["dict"][tk] = tv;
+                                st["outputs"][tv] = 1;
+                                tAdded++;
+                            }
+                        }
+                    }
+                    if (st["enabled"]) {
+                        if (!st["hooked"] || !st["buttonHooked"] || !st["drawTextHooked"]) __okmKrkrInstallTransHooks();
+                        if (tAdded > 0) __okmKrkrSyncWindowTitle();
+                    }
+                    var dKeys2 = __okmDictKeys(st["dict"]);
+                    res = %["ok" => 1, "added" => tAdded, "dictSize" => dKeys2.count];
                 }
-                if (st["enabled"]) {
-                    if (!st["hooked"] || !st["buttonHooked"] || !st["drawTextHooked"]) __okmKrkrInstallTransHooks();
-                    if (tAdded > 0) __okmKrkrSyncWindowTitle();
-                }
-                var dKeys2 = __okmDictKeys(st["dict"]);
-                res = %["ok" => 1, "added" => tAdded, "dictSize" => dKeys2.count];
             } else if (method == "translation.pollCaptured") {
                 var st = global.__okmTrans;
                 if (st["enabled"] && (!st["hooked"] || !st["buttonHooked"] || !st["drawTextHooked"])) __okmKrkrInstallTransHooks();

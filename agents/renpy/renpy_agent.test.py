@@ -723,4 +723,50 @@ assert renpy_mod.store.gold == 9876
 assert rpc_holder["exec_tid"] == threading.get_ident()
 assert rpc_holder["exec_tid"] != rpc_holder["worker_tid"]
 
+# Staged multi-batch translation.setEntries: abort preserves active dict, commit swaps atomically
+rp_init = call_rpc("translation.setEntries", {"entries": {"Old Line": "旧行"}, "replace": True})
+assert rp_init["dictSize"] == 1
+rp_st1 = call_rpc("translation.setEntries", {
+    "entries": {"New Line 1": "新行1"},
+    "replace": True,
+    "staged": True,
+    "commit": False,
+    "txId": "rp-1",
+})
+assert rp_st1["staged"] is True
+assert rp_st1["dictSize"] == 1
+assert "Old Line" in renpy_agent._TRANS["dict"]
+rp_ab = call_rpc("translation.setEntries", {"entries": {}, "abort": True, "txId": "rp-1"})
+assert rp_ab["aborted"] is True
+assert rp_ab["dictSize"] == 1
+assert renpy_agent._TRANS["staged"] is None
+call_rpc("translation.setEntries", {
+    "entries": {"New Line 1": "新行1"},
+    "replace": True,
+    "staged": True,
+    "commit": False,
+    "txId": "rp-2",
+})
+bad_raw = renpy_agent.__okm_renpy_dispatch("translation.setEntries", json.dumps({
+    "entries": {"Bad": "坏"},
+    "replace": False,
+    "staged": True,
+    "commit": True,
+    "txId": "rp-wrong",
+}))
+bad_parsed = json.loads(bad_raw)
+assert bad_parsed["ok"] is False and "txId mismatch" in bad_parsed["message"], bad_parsed
+rp_commit = call_rpc("translation.setEntries", {
+    "entries": {"New Line 2": "新行2"},
+    "replace": False,
+    "staged": True,
+    "commit": True,
+    "txId": "rp-2",
+})
+assert rp_commit["committed"] is True
+assert rp_commit["dictSize"] == 2
+assert "Old Line" not in renpy_agent._TRANS["dict"]
+assert renpy_agent._TRANS["dict"]["New Line 1"] == "新行1"
+assert renpy_agent._TRANS["dict"]["New Line 2"] == "新行2"
+
 print("renpy_agent.test.py: ALL TESTS PASSED")

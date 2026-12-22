@@ -93,6 +93,7 @@
     dict: Object.create(null),
     numTemplates: Object.create(null),
     outputs: Object.create(null),
+    staged: null,
     captured: [],
     capturedSet: Object.create(null),
     origWindowTitle: "",
@@ -114,12 +115,12 @@
     return false;
   }
 
-  function registerNumTemplate(orig, tr) {
+  function registerNumTemplate(orig, tr, targetMap) {
     if (!/\d/.test(orig) || /^\s*\d+\s*$/.test(orig)) return;
     var oNums = orig.match(/\d+/g);
     var tNums = tr.match(/\d+/g);
     if (!oNums || !tNums || oNums.length !== tNums.length) return;
-    transState.numTemplates[orig.replace(/\d+/g, "\u0000N\u0000")] = tr.replace(/\d+/g, "\u0000N\u0000");
+    (targetMap || transState.numTemplates)[orig.replace(/\d+/g, "\u0000N\u0000")] = tr.replace(/\d+/g, "\u0000N\u0000");
   }
 
   function tryNumTemplate(raw) {
@@ -1095,13 +1096,64 @@
       };
     }
     if (method === "translation.setEntries") {
+      var txId = typeof params.txId === "string" ? params.txId : "";
+      if (params.abort) {
+        if (transState.staged && (!txId || !transState.staged.txId || transState.staged.txId === txId)) {
+          transState.staged = null;
+        }
+        return { ok: true, aborted: true, dictSize: Object.keys(transState.dict).length };
+      }
+      var incoming = params.entries || {};
+      var tKeys = Object.keys(incoming);
+      if (params.staged || params.commit) {
+        if (params.replace || !transState.staged) {
+          transState.staged = {
+            txId: txId,
+            dict: Object.create(null),
+            numTemplates: Object.create(null),
+            outputs: Object.create(null),
+          };
+        } else if (txId && transState.staged.txId && transState.staged.txId !== txId) {
+          throw new Error("translation.setEntries staged txId mismatch");
+        }
+        var stAdded = 0;
+        for (var si = 0; si < tKeys.length; si++) {
+          var sk = tKeys[si];
+          var sv = incoming[sk];
+          if (typeof sk === "string" && typeof sv === "string" && sv !== "") {
+            transState.staged.dict[sk] = sv;
+            registerNumTemplate(sk, sv, transState.staged.numTemplates);
+            transState.staged.outputs[sv] = true;
+            stAdded++;
+          }
+        }
+        if (params.commit) {
+          var nextStaged = transState.staged;
+          transState.dict = nextStaged.dict;
+          transState.numTemplates = nextStaged.numTemplates;
+          transState.outputs = nextStaged.outputs;
+          transState.staged = null;
+          if (transState.enabled) {
+            installTranslationHooks();
+            syncWindowTitle();
+            refreshTyranoDom(transState.dict);
+          }
+          return { ok: true, added: stAdded, committed: true, dictSize: Object.keys(transState.dict).length };
+        }
+        return {
+          ok: true,
+          added: stAdded,
+          staged: true,
+          stagedSize: Object.keys(transState.staged.dict).length,
+          dictSize: Object.keys(transState.dict).length,
+        };
+      }
       if (params.replace) {
+        transState.staged = null;
         transState.dict = Object.create(null);
         transState.numTemplates = Object.create(null);
         transState.outputs = Object.create(null);
       }
-      var incoming = params.entries || {};
-      var tKeys = Object.keys(incoming);
       var tAdded = 0;
       for (var ti = 0; ti < tKeys.length; ti++) {
         var tk = tKeys[ti];

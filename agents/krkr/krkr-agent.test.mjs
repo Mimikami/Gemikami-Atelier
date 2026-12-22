@@ -104,6 +104,10 @@ const requiredAnchors = [
   'store.list',
   'lock.set',
   'script.eval',
+  'params["staged"]',
+  'params["commit"]',
+  'params["abort"]',
+  'params["txId"]',
 ];
 for (const anchor of requiredAnchors) {
   assert.ok(tjsSource.includes(anchor), `Missing expected anchor in krkr-agent.tjs: ${anchor}`);

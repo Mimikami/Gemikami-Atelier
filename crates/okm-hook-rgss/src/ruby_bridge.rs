@@ -64,6 +64,7 @@ module OkmRgss
   @trans_dict = {{}}
   @trans_num_tpl = {{}}
   @trans_outputs = {{}}
+  @trans_staged = nil
   @trans_captured = []
   @trans_captured_set = {{}}
   @trans_last_msg = ''
@@ -173,7 +174,7 @@ module OkmRgss
     false
   end
 
-  def self.register_num_template(orig, tr)
+  def self.register_num_template(orig, tr, target_tpl = nil)
     orig = utf8_str(orig).gsub("\r\n", "\n").gsub("\r", "\n")
     tr = utf8_str(tr).gsub("\r\n", "\n").gsub("\r", "\n")
     return unless orig =~ /\d/ && !(orig.strip =~ /\A\d+\z/)
@@ -182,7 +183,7 @@ module OkmRgss
     return if onums.empty? || onums.length != tnums.length
     okey = orig.gsub(/\d+/, "\0N\0")
     tval = tr.gsub(/\d+/, "\0N\0")
-    @trans_num_tpl[okey] = tval
+    (target_tpl || @trans_num_tpl)[okey] = tval
   end
 
   def self.translate_str(raw, ctx = 'rgss')
@@ -1578,12 +1579,57 @@ module OkmRgss
         'hooksInstalled' => @trans_hooked
       }})
     when 'translation.setEntries'
+      tx_id = p['txId'].is_a?(String) ? p['txId'] : ''
+      if p['abort']
+        if @trans_staged && (tx_id.empty? || @trans_staged['tx_id'].empty? || @trans_staged['tx_id'] == tx_id)
+          @trans_staged = nil
+        end
+        return to_json({{ 'ok' => true, 'aborted' => true, 'dictSize' => @trans_dict.length }})
+      end
+      incoming = p['entries'].is_a?(Hash) ? p['entries'] : {{}}
+      if p['staged'] || p['commit']
+        if p['replace'] || @trans_staged.nil?
+          @trans_staged = {{
+            'tx_id' => tx_id,
+            'dict' => {{}},
+            'num_tpl' => {{}},
+            'outputs' => {{}}
+          }}
+        elsif !tx_id.empty? && !@trans_staged['tx_id'].empty? && @trans_staged['tx_id'] != tx_id
+          raise 'translation.setEntries staged txId mismatch'
+        end
+        st_added = 0
+        incoming.each do |tk, tv|
+          if tk.is_a?(String) && tv.is_a?(String) && !tv.empty?
+            uk = utf8_str(tk).gsub("\r\n", "\n").gsub("\r", "\n")
+            uv = utf8_str(tv).gsub("\r\n", "\n").gsub("\r", "\n")
+            next if single_junk_char?(uk)
+            @trans_staged['dict'][uk] = uv
+            register_num_template(uk, uv, @trans_staged['num_tpl'])
+            @trans_staged['outputs'][uv] = true
+            st_added += 1
+          end
+        end
+        if p['commit']
+          @trans_dict = @trans_staged['dict']
+          @trans_num_tpl = @trans_staged['num_tpl']
+          @trans_outputs = @trans_staged['outputs']
+          @trans_staged = nil
+          if @trans_enabled
+            install_translation_hooks
+            sync_window_title
+            refresh_open_windows
+          end
+          return to_json({{ 'ok' => true, 'added' => st_added, 'committed' => true, 'dictSize' => @trans_dict.length }})
+        end
+        return to_json({{ 'ok' => true, 'added' => st_added, 'staged' => true, 'stagedSize' => @trans_staged['dict'].length, 'dictSize' => @trans_dict.length }})
+      end
       if p['replace']
+        @trans_staged = nil
         @trans_dict.clear
         @trans_num_tpl.clear
         @trans_outputs.clear
       end
-      incoming = p['entries'].is_a?(Hash) ? p['entries'] : {{}}
       t_added = 0
       incoming.each do |tk, tv|
         if tk.is_a?(String) && tv.is_a?(String) && !tv.empty?

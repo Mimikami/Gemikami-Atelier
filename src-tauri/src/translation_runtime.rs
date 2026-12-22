@@ -112,6 +112,7 @@ pub struct TranslationRuntime {
     next_entry_revision: AtomicU64,
     batch_jobs: Arc<AsyncMutex<HashMap<String, BatchJobHandle>>>,
     realtime_sessions: Arc<AsyncMutex<HashMap<String, RealtimeSessionHandle>>>,
+    session_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     external_glossary: Arc<Mutex<HashMap<String, String>>>,
     project_generations: Arc<Mutex<HashMap<String, u64>>>,
     entry_revisions: Arc<Mutex<HashMap<(String, String), u64>>>,
@@ -152,6 +153,7 @@ impl TranslationRuntime {
             next_entry_revision: AtomicU64::new(1),
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
             realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            session_locks: Arc::new(AsyncMutex::new(HashMap::new())),
             external_glossary: Arc::new(Mutex::new(HashMap::new())),
             project_generations: Arc::new(Mutex::new(HashMap::new())),
             entry_revisions: Arc::new(Mutex::new(HashMap::new())),
@@ -893,6 +895,18 @@ impl TranslationRuntime {
                             .collect()
                     };
                     for sid in bound_sids {
+                        let sess_lock = runtime.session_lock(&sid).await;
+                        let _sess_guard = sess_lock.lock().await;
+                        let still_bound = {
+                            let rs = runtime.realtime_sessions.lock().await;
+                            rs.get(&sid).is_some_and(|h| {
+                                h.status.project_id == project_id
+                                    && h.status.mode != RealtimeMode::Off
+                            })
+                        };
+                        if !still_bound {
+                            continue;
+                        }
                         let _ = sessions
                             .call(
                                 &sid,
@@ -953,11 +967,27 @@ impl TranslationRuntime {
         Ok(initial_status)
     }
 
+    async fn session_lock(&self, session_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut guard = self.session_locks.lock().await;
+        Arc::clone(
+            guard
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    async fn is_realtime_run_active(&self, session_id: &str, run_id: u64) -> bool {
+        let guard = self.realtime_sessions.lock().await;
+        guard.get(session_id).is_some_and(|h| h.run_id == run_id)
+    }
+
     async fn push_dictionary_to_session(
         sessions: &SessionManager,
         session_id: &str,
         dict: &HashMap<String, String>,
     ) -> Result<usize, String> {
+        static NEXT_DICT_TX_ID: AtomicU64 = AtomicU64::new(1);
+
         let total = dict.len();
         if total == 0 {
             sessions
@@ -973,9 +1003,10 @@ impl TranslationRuntime {
         }
 
         let pairs: Vec<(&String, &String)> = dict.iter().collect();
-        for (chunk_idx, chunk) in pairs.chunks(500).enumerate() {
+        let chunks: Vec<&[(&String, &String)]> = pairs.chunks(500).collect();
+        if chunks.len() == 1 {
             let mut map = Map::new();
-            for (k, v) in chunk {
+            for (k, v) in chunks[0] {
                 map.insert((*k).clone(), Value::String((*v).clone()));
             }
             sessions
@@ -984,17 +1015,59 @@ impl TranslationRuntime {
                     "translation.setEntries",
                     json!({
                         "entries": Value::Object(map),
-                        "replace": chunk_idx == 0
+                        "replace": true
                     }),
                     Duration::from_secs(10),
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+            return Ok(total);
+        }
+
+        let tx_id = format!(
+            "dict-tx-{}",
+            NEXT_DICT_TX_ID.fetch_add(1, Ordering::Relaxed)
+        );
+        let last_idx = chunks.len() - 1;
+        for (chunk_idx, chunk) in chunks.into_iter().enumerate() {
+            let mut map = Map::new();
+            for (k, v) in chunk {
+                map.insert((*k).clone(), Value::String((*v).clone()));
+            }
+            if let Err(e) = sessions
+                .call(
+                    session_id,
+                    "translation.setEntries",
+                    json!({
+                        "entries": Value::Object(map),
+                        "replace": chunk_idx == 0,
+                        "staged": true,
+                        "commit": chunk_idx == last_idx,
+                        "txId": tx_id,
+                    }),
+                    Duration::from_secs(10),
+                )
+                .await
+            {
+                let _ = sessions
+                    .call(
+                        session_id,
+                        "translation.setEntries",
+                        json!({
+                            "entries": {},
+                            "abort": true,
+                            "txId": tx_id,
+                        }),
+                        Duration::from_secs(2),
+                    )
+                    .await;
+                return Err(e.to_string());
+            }
         }
         Ok(total)
     }
 
-    pub async fn sync_session_dict(
+    async fn sync_session_dict_unlocked(
         &self,
         sessions: &SessionManager,
         session_id: &str,
@@ -1008,12 +1081,28 @@ impl TranslationRuntime {
         Self::push_dictionary_to_session(sessions, session_id, &dict).await
     }
 
+    pub async fn sync_session_dict(
+        &self,
+        sessions: &SessionManager,
+        session_id: &str,
+        project_id: &str,
+        title: &str,
+        extra_glossary_path: Option<&str>,
+    ) -> Result<usize, String> {
+        let sess_lock = self.session_lock(session_id).await;
+        let _sess_guard = sess_lock.lock().await;
+        self.sync_session_dict_unlocked(sessions, session_id, project_id, title, extra_glossary_path)
+            .await
+    }
+
     pub async fn get_realtime_status(&self, session_id: &str) -> Option<RealtimeTranslationStatus> {
         let guard = self.realtime_sessions.lock().await;
         guard.get(session_id).map(|h| h.status.clone())
     }
 
     pub async fn stop_session(&self, session_id: &str) {
+        let sess_lock = self.session_lock(session_id).await;
+        let _sess_guard = sess_lock.lock().await;
         let removed = self.realtime_sessions.lock().await.remove(session_id);
         if let Some(h) = removed {
             h.cancel.store(true, Ordering::Relaxed);
@@ -1034,6 +1123,21 @@ impl TranslationRuntime {
         let provider_id = provider_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+
+        let bound_provider_name: Option<String> = if mode == RealtimeMode::LocalPlusAi {
+            let (resolved_cfg, _, _, _, _) =
+                self.resolve_provider_and_key(provider_id.as_deref())?;
+            if provider_id.is_some() {
+                Some(resolved_cfg.name)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let sess_lock = self.session_lock(&session_id).await;
+        let _sess_guard = sess_lock.lock().await;
 
         if mode == RealtimeMode::Off {
             let off_res = sessions
@@ -1075,20 +1179,8 @@ impl TranslationRuntime {
             return Ok(st);
         }
 
-        let bound_provider_name: Option<String> = if mode == RealtimeMode::LocalPlusAi {
-            let (resolved_cfg, _, _, _, _) =
-                self.resolve_provider_and_key(provider_id.as_deref())?;
-            if provider_id.is_some() {
-                Some(resolved_cfg.name)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         let dict_size = self
-            .sync_session_dict(
+            .sync_session_dict_unlocked(
                 &sessions,
                 &session_id,
                 &project_id,
@@ -1136,6 +1228,7 @@ impl TranslationRuntime {
                 prev.cancel.store(true, Ordering::Relaxed);
             }
         }
+        drop(_sess_guard);
         let _ = app_handle.emit("okm:realtime-translation", initial_status.clone());
 
         let runtime = Arc::clone(self);
@@ -1291,6 +1384,16 @@ impl TranslationRuntime {
                             }
                             match res {
                                 Ok(out) => {
+                                    let sess_lock = runtime.session_lock(&session_id).await;
+                                    let _sess_guard = sess_lock.lock().await;
+                                    if cancel_flag.load(Ordering::Relaxed)
+                                        || !runtime.is_realtime_run_active(&session_id, run_id).await
+                                    {
+                                        for (orig, _) in &batch_pairs {
+                                            in_flight.remove(orig);
+                                        }
+                                        break;
+                                    }
                                     let mut delta = Map::new();
                                     {
                                         let _io = runtime.project_io_lock.lock().await;
@@ -1517,6 +1620,13 @@ impl TranslationRuntime {
 
                         let mut capture_save_err: Option<String> = None;
                         if !newly_captured.is_empty() {
+                            let sess_lock = runtime.session_lock(&session_id).await;
+                            let _sess_guard = sess_lock.lock().await;
+                            if cancel_flag.load(Ordering::Relaxed)
+                                || !runtime.is_realtime_run_active(&session_id, run_id).await
+                            {
+                                break;
+                            }
                             let mut instant_hits = Map::new();
                             {
                                 let _io = runtime.project_io_lock.lock().await;
@@ -2410,6 +2520,7 @@ mod tests {
             next_entry_revision: AtomicU64::new(1),
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
             realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            session_locks: Arc::new(AsyncMutex::new(HashMap::new())),
             external_glossary: Arc::new(Mutex::new(HashMap::new())),
             project_generations: Arc::new(Mutex::new(HashMap::new())),
             entry_revisions: Arc::new(Mutex::new(HashMap::new())),
@@ -3229,5 +3340,125 @@ mod tests {
         let after = load_or_create_project_in(&base, pid, "Inherit").unwrap();
         assert_eq!(after.entries[0].translated, "");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn recheck_dictionary_failure_preserves_previous_entries() {
+        let sessions = SessionManager::new();
+        let (send, mut recv) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let (reply, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let sid = sessions.register_channels("fixture", send, rx).await;
+        let target: HashMap<String, String> = (0..501)
+            .map(|i| (format!("key{i}"), format!("text{i}")))
+            .collect();
+        let mut active = Map::from_iter([("old".to_string(), json!("previous"))]);
+        let mut staged: Option<(String, Map<String, Value>)> = None;
+        let sync = TranslationRuntime::push_dictionary_to_session(&sessions, &sid, &target);
+        tokio::pin!(sync);
+        let mut chunks = 0;
+        let mut saw_abort = false;
+        let result = loop {
+            tokio::select! {
+                result = &mut sync => break result,
+                Some(raw) = recv.recv() => {
+                    let req: Value = serde_json::from_slice(&raw).unwrap();
+                    assert_eq!(req["method"], "translation.setEntries");
+                    let params = &req["params"];
+                    let resp = if params["abort"] == true {
+                        saw_abort = true;
+                        staged = None;
+                        json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"aborted":true,"dictSize":active.len()}})
+                    } else {
+                        chunks += 1;
+                        if chunks == 2 {
+                            json!({"jsonrpc":"2.0","id":req["id"],
+                                "error":{"code":-32603,"message":"fixture: second chunk failed"}})
+                        } else if params["staged"] == true || params["commit"] == true {
+                            let tx_id = params["txId"].as_str().unwrap_or("").to_string();
+                            if params["replace"] == true || staged.is_none() {
+                                staged = Some((tx_id, Map::new()));
+                            }
+                            if let Some((_, ref mut buf)) = staged {
+                                buf.extend(params["entries"].as_object().unwrap().clone());
+                            }
+                            if params["commit"] == true {
+                                active = staged.take().unwrap().1;
+                            }
+                            json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"dictSize":active.len()}})
+                        } else {
+                            if params["replace"] == true {
+                                active.clear();
+                            }
+                            active.extend(params["entries"].as_object().unwrap().clone());
+                            json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"dictSize":active.len()}})
+                        }
+                    };
+                    reply.send(serde_json::to_vec(&resp).unwrap()).await.unwrap();
+                }
+            }
+        };
+        assert!(result.unwrap_err().contains("second chunk failed"));
+        assert!(saw_abort, "expected best-effort abort after chunk failure");
+        assert!(staged.is_none());
+        assert_eq!((active.contains_key("old"), active.len()), (true, 1));
+    }
+
+    #[tokio::test]
+    async fn push_dictionary_multi_batch_commits_atomically_on_final_chunk() {
+        let sessions = SessionManager::new();
+        let (send, mut recv) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let (reply, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let sid = sessions.register_channels("fixture", send, rx).await;
+        let target: HashMap<String, String> = (0..501)
+            .map(|i| (format!("key{i}"), format!("text{i}")))
+            .collect();
+        let mut active = Map::from_iter([("old".to_string(), json!("previous"))]);
+        let mut staged: Option<(String, Map<String, Value>)> = None;
+        let sync = TranslationRuntime::push_dictionary_to_session(&sessions, &sid, &target);
+        tokio::pin!(sync);
+        let mut saw_mid_active_preserved = false;
+        let result = loop {
+            tokio::select! {
+                result = &mut sync => break result,
+                Some(raw) = recv.recv() => {
+                    let req: Value = serde_json::from_slice(&raw).unwrap();
+                    assert_eq!(req["method"], "translation.setEntries");
+                    let params = &req["params"];
+                    let tx_id = params["txId"].as_str().unwrap_or("").to_string();
+                    assert!(!tx_id.is_empty());
+                    if params["replace"] == true || staged.is_none() {
+                        staged = Some((tx_id.clone(), Map::new()));
+                    } else {
+                        assert_eq!(staged.as_ref().unwrap().0, tx_id);
+                    }
+                    staged.as_mut().unwrap().1.extend(params["entries"].as_object().unwrap().clone());
+                    if params["commit"] == true {
+                        active = staged.take().unwrap().1;
+                    } else {
+                        assert_eq!((active.contains_key("old"), active.len()), (true, 1));
+                        saw_mid_active_preserved = true;
+                    }
+                    let resp = json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"dictSize":active.len()}});
+                    reply.send(serde_json::to_vec(&resp).unwrap()).await.unwrap();
+                }
+            }
+        };
+        assert_eq!(result.unwrap(), 501);
+        assert!(saw_mid_active_preserved);
+        assert!(!active.contains_key("old"));
+        assert_eq!(active.len(), 501);
+    }
+
+    #[tokio::test]
+    async fn session_locks_serialize_same_session_without_blocking_other_sessions() {
+        let rt = TranslationRuntime::new();
+        let lock_a1 = rt.session_lock("sess-a").await;
+        let lock_a2 = rt.session_lock("sess-a").await;
+        let lock_b = rt.session_lock("sess-b").await;
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        assert!(!Arc::ptr_eq(&lock_a1, &lock_b));
+        let _guard_a = lock_a1.lock().await;
+        assert!(lock_a2.try_lock().is_err(), "same session must serialize");
+        assert!(lock_b.try_lock().is_ok(), "different session must not block");
     }
 }
