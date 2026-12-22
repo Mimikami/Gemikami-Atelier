@@ -136,15 +136,13 @@ const themeOptions: { id: ThemeMode; labelKey: string; icon: unknown }[] = [
         <div class="flex items-center gap-2">
           <span
             class="h-2 w-2 rounded-full"
-            :class="store.readySessions.length > 0 || store.selftestResult?.ok ? 'bg-emerald-400' : 'bg-slate-500'"
+            :class="store.readySessions.length > 0 ? 'bg-emerald-400' : 'bg-slate-500'"
           />
           <span>
             {{
               store.readySessions.length > 0
-                ? `${t("app.ipcReady")} (${store.readySessions.length})`
-                : store.selftestResult?.ok
-                  ? t("app.ipcReady")
-                  : t("app.ipcIdle")
+                ? t("app.gameConnected", { count: store.readySessions.length })
+                : t("app.gameIdle")
             }}
           </span>
         </div>

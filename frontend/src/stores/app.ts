@@ -30,7 +30,6 @@ import {
   reloadCorruptedConfig,
   removeGameFromLibrary,
   renameGameInLibrary,
-  runIpcSelftest,
   startDemoSession,
   startLanWebUi,
   stopLanWebUi,
@@ -59,7 +58,6 @@ import {
   type ProcessInfo,
   type PromptPreset,
   type RealtimeTranslationStatus,
-  type SelftestReport,
   type SessionSummary,
   type StagedUpdateInfo,
   type TranslationProjectSummary,
@@ -153,10 +151,6 @@ export const useAppStore = defineStore("app", () => {
   const launchLogs = ref<LaunchLogEntry[]>([]);
   const launching = ref(false);
   const launchError = ref<string | null>(null);
-
-  const selftestLoading = ref(false);
-  const selftestResult = ref<SelftestReport | null>(null);
-  const selftestError = ref<string | null>(null);
 
   const updateSettings = ref<UpdateSettings>({
     autoCheckOnStartup: true,
@@ -693,19 +687,6 @@ export const useAppStore = defineStore("app", () => {
     glossaryMap.value = dict;
   }
 
-  async function triggerSelftest() {
-    selftestLoading.value = true;
-    selftestError.value = null;
-    try {
-      selftestResult.value = await runIpcSelftest();
-    } catch (err) {
-      selftestResult.value = null;
-      selftestError.value = err instanceof Error ? err.message : String(err);
-    } finally {
-      selftestLoading.value = false;
-    }
-  }
-
   function resolveSessionGame(sessionId: string): { gameId: string; gameTitle: string; gameDir: string | null } {
     const sess = sessions.value.find((s) => s.sessionId === sessionId);
     if (sess?.meta?.gameId) {
@@ -870,9 +851,6 @@ export const useAppStore = defineStore("app", () => {
     launchLogs,
     launching,
     launchError,
-    selftestLoading,
-    selftestResult,
-    selftestError,
     updateSettings,
     updateCheck,
     updateChecking,
@@ -925,6 +903,5 @@ export const useAppStore = defineStore("app", () => {
     formatWithGlossary,
     loadGlossaryFromFile,
     loadGlossaryFromText,
-    triggerSelftest,
   };
 });

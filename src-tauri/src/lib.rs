@@ -11,10 +11,7 @@ use okm_core::detector::detect_game as core_detect_game;
 use okm_core::glossary::{GlossaryPreview, GlossaryStore};
 use okm_core::lan_webui::{LanWebUiServer, LanWebUiStatus};
 use okm_core::library::{default_library_path, GameConfig, GameEntry, LibraryStore};
-use okm_core::session::{
-    run_ipc_selftest as core_run_ipc_selftest, SelftestReport, SessionEvent, SessionManager,
-    SessionMeta, SessionSummary,
-};
+use okm_core::session::{SessionEvent, SessionManager, SessionMeta, SessionSummary};
 use okm_core::ws_bridge::WsBridgeServer;
 use okm_core::wolf_signatures::{load_wolf_signatures, WolfSignatureFile};
 use okm_injector::{inspect_proxy, list_running_processes, uninstall_proxy};
@@ -216,11 +213,6 @@ fn get_app_info() -> AppInfo {
 #[tauri::command]
 fn list_engines() -> Vec<EngineMetadata> {
     all_engines()
-}
-
-#[tauri::command]
-async fn run_ipc_selftest() -> Result<SelftestReport, String> {
-    core_run_ipc_selftest().await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1869,7 +1861,6 @@ pub fn run() {
             reload_corrupted_config,
             backup_and_reset_corrupted_config,
             list_engines,
-            run_ipc_selftest,
             detect_game,
             pick_game_exe,
             list_library,

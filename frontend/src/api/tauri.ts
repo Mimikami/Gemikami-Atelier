@@ -15,15 +15,6 @@ export interface EngineMetadata {
   hookLang: string;
 }
 
-export interface SelftestReport {
-  ok: boolean;
-  pipeName: string;
-  bootConfigVerified: boolean;
-  engineId: string;
-  capabilities: string[];
-  rttMs: number;
-}
-
 export type LaunchMode = "oep" | "proxy" | "pid" | "wait_external";
 export type GlossaryDisplayMode = "original" | "translated" | "bilingual";
 export type LocaleMode = "auto" | "force_ja" | "off";
@@ -278,11 +269,6 @@ export async function listEngines(): Promise<EngineMetadata[]> {
     ];
   }
   return invoke<EngineMetadata[]>("list_engines");
-}
-
-export async function runIpcSelftest(): Promise<SelftestReport> {
-  if (!isTauriEnv()) throw new Error("Named Pipe IPC selftest requires Tauri desktop host.");
-  return invoke<SelftestReport>("run_ipc_selftest");
 }
 
 export async function listLibrary(): Promise<GameEntry[]> {

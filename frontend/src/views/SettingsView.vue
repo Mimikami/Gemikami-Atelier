@@ -2,10 +2,8 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import {
-  Activity,
   AlertTriangle,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -223,70 +221,6 @@ async function handleCopyRepo() {
             <p class="mt-0.5 text-xs text-slate-400">{{ t(card.descKey) }}</p>
           </div>
         </button>
-      </div>
-    </div>
-
-    <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-      <div class="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h2 class="flex items-center gap-2 text-base font-semibold text-white">
-            <Activity class="h-4 w-4 text-indigo-400" />
-            {{ t("settings.selftestTitle") }}
-          </h2>
-          <p class="mt-1 text-sm text-slate-400">{{ t("settings.selftestDesc") }}</p>
-        </div>
-
-        <button
-          type="button"
-          :disabled="store.selftestLoading"
-          class="shrink-0 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50"
-          @click="store.triggerSelftest()"
-        >
-          {{ store.selftestLoading ? t("settings.running") : t("settings.runSelftest") }}
-        </button>
-      </div>
-
-      <div
-        v-if="store.selftestResult"
-        class="mt-5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 p-4 text-sm"
-      >
-        <div class="flex items-center gap-2 font-semibold text-emerald-300">
-          <CheckCircle2 class="h-4 w-4" />
-          {{ t("settings.pass") }}
-        </div>
-        <dl class="mt-3 grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
-          <div>
-            <dt class="text-slate-400">{{ t("settings.pipeName") }}</dt>
-            <dd class="font-mono text-slate-200">{{ store.selftestResult.pipeName }}</dd>
-          </div>
-          <div>
-            <dt class="text-slate-400">{{ t("settings.bootConfig") }}</dt>
-            <dd class="font-mono text-slate-200">{{ store.selftestResult.bootConfigVerified }}</dd>
-          </div>
-          <div>
-            <dt class="text-slate-400">{{ t("settings.engineId") }}</dt>
-            <dd class="font-mono text-slate-200">{{ store.selftestResult.engineId }}</dd>
-          </div>
-          <div>
-            <dt class="text-slate-400">{{ t("settings.rtt") }}</dt>
-            <dd class="font-mono text-slate-200">{{ store.selftestResult.rttMs.toFixed(3) }} ms</dd>
-          </div>
-          <div class="sm:col-span-2">
-            <dt class="text-slate-400">{{ t("settings.capabilities") }}</dt>
-            <dd class="font-mono text-slate-200">{{ store.selftestResult.capabilities.join(", ") }}</dd>
-          </div>
-        </dl>
-      </div>
-
-      <div
-        v-if="store.selftestError"
-        class="mt-5 rounded-lg border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200"
-      >
-        <div class="flex items-center gap-2 font-semibold">
-          <XCircle class="h-4 w-4 text-rose-400" />
-          {{ t("settings.fail") }}
-        </div>
-        <p class="mt-1 font-mono text-xs">{{ store.selftestError }}</p>
       </div>
     </div>
 
