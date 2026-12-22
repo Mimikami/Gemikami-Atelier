@@ -1499,3 +1499,162 @@ fn batch_preserves_selected_archive_reverse_order_delete_source_and_volumes() {
     assert!(keys.contains(&super::pipeline::norm_file_key(&ren1)));
     assert!(keys.contains(&super::pipeline::norm_file_key(&ren2)));
 }
+
+#[test]
+fn followup_relocation_reserves_other_incoming_volume_names() {
+    use super::pipeline::{commit_staged_files, norm_file_key};
+    use std::collections::HashSet;
+    let td = TempDir::new("reserved_sibling");
+    let out = td.path().join("out");
+    let stage = td.path().join("stage");
+    fs::create_dir_all(&out).unwrap();
+    fs::create_dir_all(&stage).unwrap();
+    let active = out.join("part.part1.rar");
+    fs::write(&active, b"active").unwrap();
+    let protected = HashSet::from([norm_file_key(&active)]);
+    for (name, data) in [
+        ("part.part1.rar", "a1"),
+        ("part.part2.rar", "a2"),
+        ("part_2.part1.rar", "b1"),
+        ("part_2.part2.rar", "b2"),
+    ] {
+        fs::write(stage.join(name), data).unwrap();
+    }
+    let stats = commit_staged_files(
+        &stage,
+        &out,
+        ConflictPolicy::Overwrite,
+        1024,
+        &protected,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let mut values: Vec<_> = fs::read_dir(&out)
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .collect();
+    values.sort();
+    assert_eq!(
+        values,
+        ["a1", "a2", "active", "b1", "b2"],
+        "reported {} writes",
+        stats.files_committed
+    );
+    assert_eq!(stats.files_committed, 4);
+    assert_eq!(fs::read_to_string(out.join("part_2.part1.rar")).unwrap(), "b1");
+    assert_eq!(fs::read_to_string(out.join("part_2.part2.rar")).unwrap(), "b2");
+    assert_eq!(fs::read_to_string(out.join("part_3.part1.rar")).unwrap(), "a1");
+    assert_eq!(fs::read_to_string(out.join("part_3.part2.rar")).unwrap(), "a2");
+}
+
+#[test]
+fn relocation_reserves_normal_files_zipold_and_errors_on_suffix_exhaustion() {
+    use super::pipeline::{
+        commit_staged_files, compute_volume_group_relocations_with_limit, norm_file_key,
+        unique_file_path_not_in_with_limit,
+    };
+    use std::collections::HashSet;
+
+    // 1) Normal files: protected foo.txt + incoming foo.txt and foo_2.txt -> both survive
+    let td = TempDir::new("reserved_normal");
+    let out = td.path().join("out");
+    let stage = td.path().join("stage");
+    fs::create_dir_all(&out).unwrap();
+    fs::create_dir_all(&stage).unwrap();
+    fs::write(out.join("foo.txt"), b"active").unwrap();
+    fs::write(stage.join("foo.txt"), b"incoming-1").unwrap();
+    fs::write(stage.join("foo_2.txt"), b"incoming-2").unwrap();
+    let prot = HashSet::from([norm_file_key(&out.join("foo.txt"))]);
+    let stats = commit_staged_files(
+        &stage,
+        &out,
+        ConflictPolicy::Overwrite,
+        1024,
+        &prot,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(stats.files_committed, 2);
+    assert_eq!(fs::read(out.join("foo.txt")).unwrap(), b"active");
+    assert_eq!(fs::read(out.join("foo_2.txt")).unwrap(), b"incoming-2");
+    assert_eq!(fs::read(out.join("foo_3.txt")).unwrap(), b"incoming-1");
+
+    // 2) Rename policy with preexisting unprotected file + incoming _2 sibling
+    let out_r = td.path().join("out_rename");
+    let stg_r = td.path().join("stg_rename");
+    fs::create_dir_all(&out_r).unwrap();
+    fs::create_dir_all(&stg_r).unwrap();
+    fs::write(out_r.join("doc.txt"), b"existing").unwrap();
+    fs::write(stg_r.join("doc.txt"), b"new-a").unwrap();
+    fs::write(stg_r.join("doc_2.txt"), b"new-b").unwrap();
+    let stats_r = commit_staged_files(
+        &stg_r,
+        &out_r,
+        ConflictPolicy::Rename,
+        1024,
+        &HashSet::new(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(stats_r.files_committed, 2);
+    assert_eq!(fs::read(out_r.join("doc.txt")).unwrap(), b"existing");
+    assert_eq!(fs::read(out_r.join("doc_2.txt")).unwrap(), b"new-b");
+    assert_eq!(fs::read(out_r.join("doc_3.txt")).unwrap(), b"new-a");
+
+    // 3) ZipOld group colliding with an incoming normal file pack_2.zip
+    let out_z = td.path().join("out_zipold_mix");
+    let stg_z = td.path().join("stg_zipold_mix");
+    fs::create_dir_all(&out_z).unwrap();
+    fs::create_dir_all(&stg_z).unwrap();
+    fs::write(out_z.join("pack.zip"), b"active-pack").unwrap();
+    fs::write(stg_z.join("pack.zip"), b"vol-head").unwrap();
+    fs::write(stg_z.join("pack.z01"), b"vol-1").unwrap();
+    fs::write(stg_z.join("pack_2.zip"), b"other-zip").unwrap();
+    let prot_z = HashSet::from([norm_file_key(&out_z.join("pack.zip"))]);
+    let stats_z = commit_staged_files(
+        &stg_z,
+        &out_z,
+        ConflictPolicy::Overwrite,
+        1024,
+        &prot_z,
+        &mut Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(stats_z.files_committed, 3);
+    assert_eq!(fs::read(out_z.join("pack.zip")).unwrap(), b"active-pack");
+    assert_eq!(fs::read(out_z.join("pack_2.zip")).unwrap(), b"other-zip");
+    assert_eq!(fs::read(out_z.join("pack_3.zip")).unwrap(), b"vol-head");
+    assert_eq!(fs::read(out_z.join("pack_3.z01")).unwrap(), b"vol-1");
+
+    // 4) Exhausting suffix candidates returns Err instead of silently falling back to colliding target
+    let mut reserved_exhaust = HashSet::from([
+        norm_file_key(&out.join("foo.txt")),
+        norm_file_key(&out.join("foo_2.txt")),
+    ]);
+    let err_single = unique_file_path_not_in_with_limit(
+        &out.join("foo.txt"),
+        &prot,
+        &mut reserved_exhaust,
+        2,
+    );
+    assert!(err_single.is_err(), "exhausted single-file suffix must return Err");
+
+    let dir_files = vec![
+        (td.path().join("s1"), out.join("part.part1.rar")),
+        (td.path().join("s2"), out.join("part.part2.rar")),
+    ];
+    let prot_vol = HashSet::from([norm_file_key(&out.join("part.part1.rar"))]);
+    let mut reserved_vol = HashSet::from([
+        norm_file_key(&out.join("part.part1.rar")),
+        norm_file_key(&out.join("part.part2.rar")),
+        norm_file_key(&out.join("part_2.part1.rar")),
+    ]);
+    let err_vol = compute_volume_group_relocations_with_limit(
+        &dir_files,
+        ConflictPolicy::Overwrite,
+        &prot_vol,
+        &mut reserved_vol,
+        2,
+    );
+    assert!(err_vol.is_err(), "exhausted volume-group suffix must return Err");
+}

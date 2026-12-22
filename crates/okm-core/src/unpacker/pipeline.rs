@@ -25,7 +25,7 @@ use crate::unpacker::zip_fast::{
 use crate::CoreError;
 use okm_protocol::{EngineId, PeArch};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -249,28 +249,50 @@ fn split_relocation_stem_and_suffix(name: &str) -> (String, String) {
     }
 }
 
-fn unique_file_path_not_in(target: &Path, protected_paths: &HashSet<String>) -> PathBuf {
+const MAX_RELOCATION_SUFFIX: u32 = 99_999;
+
+pub(super) fn unique_file_path_not_in_with_limit(
+    target: &Path,
+    protected_paths: &HashSet<String>,
+    reserved_keys: &mut HashSet<String>,
+    max_n: u32,
+) -> Result<PathBuf, CoreError> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let file_name = target
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file");
     let (base, suffix) = split_relocation_stem_and_suffix(file_name);
-    for n in 2..100_000u32 {
+    for n in 2..=max_n {
         let candidate = parent.join(format!("{base}_{n}{suffix}"));
-        if !candidate.exists() && !protected_paths.contains(&norm_file_key(&candidate)) {
-            return candidate;
+        let ck = norm_file_key(&candidate);
+        if !candidate.exists() && !protected_paths.contains(&ck) && !reserved_keys.contains(&ck) {
+            reserved_keys.insert(ck);
+            return Ok(candidate);
         }
     }
-    target.to_path_buf()
+    Err(CoreError::InvalidConfig(format!(
+        "无法为冲突输出文件分配唯一目标文件名：{}",
+        target.display()
+    )))
 }
 
-fn compute_volume_group_relocations(
+fn unique_file_path_not_in(
+    target: &Path,
+    protected_paths: &HashSet<String>,
+    reserved_keys: &mut HashSet<String>,
+) -> Result<PathBuf, CoreError> {
+    unique_file_path_not_in_with_limit(target, protected_paths, reserved_keys, MAX_RELOCATION_SUFFIX)
+}
+
+pub(super) fn compute_volume_group_relocations_with_limit(
     dir_files: &[(PathBuf, PathBuf)],
     policy: ConflictPolicy,
     protected_paths: &HashSet<String>,
-) -> HashMap<usize, (PathBuf, bool)> {
-    let mut groups: HashMap<(VolumeFamily, String), Vec<usize>> = HashMap::new();
+    reserved_keys: &mut HashSet<String>,
+    max_n: u32,
+) -> Result<HashMap<usize, (PathBuf, bool)>, CoreError> {
+    let mut groups: BTreeMap<(VolumeFamily, String), Vec<usize>> = BTreeMap::new();
     for (idx, (_, dst_path)) in dir_files.iter().enumerate() {
         if let Some(pv) = parse_volume_name(dst_path) {
             groups
@@ -280,7 +302,7 @@ fn compute_volume_group_relocations(
         }
     }
     if groups.is_empty() {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     // Attach `.rar` / `.zip` head volumes to matching RarOld / ZipOld sibling groups in the same directory.
     for (idx, (_, dst_path)) in dir_files.iter().enumerate() {
@@ -303,8 +325,7 @@ fn compute_volume_group_relocations(
     }
 
     let mut overrides: HashMap<usize, (PathBuf, bool)> = HashMap::new();
-    let mut reserved_keys: HashSet<String> = HashSet::new();
-    for members in groups.into_values() {
+    for ((_, stem_label), members) in groups {
         let any_protected = members
             .iter()
             .any(|&idx| protected_paths.contains(&norm_file_key(&dir_files[idx].1)));
@@ -313,9 +334,11 @@ fn compute_volume_group_relocations(
         if !any_protected && !any_rename_conflict {
             continue;
         }
-        let mut chosen_n: Option<u32> = None;
-        for n in 2..100_000u32 {
+        let mut chosen_candidates: Option<Vec<(usize, PathBuf, String)>> = None;
+        for n in 2..=max_n {
             let mut all_free = true;
+            let mut group_keys: HashSet<String> = HashSet::with_capacity(members.len());
+            let mut candidates: Vec<(usize, PathBuf, String)> = Vec::with_capacity(members.len());
             for &idx in &members {
                 let dst = &dir_files[idx].1;
                 let parent = dst.parent().unwrap_or_else(|| Path::new("."));
@@ -323,29 +346,47 @@ fn compute_volume_group_relocations(
                 let (base, suffix) = split_relocation_stem_and_suffix(fname);
                 let cand = parent.join(format!("{base}_{n}{suffix}"));
                 let ck = norm_file_key(&cand);
-                if cand.exists() || protected_paths.contains(&ck) || reserved_keys.contains(&ck) {
+                if cand.exists()
+                    || protected_paths.contains(&ck)
+                    || reserved_keys.contains(&ck)
+                    || !group_keys.insert(ck.clone())
+                {
                     all_free = false;
                     break;
                 }
+                candidates.push((idx, cand, ck));
             }
             if all_free {
-                chosen_n = Some(n);
+                chosen_candidates = Some(candidates);
                 break;
             }
         }
-        if let Some(n) = chosen_n {
-            for &idx in &members {
-                let dst = &dir_files[idx].1;
-                let parent = dst.parent().unwrap_or_else(|| Path::new("."));
-                let fname = dst.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-                let (base, suffix) = split_relocation_stem_and_suffix(fname);
-                let cand = parent.join(format!("{base}_{n}{suffix}"));
-                reserved_keys.insert(norm_file_key(&cand));
-                overrides.insert(idx, (cand, any_protected));
-            }
+        let Some(candidates) = chosen_candidates else {
+            return Err(CoreError::InvalidConfig(format!(
+                "无法为冲突分卷组分配唯一目标文件名：{stem_label}"
+            )));
+        };
+        for (idx, cand, ck) in candidates {
+            reserved_keys.insert(ck);
+            overrides.insert(idx, (cand, any_protected));
         }
     }
-    overrides
+    Ok(overrides)
+}
+
+fn compute_volume_group_relocations(
+    dir_files: &[(PathBuf, PathBuf)],
+    policy: ConflictPolicy,
+    protected_paths: &HashSet<String>,
+    reserved_keys: &mut HashSet<String>,
+) -> Result<HashMap<usize, (PathBuf, bool)>, CoreError> {
+    compute_volume_group_relocations_with_limit(
+        dir_files,
+        policy,
+        protected_paths,
+        reserved_keys,
+        MAX_RELOCATION_SUFFIX,
+    )
 }
 
 fn clear_readonly(path: &Path) {
@@ -405,6 +446,14 @@ pub(super) fn commit_staged_files(
     };
     let mut total_bytes = 0u64;
     let safe_archive_size = archive_size.max(1);
+    let mut committed_by_key: BTreeMap<String, PathBuf> = BTreeMap::new();
+
+    struct PlannedCommit {
+        src_path: PathBuf,
+        dst_path: PathBuf,
+        overwrite_existing: bool,
+        log: Option<String>,
+    }
 
     while let Some(dir) = stack.pop() {
         let rd = match fs::read_dir(&dir) {
@@ -454,7 +503,7 @@ pub(super) fn commit_staged_files(
             }
 
             total_bytes = total_bytes.saturating_add(meta.len());
-            if stats.files_committed + dir_files.len() >= MAX_FILE_COUNT {
+            if stats.files_committed + committed_by_key.len() + dir_files.len() >= MAX_FILE_COUNT {
                 return Err(CoreError::InvalidConfig("解压文件数超过安全上限".into()));
             }
             if total_bytes > MAX_TOTAL_BYTES
@@ -477,27 +526,54 @@ pub(super) fn commit_staged_files(
             dir_files.push((src_path, dst_path));
         }
 
-        let vol_overrides = compute_volume_group_relocations(&dir_files, policy, protected_paths);
-        for (idx, (src_path, mut dst_path)) in dir_files.into_iter().enumerate() {
+        dir_files.sort_by(|a, b| {
+            norm_file_key(&a.1)
+                .cmp(&norm_file_key(&b.1))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut reserved_keys: HashSet<String> = dir_files
+            .iter()
+            .map(|(_, dst)| norm_file_key(dst))
+            .collect();
+        let vol_overrides =
+            compute_volume_group_relocations(&dir_files, policy, protected_paths, &mut reserved_keys)?;
+
+        let mut plan: Vec<PlannedCommit> = Vec::with_capacity(dir_files.len());
+        for (idx, (src_path, dst_path)) in dir_files.into_iter().enumerate() {
             if let Some((relocated, was_protected)) = vol_overrides.get(&idx) {
-                if *was_protected {
-                    logs.push(format!(
+                let log = if *was_protected {
+                    Some(format!(
                         "检测到与活动输入归档同名的分卷输出，已成组独立落盘保护：{} -> {}",
                         dst_path.display(),
                         relocated.display()
-                    ));
-                }
-                dst_path = relocated.clone();
+                    ))
+                } else {
+                    None
+                };
+                plan.push(PlannedCommit {
+                    src_path,
+                    dst_path: relocated.clone(),
+                    overwrite_existing: false,
+                    log,
+                });
             } else {
                 let dst_key = norm_file_key(&dst_path);
                 if protected_paths.contains(&dst_key) {
-                    let relocated = unique_file_path_not_in(&dst_path, protected_paths);
-                    logs.push(format!(
+                    let relocated =
+                        unique_file_path_not_in(&dst_path, protected_paths, &mut reserved_keys)?;
+                    let log = Some(format!(
                         "检测到与活动输入归档同名的输出，已独立落盘保护：{} -> {}",
                         dst_path.display(),
                         relocated.display()
                     ));
-                    dst_path = relocated;
+                    plan.push(PlannedCommit {
+                        src_path,
+                        dst_path: relocated,
+                        overwrite_existing: false,
+                        log,
+                    });
                 } else if dst_path.exists() {
                     match policy {
                         ConflictPolicy::Skip => {
@@ -505,25 +581,80 @@ pub(super) fn commit_staged_files(
                             continue;
                         }
                         ConflictPolicy::Rename => {
-                            dst_path = unique_file_path_not_in(&dst_path, protected_paths);
+                            let relocated = unique_file_path_not_in(
+                                &dst_path,
+                                protected_paths,
+                                &mut reserved_keys,
+                            )?;
+                            plan.push(PlannedCommit {
+                                src_path,
+                                dst_path: relocated,
+                                overwrite_existing: false,
+                                log: None,
+                            });
                         }
                         ConflictPolicy::Overwrite => {
-                            clear_readonly(&dst_path);
-                            let _ = fs::remove_file(&dst_path);
+                            plan.push(PlannedCommit {
+                                src_path,
+                                dst_path,
+                                overwrite_existing: true,
+                                log: None,
+                            });
                         }
                     }
+                } else {
+                    plan.push(PlannedCommit {
+                        src_path,
+                        dst_path,
+                        overwrite_existing: false,
+                        log: None,
+                    });
                 }
             }
+        }
 
-            if fs::rename(&src_path, &dst_path).is_err() {
-                fs::copy(&src_path, &dst_path)?;
-                let _ = fs::remove_file(&src_path);
+        // Verify per-directory plan targets are pairwise unique and disjoint from protected_paths before any write.
+        let mut planned_keys: HashSet<String> = HashSet::with_capacity(plan.len());
+        for item in &plan {
+            let key = norm_file_key(&item.dst_path);
+            if protected_paths.contains(&key) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "提交计划异常：目标路径命中受保护输入文件：{}",
+                    item.dst_path.display()
+                )));
             }
-            stats.files_committed += 1;
-            stats.committed_paths.push(dst_path);
+            if !planned_keys.insert(key) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "提交计划异常：同目录存在重复目标路径：{}",
+                    item.dst_path.display()
+                )));
+            }
+        }
+
+        for item in plan {
+            if let Some(msg) = item.log {
+                logs.push(msg);
+            }
+            if item.overwrite_existing && item.dst_path.exists() {
+                clear_readonly(&item.dst_path);
+                let _ = fs::remove_file(&item.dst_path);
+            }
+            if fs::rename(&item.src_path, &item.dst_path).is_err() {
+                fs::copy(&item.src_path, &item.dst_path)?;
+                let _ = fs::remove_file(&item.src_path);
+            }
+            if item.dst_path.is_file() {
+                committed_by_key.insert(norm_file_key(&item.dst_path), item.dst_path);
+            }
         }
     }
 
+    let surviving: Vec<PathBuf> = committed_by_key
+        .into_values()
+        .filter(|p| p.is_file())
+        .collect();
+    stats.files_committed = surviving.len();
+    stats.committed_paths = surviving;
     Ok(stats)
 }
 
