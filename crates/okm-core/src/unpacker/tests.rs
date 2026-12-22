@@ -1490,8 +1490,8 @@ fn batch_preserves_selected_archive_reverse_order_delete_source_and_volumes() {
     fs::write(&ren1, vec![1u8; 256]).unwrap();
     fs::write(&ren2, vec![2u8; 256]).unwrap();
     let keys = super::pipeline::collect_batch_protected_keys(
-        &[v1.clone()],
-        &[v1.clone()],
+        std::slice::from_ref(&v1),
+        std::slice::from_ref(&v1),
         &[vec![ren1.clone(), ren2.clone()]],
     );
     assert!(keys.contains(&super::pipeline::norm_file_key(&v1)));

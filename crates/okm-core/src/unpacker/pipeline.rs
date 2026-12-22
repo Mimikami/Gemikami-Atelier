@@ -1974,6 +1974,7 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_universal_with_protected<F>(
     src: &Path,
     req: &ExtractRequest,

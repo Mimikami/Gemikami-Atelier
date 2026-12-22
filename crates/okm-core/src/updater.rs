@@ -2501,7 +2501,7 @@ mod tests {
                     assert!(res.is_err(), "case={case} must reject with Err, got {res:?}");
                 }
                 "fallback_match_ver" | "valid_match_all" => {
-                    assert_eq!(res.unwrap(), true, "case={case} must confirm");
+                    assert!(res.unwrap(), "case={case} must confirm");
                 }
                 other => panic!("unexpected case: {other}"),
             }
