@@ -151,7 +151,8 @@ async function applyMode(nextMode: RealtimeMode) {
 }
 
 watch([projectId, providerId], ([nextPid]) => {
-  if (mode.value !== "off" && !busy.value && !syncingFromLive.value) {
+  if (syncingFromLive.value) return;
+  if (mode.value !== "off" && !busy.value) {
     void applyMode(mode.value);
     return;
   }

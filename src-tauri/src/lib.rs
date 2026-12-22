@@ -1558,6 +1558,51 @@ fn validate_extract_session_binding(
     Ok(())
 }
 
+type EntryStateSnapshot = std::collections::HashMap<
+    String,
+    (String, okm_core::translation::TranslationStatus, String, bool),
+>;
+
+fn collect_mutated_entry_originals(
+    before: &EntryStateSnapshot,
+    after: &[okm_core::translation::TranslationEntry],
+) -> Vec<String> {
+    let mut changed = Vec::new();
+    let mut after_keys = std::collections::HashSet::with_capacity(after.len());
+    for e in after {
+        after_keys.insert(e.original.as_str());
+        match before.get(&e.original) {
+            None => changed.push(e.original.clone()),
+            Some((tr, st, ctx, lk))
+                if tr != &e.translated || *st != e.status || ctx != &e.context || *lk != e.locked =>
+            {
+                changed.push(e.original.clone());
+            }
+            _ => {}
+        }
+    }
+    for orig in before.keys() {
+        if !after_keys.contains(orig.as_str()) {
+            changed.push(orig.clone());
+        }
+    }
+    changed
+}
+
+fn snapshot_entry_states(
+    entries: &[okm_core::translation::TranslationEntry],
+) -> EntryStateSnapshot {
+    entries
+        .iter()
+        .map(|e| {
+            (
+                e.original.clone(),
+                (e.translated.clone(), e.status, e.context.clone(), e.locked),
+            )
+        })
+        .collect()
+}
+
 #[tauri::command]
 async fn extract_game_text(
     app: tauri::AppHandle,
@@ -1683,6 +1728,7 @@ async fn extract_game_text(
     let _io = state.translation.project_io_lock.lock().await;
     let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
         .map_err(|e| e.to_string())?;
+    let before_entries = snapshot_entry_states(&proj.entries);
     let mut pruned = okm_core::translation::prune_polluted_single_char_entries(&mut proj);
     pruned += okm_core::translation::prune_garbled_untranslated_entries(&mut proj, effective_engine);
     if pruned > 0 {
@@ -1690,6 +1736,12 @@ async fn extract_game_text(
     }
     let added = okm_core::translation::merge_extracted_items(&mut proj, &all_items);
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    let mutated = collect_mutated_entry_originals(&before_entries, &proj.entries);
+    if !mutated.is_empty() {
+        state
+            .translation
+            .bump_entry_revisions(&project_id, mutated.iter().map(String::as_str));
+    }
     if added > 0 || pruned > 0 {
         state.translation.emit_project_updated(
             &app,
@@ -1900,6 +1952,7 @@ async fn import_translation_file(
     let _io = state.translation.project_io_lock.lock().await;
     let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
         .map_err(|e| e.to_string())?;
+    let before_entries = snapshot_entry_states(&proj.entries);
     let rep = okm_core::translation::import_project_text(
         &mut proj,
         &raw,
@@ -1910,6 +1963,12 @@ async fn import_translation_file(
     .map_err(|e| e.to_string())?;
     let pruned = okm_core::translation::prune_polluted_single_char_entries(&mut proj);
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    let mutated = collect_mutated_entry_originals(&before_entries, &proj.entries);
+    if !mutated.is_empty() {
+        state
+            .translation
+            .bump_entry_revisions(&project_id, mutated.iter().map(String::as_str));
+    }
     if rep.added > 0 || rep.updated > 0 || pruned > 0 {
         state.translation.emit_project_updated(
             &app,
@@ -1936,6 +1995,7 @@ async fn import_translation_raw(
     let _io = state.translation.project_io_lock.lock().await;
     let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
         .map_err(|e| e.to_string())?;
+    let before_entries = snapshot_entry_states(&proj.entries);
     let rep = okm_core::translation::import_project_text(
         &mut proj,
         &raw_text,
@@ -1946,6 +2006,12 @@ async fn import_translation_raw(
     .map_err(|e| e.to_string())?;
     let pruned = okm_core::translation::prune_polluted_single_char_entries(&mut proj);
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    let mutated = collect_mutated_entry_originals(&before_entries, &proj.entries);
+    if !mutated.is_empty() {
+        state
+            .translation
+            .bump_entry_revisions(&project_id, mutated.iter().map(String::as_str));
+    }
     if rep.added > 0 || rep.updated > 0 || pruned > 0 {
         state.translation.emit_project_updated(
             &app,

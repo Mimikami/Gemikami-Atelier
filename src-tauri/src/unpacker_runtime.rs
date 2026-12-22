@@ -932,8 +932,10 @@ mod tests {
             dir.join("set1.json"),
             dir.join("hist1.json"),
         );
-        let mut s_off = UnpackSettings::default();
-        s_off.auto_save_password = false;
+        let s_off = UnpackSettings {
+            auto_save_password: false,
+            ..Default::default()
+        };
         rt1.save_settings(s_off).unwrap();
         let mut b1 = make_batch("MID_TOGGLE_OFF_SECRET");
         rt1.persist_batch_results(&mut b1, &HashSet::new(), true);
@@ -950,8 +952,10 @@ mod tests {
             dir.join("set2.json"),
             dir.join("hist2.json"),
         );
-        let mut s_on = UnpackSettings::default();
-        s_on.auto_save_password = true;
+        let s_on = UnpackSettings {
+            auto_save_password: true,
+            ..Default::default()
+        };
         rt2.save_settings(s_on.clone()).unwrap();
         let mut b2 = make_batch("MID_TOGGLE_ON_SECRET");
         rt2.persist_batch_results(&mut b2, &HashSet::new(), false);

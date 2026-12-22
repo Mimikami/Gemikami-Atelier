@@ -99,6 +99,8 @@ struct BatchJobHandle {
 struct RealtimeSessionHandle {
     run_id: u64,
     cancel: Arc<AtomicBool>,
+    title: String,
+    extra_glossary_path: Option<String>,
     status: RealtimeTranslationStatus,
 }
 
@@ -1117,6 +1119,43 @@ impl TranslationRuntime {
         }
     }
 
+    async fn push_and_configure_with_rollback(
+        sessions: &SessionManager,
+        session_id: &str,
+        next_dict: &HashMap<String, String>,
+        prev_dict: Option<&HashMap<String, String>>,
+    ) -> Result<usize, (String, bool)> {
+        let dict_size = Self::push_dictionary_to_session(sessions, session_id, next_dict)
+            .await
+            .map_err(|e| (e, false))?;
+
+        if let Err(conf_err) = sessions
+            .call(
+                session_id,
+                "translation.configure",
+                json!({ "enabled": true, "captureUntranslated": true, "maxCaptured": 2000 }),
+                Duration::from_secs(5),
+            )
+            .await
+        {
+            if let Some(old_dict) = prev_dict {
+                if let Err(rb_err) =
+                    Self::push_dictionary_to_session(sessions, session_id, old_dict).await
+                {
+                    return Err((
+                        format!(
+                            "切换实时翻译配置失败 ({conf_err})，且回滚旧词典失败 ({rb_err})，请重新同步词典"
+                        ),
+                        true,
+                    ));
+                }
+            }
+            return Err((conf_err.to_string(), false));
+        }
+
+        Ok(dict_size)
+    }
+
     pub async fn set_session_translation(
         self: &Arc<Self>,
         app_handle: AppHandle,
@@ -1187,25 +1226,61 @@ impl TranslationRuntime {
             return Ok(st);
         }
 
-        let dict_size = self
-            .sync_session_dict_unlocked(
-                &sessions,
-                &session_id,
-                &project_id,
-                &title,
-                extra_glossary_path.as_deref(),
-            )
-            .await?;
+        let prev_active = {
+            let guard = self.realtime_sessions.lock().await;
+            guard
+                .get(&session_id)
+                .filter(|h| h.status.mode != RealtimeMode::Off)
+                .map(|h| {
+                    (
+                        h.status.project_id.clone(),
+                        h.title.clone(),
+                        h.extra_glossary_path.clone(),
+                    )
+                })
+        };
 
-        sessions
-            .call(
-                &session_id,
-                "translation.configure",
-                json!({ "enabled": true, "captureUntranslated": true, "maxCaptured": 2000 }),
-                Duration::from_secs(5),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
+        let next_dict = self
+            .build_merged_dictionary(&project_id, &title, extra_glossary_path.as_deref())
+            .await?;
+        let prev_dict = if let Some((ref prev_pid, ref prev_title, ref prev_glossary)) = prev_active
+        {
+            if prev_pid != &project_id || prev_glossary != &extra_glossary_path {
+                self.build_merged_dictionary(prev_pid, prev_title, prev_glossary.as_deref())
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let dict_size = match Self::push_and_configure_with_rollback(
+            &sessions,
+            &session_id,
+            &next_dict,
+            prev_dict.as_ref(),
+        )
+        .await
+        {
+            Ok(n) => n,
+            Err((err_msg, needs_resync)) => {
+                if needs_resync {
+                    let updated_prev = {
+                        let mut guard = self.realtime_sessions.lock().await;
+                        guard.get_mut(&session_id).map(|h| {
+                            h.status.last_error = Some(err_msg.clone());
+                            h.status.clone()
+                        })
+                    };
+                    if let Some(st) = updated_prev {
+                        let _ = app_handle.emit("okm:realtime-translation", st);
+                    }
+                }
+                return Err(err_msg);
+            }
+        };
 
         let run_id = self.next_realtime_run_id.fetch_add(1, Ordering::Relaxed);
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1230,6 +1305,8 @@ impl TranslationRuntime {
                 RealtimeSessionHandle {
                     run_id,
                     cancel: Arc::clone(&cancel_flag),
+                    title: title.clone(),
+                    extra_glossary_path: extra_glossary_path.clone(),
                     status: initial_status.clone(),
                 },
             ) {
@@ -1516,6 +1593,7 @@ impl TranslationRuntime {
                                         pending_dialogue.clear();
                                         pending_ui.clear();
                                         in_flight.clear();
+                                        queued_revs.clear();
                                     }
                                     let err_str = e.to_string();
                                     okm_core::logging::append_default_log(
@@ -1869,6 +1947,7 @@ fn apply_single_entry_guarded(
     }
 }
 
+#[cfg(test)]
 fn apply_batch_chunk_and_save_in(
     base_dir: &std::path::Path,
     project_id: &str,
@@ -1879,6 +1958,7 @@ fn apply_batch_chunk_and_save_in(
     apply_batch_chunk_guarded_in(base_dir, project_id, title, chunk_vec, out, None, None)
 }
 
+#[cfg(test)]
 fn apply_batch_chunk_guarded_in(
     base_dir: &std::path::Path,
     project_id: &str,
@@ -2053,6 +2133,7 @@ fn classify_realtime_captured(
     instant_hits
 }
 
+#[cfg(test)]
 fn apply_realtime_batch_and_save_in(
     base_dir: &std::path::Path,
     project_id: &str,
@@ -2063,6 +2144,7 @@ fn apply_realtime_batch_and_save_in(
     apply_realtime_batch_guarded_in(base_dir, project_id, title, batch_pairs, out, None)
 }
 
+#[cfg(test)]
 fn apply_realtime_batch_guarded_in(
     base_dir: &std::path::Path,
     project_id: &str,
@@ -2869,6 +2951,8 @@ mod tests {
             RealtimeSessionHandle {
                 run_id: run1,
                 cancel: Arc::clone(&cancel_old),
+                title: "P1".into(),
+                extra_glossary_path: None,
                 status: RealtimeTranslationStatus {
                     session_id: "s1".into(),
                     project_id: "p1".into(),
@@ -2901,6 +2985,8 @@ mod tests {
             RealtimeSessionHandle {
                 run_id: run2,
                 cancel: Arc::new(AtomicBool::new(false)),
+                title: "P2".into(),
+                extra_glossary_path: None,
                 status: RealtimeTranslationStatus {
                     session_id: "s1".into(),
                     project_id: "p2".into(),
@@ -3383,16 +3469,29 @@ mod tests {
                                 "error":{"code":-32603,"message":"fixture: second chunk failed"}})
                         } else if params["staged"] == true || params["commit"] == true {
                             let tx_id = params["txId"].as_str().unwrap_or("").to_string();
-                            if params["replace"] == true || staged.is_none() {
+                            let stage_err = if params["replace"] == true {
                                 staged = Some((tx_id, Map::new()));
+                                None
+                            } else if let Some((ref cur_tx, _)) = staged {
+                                if cur_tx != &tx_id {
+                                    Some("translation.setEntries staged txId mismatch")
+                                } else {
+                                    None
+                                }
+                            } else {
+                                Some("translation.setEntries staged transaction not initialized")
+                            };
+                            if let Some(msg) = stage_err {
+                                json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32602,"message":msg}})
+                            } else {
+                                if let Some((_, ref mut buf)) = staged {
+                                    buf.extend(params["entries"].as_object().unwrap().clone());
+                                }
+                                if params["commit"] == true {
+                                    active = staged.take().unwrap().1;
+                                }
+                                json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"dictSize":active.len()}})
                             }
-                            if let Some((_, ref mut buf)) = staged {
-                                buf.extend(params["entries"].as_object().unwrap().clone());
-                            }
-                            if params["commit"] == true {
-                                active = staged.take().unwrap().1;
-                            }
-                            json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"dictSize":active.len()}})
                         } else {
                             if params["replace"] == true {
                                 active.clear();
@@ -3434,10 +3533,12 @@ mod tests {
                     let params = &req["params"];
                     let tx_id = params["txId"].as_str().unwrap_or("").to_string();
                     assert!(!tx_id.is_empty());
-                    if params["replace"] == true || staged.is_none() {
+                    if params["replace"] == true {
                         staged = Some((tx_id.clone(), Map::new()));
+                    } else if let Some((ref cur_tx, _)) = staged {
+                        assert_eq!(cur_tx, &tx_id);
                     } else {
-                        assert_eq!(staged.as_ref().unwrap().0, tx_id);
+                        panic!("staged continuation arrived without replace:true init");
                     }
                     staged.as_mut().unwrap().1.extend(params["entries"].as_object().unwrap().clone());
                     if params["commit"] == true {
@@ -3497,5 +3598,98 @@ mod tests {
         assert!(rt.get_ai_settings_public().unwrap().active_provider_id.is_none());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn configure_failure_after_dict_switch_restores_previous_dict_and_reports_resync_if_rollback_fails() {
+        // Case 1: translation.configure fails -> best-effort rollback restores previous project's dictionary.
+        let sessions = SessionManager::new();
+        let (send, mut recv) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let (reply, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let sid = sessions.register_channels("fixture-rb", send, rx).await;
+
+        let prev_dict = HashMap::from([("old_a".to_string(), "旧A".to_string())]);
+        let next_dict = HashMap::from([
+            ("new_1".to_string(), "新1".to_string()),
+            ("new_2".to_string(), "新2".to_string()),
+        ]);
+        let mut active = Map::from_iter([("old_a".to_string(), json!("旧A"))]);
+
+        let fut = TranslationRuntime::push_and_configure_with_rollback(
+            &sessions,
+            &sid,
+            &next_dict,
+            Some(&prev_dict),
+        );
+        tokio::pin!(fut);
+        let res = loop {
+            tokio::select! {
+                r = &mut fut => break r,
+                Some(raw) = recv.recv() => {
+                    let req: Value = serde_json::from_slice(&raw).unwrap();
+                    let resp = match req["method"].as_str().unwrap_or("") {
+                        "translation.setEntries" => {
+                            let params = &req["params"];
+                            if params["replace"] == true {
+                                active.clear();
+                            }
+                            active.extend(params["entries"].as_object().unwrap().clone());
+                            json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"dictSize":active.len()}})
+                        }
+                        "translation.configure" => {
+                            json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":"configure failed"}})
+                        }
+                        other => panic!("unexpected rpc {other}"),
+                    };
+                    reply.send(serde_json::to_vec(&resp).unwrap()).await.unwrap();
+                }
+            }
+        };
+        let (err_msg, needs_resync) = res.unwrap_err();
+        assert!(err_msg.contains("configure failed"));
+        assert!(!needs_resync, "clean rollback should not flag resync-needed");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active.get("old_a"), Some(&json!("旧A")));
+
+        // Case 2: translation.configure fails AND rollback setEntries fails -> flags needs_resync=true.
+        let sessions2 = SessionManager::new();
+        let (send2, mut recv2) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let (reply2, rx2) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+        let sid2 = sessions2.register_channels("fixture-rb-fail", send2, rx2).await;
+
+        let mut set_calls = 0usize;
+        let fut2 = TranslationRuntime::push_and_configure_with_rollback(
+            &sessions2,
+            &sid2,
+            &next_dict,
+            Some(&prev_dict),
+        );
+        tokio::pin!(fut2);
+        let res2 = loop {
+            tokio::select! {
+                r = &mut fut2 => break r,
+                Some(raw) = recv2.recv() => {
+                    let req: Value = serde_json::from_slice(&raw).unwrap();
+                    let resp = match req["method"].as_str().unwrap_or("") {
+                        "translation.setEntries" => {
+                            set_calls += 1;
+                            if set_calls == 1 {
+                                json!({"jsonrpc":"2.0","id":req["id"],"result":{"ok":true,"dictSize":2}})
+                            } else {
+                                json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":"rollback broken"}})
+                            }
+                        }
+                        "translation.configure" => {
+                            json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":"configure failed"}})
+                        }
+                        other => panic!("unexpected rpc {other}"),
+                    };
+                    reply2.send(serde_json::to_vec(&resp).unwrap()).await.unwrap();
+                }
+            }
+        };
+        let (err_msg2, needs_resync2) = res2.unwrap_err();
+        assert!(needs_resync2, "failed rollback must flag resync-needed");
+        assert!(err_msg2.contains("请重新同步词典"), "{err_msg2}");
     }
 }
