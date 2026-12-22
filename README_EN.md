@@ -42,7 +42,7 @@
 
 ## Quick Start
 
-1. Download `Gemikami-Atelier-v0.3.2-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
+1. Download `Gemikami-Atelier-v0.3.3-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
 2. Extract to any writable folder (avoid administrator-protected system directories).
 3. Launch `gemikami-atelier.exe`, select or drag & drop the game's `.exe`, and click **Launch & Inject**.
 
