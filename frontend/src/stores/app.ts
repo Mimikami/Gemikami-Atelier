@@ -300,6 +300,7 @@ export const useAppStore = defineStore("app", () => {
   const batchProgressMap = ref<Record<string, BatchJobStatus>>({});
   const realtimeStatusMap = ref<Record<string, RealtimeTranslationStatus>>({});
   const projectRevisionMap = ref<Record<string, number>>({});
+  const unpackPasswordsRevision = ref(0);
   const configCorruptions = ref<ConfigCorruptionIssue[]>([]);
   const configRecoveryNotice = ref<string | null>(null);
   const configRecoveryError = ref<string | null>(null);
@@ -1016,6 +1017,7 @@ export const useAppStore = defineStore("app", () => {
       await reloadCorruptedConfig(kind);
       if (kind === "library") library.value = await listLibrary();
       else if (kind === "ai-providers") aiSettings.value = await getAiProviderSettings();
+      else if (kind === "unpack-passwords") unpackPasswordsRevision.value += 1;
       configCorruptions.value = await getConfigCorruptions();
     } catch (err) {
       configRecoveryError.value = err instanceof Error ? err.message : String(err);
@@ -1030,6 +1032,7 @@ export const useAppStore = defineStore("app", () => {
       const bakPath = await backupAndResetCorruptedConfig(kind);
       if (kind === "library") library.value = await listLibrary();
       else if (kind === "ai-providers") aiSettings.value = await getAiProviderSettings();
+      else if (kind === "unpack-passwords") unpackPasswordsRevision.value += 1;
       configCorruptions.value = await getConfigCorruptions();
       configRecoveryNotice.value = bakPath;
     } catch (err) {
@@ -1043,6 +1046,7 @@ export const useAppStore = defineStore("app", () => {
     configCorruptions,
     configRecoveryNotice,
     configRecoveryError,
+    unpackPasswordsRevision,
     reloadConfig,
     resetCorruptedConfig,
     themeMode,

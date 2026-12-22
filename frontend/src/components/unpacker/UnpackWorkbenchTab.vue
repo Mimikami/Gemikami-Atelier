@@ -302,6 +302,9 @@ onMounted(async () => {
     });
     unlistenFinished = await listen<BatchExtractResult>("unpack:finished", (event) => {
       lastBatch.value = event.payload;
+      if (event.payload.warnings && event.payload.warnings.length > 0) {
+        errorMsg.value = event.payload.warnings.join("；");
+      }
       running.value = false;
       progress.value = null;
     });

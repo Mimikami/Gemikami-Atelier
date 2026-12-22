@@ -1244,6 +1244,7 @@ export interface BatchExtractResult {
   failed: number;
   cancelled: boolean;
   results: SingleExtractResult[];
+  warnings?: string[];
 }
 
 export async function unpackGetSettings(): Promise<UnpackSettings> {

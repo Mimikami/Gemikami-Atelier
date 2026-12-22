@@ -3,7 +3,9 @@ use crate::unpacker::carve::{
     find_pe_overlay_payload, logical_end, sniff_archive_magic,
 };
 use crate::unpacker::dictionary::UnpackSettings;
-use crate::unpacker::engines::{list_archive_7z, EngineInfo, EngineKind};
+use crate::unpacker::engines::{
+    list_archive_7z_summary, EngineInfo, EngineKind, MAX_TECH_LIST_ENTRIES,
+};
 use crate::unpacker::volumes::{discover_volumes, VolumeInfo};
 use crate::unpacker::zip_fast::{find_zip_eocd, parse_zip_entries};
 use crate::CoreError;
@@ -227,11 +229,12 @@ fn fill_preview_for_archive(
         .iter()
         .find(|e| e.available && e.kind == EngineKind::SevenZip)
     {
-        match list_archive_7z(sz, path, "", kind, Duration::from_secs(3)) {
-            Ok(items) => {
-                report.encrypted_hint = items.iter().any(|e| e.encrypted);
-                let total = items.len();
-                for it in items.into_iter().take(200) {
+        match list_archive_7z_summary(sz, path, "", kind, Duration::from_secs(3)) {
+            Ok(listing) => {
+                report.encrypted_hint = listing.any_encrypted;
+                report.has_unsafe_entries = listing.has_unsafe_entries;
+                let total = listing.total_entries;
+                for it in listing.entries.into_iter().take(200) {
                     let unsafe_path = crate::unpacker::zip_fast::is_unsafe_archive_path(&it.path);
                     report.preview.push(ArchiveEntryPreview {
                         path: it.path,
@@ -244,7 +247,11 @@ fn fill_preview_for_archive(
                 if report.preview.iter().any(|e| e.unsafe_path) {
                     report.has_unsafe_entries = true;
                 }
-                if total > 200 {
+                if listing.truncated {
+                    report.preview_skipped_reason = Some(format!(
+                        "共 {total} 项（已达 {MAX_TECH_LIST_ENTRIES} 项内存上限，仅缓存前 {MAX_TECH_LIST_ENTRIES} 项并预览前 200 项）"
+                    ));
+                } else if total > 200 {
                     report.preview_skipped_reason = Some(format!("共 {total} 项，仅预览前 200 项"));
                 }
             }

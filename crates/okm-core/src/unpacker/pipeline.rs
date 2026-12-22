@@ -128,6 +128,8 @@ pub struct BatchExtractResult {
     pub failed: usize,
     pub cancelled: bool,
     pub results: Vec<SingleExtractResult>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 struct ScopedTempDir(PathBuf);
@@ -1943,6 +1945,7 @@ where
         failed,
         cancelled: cancel.load(Ordering::Relaxed),
         results,
+        warnings: Vec::new(),
     }
 }
 

@@ -24,6 +24,10 @@ fn next_task_id() -> String {
     format!("unpack_{ts}_{seq}")
 }
 
+fn effective_auto_save_password(at_start: bool, at_end: bool) -> bool {
+    at_start && at_end
+}
+
 fn build_history_entry_from_result(
     r: &okm_core::unpacker::SingleExtractResult,
     auto_save_password: bool,
@@ -383,7 +387,7 @@ impl UnpackerRuntime {
                 .unwrap_or_default();
 
             let app_prog = app.clone();
-            let batch: BatchExtractResult = extract_batch_readonly(
+            let mut batch: BatchExtractResult = extract_batch_readonly(
                 &req,
                 &settings,
                 &ordered_passwords,
@@ -394,61 +398,7 @@ impl UnpackerRuntime {
                 },
             );
 
-            let mut hit_passwords: Vec<String> = Vec::new();
-            for r in &batch.results {
-                if !r.passwords_hit.is_empty() {
-                    hit_passwords.extend(r.passwords_hit.iter().cloned());
-                } else if !r.password_used.is_empty() {
-                    hit_passwords.push(r.password_used.clone());
-                }
-            }
-            if !hit_passwords.is_empty() {
-                let latest_auto_save = runtime
-                    .get_settings()
-                    .map(|s| s.auto_save_password)
-                    .unwrap_or(settings.auto_save_password);
-                if runtime.ensure_passwords_writable().is_ok() {
-                    if let Ok(mut g) = runtime.passwords.lock() {
-                        let mut next = g.clone();
-                        let mut changed = false;
-                        for pw in &hit_passwords {
-                            if merge_hit_into_current_store(
-                                &mut next,
-                                pw,
-                                &initial_passwords,
-                                latest_auto_save,
-                            ) {
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            match next.save_atomic(&runtime.passwords_path) {
-                                Ok(()) => *g = next,
-                                Err(e) => {
-                                    okm_core::logging::append_default_log(
-                                        "warn",
-                                        "unpacker",
-                                        &format!("Failed to save password dictionary hits: {e}"),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    okm_core::logging::append_default_log(
-                        "warn",
-                        "unpacker",
-                        "Skipping password hit save because unpack_passwords.json is corrupted",
-                    );
-                }
-            }
-
-            if let Ok(mut hg) = runtime.history.lock() {
-                for r in &batch.results {
-                    hg.push(build_history_entry_from_result(r, settings.auto_save_password));
-                }
-                let _ = hg.save_atomic(&runtime.history_path);
-            }
+            runtime.persist_batch_results(&mut batch, &initial_passwords, settings.auto_save_password);
 
             if let Ok(mut g) = runtime.active_task_id.lock() {
                 *g = None;
@@ -458,6 +408,77 @@ impl UnpackerRuntime {
         });
 
         Ok(task_id)
+    }
+
+    fn persist_batch_results(
+        &self,
+        batch: &mut BatchExtractResult,
+        initial_passwords: &HashSet<String>,
+        auto_save_at_start: bool,
+    ) {
+        let auto_save_at_end = self
+            .get_settings()
+            .map(|s| s.auto_save_password)
+            .unwrap_or(auto_save_at_start);
+        // Strict privacy: persist plaintext password to dictionary & history ONLY if
+        // autoSavePassword remained enabled at both task start and task completion.
+        let allow_save_plaintext = effective_auto_save_password(auto_save_at_start, auto_save_at_end);
+
+        let mut hit_passwords: Vec<String> = Vec::new();
+        for r in &batch.results {
+            if !r.passwords_hit.is_empty() {
+                hit_passwords.extend(r.passwords_hit.iter().cloned());
+            } else if !r.password_used.is_empty() {
+                hit_passwords.push(r.password_used.clone());
+            }
+        }
+        if !hit_passwords.is_empty() {
+            if self.ensure_passwords_writable().is_ok() {
+                if let Ok(mut g) = self.passwords.lock() {
+                    let mut next = g.clone();
+                    let mut changed = false;
+                    for pw in &hit_passwords {
+                        if merge_hit_into_current_store(
+                            &mut next,
+                            pw,
+                            initial_passwords,
+                            allow_save_plaintext,
+                        ) {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        match next.save_atomic(&self.passwords_path) {
+                            Ok(()) => *g = next,
+                            Err(e) => {
+                                let msg = format!("保存命中密码到字典失败：{e}");
+                                okm_core::logging::append_default_log("warn", "unpacker", &msg);
+                                batch.warnings.push(msg);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let msg = "密码字典文件已损坏，已跳过自动记录命中密码".to_string();
+                okm_core::logging::append_default_log("warn", "unpacker", &msg);
+                batch.warnings.push(msg);
+            }
+        }
+
+        if let Ok(mut hg) = self.history.lock() {
+            let mut next_hist = hg.clone();
+            for r in &batch.results {
+                next_hist.push(build_history_entry_from_result(r, allow_save_plaintext));
+            }
+            match next_hist.save_atomic(&self.history_path) {
+                Ok(()) => *hg = next_hist,
+                Err(e) => {
+                    let msg = format!("保存解压历史失败：{e}");
+                    okm_core::logging::append_default_log("warn", "unpacker", &msg);
+                    batch.warnings.push(msg);
+                }
+            }
+        }
     }
 
     pub fn scan_games(&self, dir_path: String) -> Vec<DetectedGameCandidate> {
@@ -860,6 +881,108 @@ mod tests {
         assert!(rt
             .upsert_password(None, "abc".into(), String::new(), String::new(), false)
             .is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_save_password_mid_task_toggle_enforces_strict_start_and_end_privacy() {
+        let dir = std::env::temp_dir().join(format!(
+            "okm_test_mid_toggle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let make_batch = |pw: &str| BatchExtractResult {
+            task_id: "t1".into(),
+            succeeded: 1,
+            failed: 0,
+            cancelled: false,
+            warnings: Vec::new(),
+            results: vec![okm_core::unpacker::SingleExtractResult {
+                src_path: "a.zip".into(),
+                file_name: "a.zip".into(),
+                output_dir: "out".into(),
+                ok: true,
+                needs_password: false,
+                inner_paused: false,
+                pending_password_paths: Vec::new(),
+                blocked_package: false,
+                cancelled: false,
+                layers: 1,
+                files: 1,
+                skipped_conflicts: 0,
+                blocked_entries: 0,
+                elapsed_sec: 0.1,
+                password_used: pw.into(),
+                passwords_hit: vec![pw.into()],
+                engine_used: "builtin".into(),
+                message: "ok".into(),
+                logs: Vec::new(),
+                detected_games: Vec::new(),
+            }],
+        };
+
+        // Case 1: started with auto_save=true, toggled OFF mid-task -> neither dictionary nor history gets plaintext
+        let rt1 = UnpackerRuntime::new_with_paths(
+            dir.join("pw1.json"),
+            dir.join("set1.json"),
+            dir.join("hist1.json"),
+        );
+        let mut s_off = UnpackSettings::default();
+        s_off.auto_save_password = false;
+        rt1.save_settings(s_off).unwrap();
+        let mut b1 = make_batch("MID_TOGGLE_OFF_SECRET");
+        rt1.persist_batch_results(&mut b1, &HashSet::new(), true);
+        assert!(rt1.list_passwords().unwrap().is_empty());
+        let h1 = rt1.list_history().unwrap();
+        assert_eq!(h1.len(), 1);
+        assert!(h1[0].used_password);
+        assert!(h1[0].password_used.is_empty());
+        assert!(!std::fs::read_to_string(dir.join("hist1.json")).unwrap().contains("MID_TOGGLE_OFF_SECRET"));
+
+        // Case 2: started with auto_save=false, toggled ON mid-task -> still omits plaintext
+        let rt2 = UnpackerRuntime::new_with_paths(
+            dir.join("pw2.json"),
+            dir.join("set2.json"),
+            dir.join("hist2.json"),
+        );
+        let mut s_on = UnpackSettings::default();
+        s_on.auto_save_password = true;
+        rt2.save_settings(s_on.clone()).unwrap();
+        let mut b2 = make_batch("MID_TOGGLE_ON_SECRET");
+        rt2.persist_batch_results(&mut b2, &HashSet::new(), false);
+        assert!(rt2.list_passwords().unwrap().is_empty());
+        let h2 = rt2.list_history().unwrap();
+        assert!(h2[0].used_password && h2[0].password_used.is_empty());
+
+        // Case 3: both start and end true -> plaintext saved consistently in both dictionary and history
+        let rt3 = UnpackerRuntime::new_with_paths(
+            dir.join("pw3.json"),
+            dir.join("set3.json"),
+            dir.join("hist3.json"),
+        );
+        rt3.save_settings(s_on).unwrap();
+        let mut b3 = make_batch("BOTH_ON_SECRET");
+        rt3.persist_batch_results(&mut b3, &HashSet::new(), true);
+        assert_eq!(rt3.list_passwords().unwrap().len(), 1);
+        assert_eq!(rt3.list_history().unwrap()[0].password_used, "BOTH_ON_SECRET");
+
+        // Case 4: history save failure preserves in-memory history and surfaces visible warning
+        let bad_hist_dir = dir.join("hist_is_dir");
+        std::fs::create_dir_all(&bad_hist_dir).unwrap();
+        let rt4 = UnpackerRuntime::new_with_paths(
+            dir.join("pw4.json"),
+            dir.join("set4.json"),
+            bad_hist_dir,
+        );
+        let mut b4 = make_batch("");
+        rt4.persist_batch_results(&mut b4, &HashSet::new(), false);
+        assert!(rt4.list_history().unwrap().is_empty(), "failed history save must not mutate memory");
+        assert!(!b4.warnings.is_empty(), "failed history save must emit visible warning");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

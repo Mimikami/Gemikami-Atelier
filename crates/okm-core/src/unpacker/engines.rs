@@ -640,7 +640,20 @@ pub fn build_extract_args(
 }
 
 /// Parses `7z l -slt` output into structured technical entries.
-const MAX_TECH_LIST_ENTRIES: usize = 50_000;
+pub const MAX_TECH_LIST_ENTRIES: usize = 50_000;
+
+/// Summary returned by `SevenZipTechListParser::finish_summary` / `list_archive_7z_summary`.
+/// Caps retained entries in memory at `MAX_TECH_LIST_ENTRIES` while tracking true total count,
+/// truncation status, encryption status, and unsafe paths across the entire listing stream.
+#[derive(Debug, Clone, Default)]
+pub struct SevenZipListing {
+    pub entries: Vec<TechnicalEntry>,
+    pub total_entries: usize,
+    pub truncated: bool,
+    pub any_encrypted: bool,
+    pub has_unsafe_entries: bool,
+    pub smallest_encrypted_overflow: Option<TechnicalEntry>,
+}
 
 /// Streaming parser for `7z l -slt` technical listing output.
 /// Splits records on `----------`, blank lines, and new `Path = ` headers so entries
@@ -651,19 +664,49 @@ pub struct SevenZipTechListParser {
     cur: Option<TechnicalEntry>,
     in_entries: bool,
     top_volume_index: Option<u32>,
+    total_entries: usize,
+    truncated: bool,
+    any_encrypted: bool,
+    has_unsafe_entries: bool,
+    smallest_encrypted_overflow: Option<TechnicalEntry>,
 }
 
 impl SevenZipTechListParser {
-    pub fn push_line(&mut self, line: &str) -> bool {
-        if self.items.len() >= MAX_TECH_LIST_ENTRIES {
-            return false;
+    fn commit_entry(&mut self, entry: TechnicalEntry) {
+        if entry.path.is_empty() {
+            return;
         }
+        self.total_entries += 1;
+        if entry.encrypted {
+            self.any_encrypted = true;
+        }
+        if crate::unpacker::zip_fast::is_unsafe_archive_path(&entry.path) {
+            self.has_unsafe_entries = true;
+        }
+        if self.items.len() < MAX_TECH_LIST_ENTRIES {
+            self.items.push(entry);
+        } else {
+            self.truncated = true;
+            if entry.encrypted && !entry.is_folder {
+                let replace = match &self.smallest_encrypted_overflow {
+                    None => true,
+                    Some(cur) => {
+                        (cur.size == 0 && entry.size > 0)
+                            || (entry.size > 0 && entry.size < cur.size)
+                    }
+                };
+                if replace {
+                    self.smallest_encrypted_overflow = Some(entry);
+                }
+            }
+        }
+    }
+
+    pub fn push_line(&mut self, line: &str) -> bool {
         if line.starts_with("----------") {
             self.in_entries = true;
             if let Some(prev) = self.cur.take() {
-                if !prev.path.is_empty() {
-                    self.items.push(prev);
-                }
+                self.commit_entry(prev);
             }
             self.cur = Some(TechnicalEntry::default());
             return true;
@@ -679,10 +722,7 @@ impl SevenZipTechListParser {
                 if let Some(prev) = self.cur.as_ref() {
                     if !prev.path.is_empty() {
                         let finished = self.cur.take().unwrap();
-                        self.items.push(finished);
-                        if self.items.len() >= MAX_TECH_LIST_ENTRIES {
-                            return false;
-                        }
+                        self.commit_entry(finished);
                     }
                 }
                 let entry = self.cur.get_or_insert_with(TechnicalEntry::default);
@@ -703,19 +743,15 @@ impl SevenZipTechListParser {
             }
         } else if line.trim().is_empty() && self.in_entries {
             if let Some(prev) = self.cur.take() {
-                if !prev.path.is_empty() {
-                    self.items.push(prev);
-                }
+                self.commit_entry(prev);
             }
         }
         true
     }
 
-    pub fn finish(mut self) -> Vec<TechnicalEntry> {
+    pub fn finish_summary(mut self) -> SevenZipListing {
         if let Some(last) = self.cur.take() {
-            if !last.path.is_empty() && self.items.len() < MAX_TECH_LIST_ENTRIES {
-                self.items.push(last);
-            }
+            self.commit_entry(last);
         }
         if self.items.is_empty() {
             if let Some(vidx) = self.top_volume_index {
@@ -730,18 +766,34 @@ impl SevenZipTechListParser {
                     it.volume_index = Some(vidx);
                 }
             }
+            if let Some(ref mut ov) = self.smallest_encrypted_overflow {
+                if ov.volume_index.is_none() {
+                    ov.volume_index = Some(vidx);
+                }
+            }
         }
-        self.items
+        SevenZipListing {
+            entries: self.items,
+            total_entries: self.total_entries,
+            truncated: self.truncated,
+            any_encrypted: self.any_encrypted,
+            has_unsafe_entries: self.has_unsafe_entries,
+            smallest_encrypted_overflow: self.smallest_encrypted_overflow,
+        }
+    }
+
+    pub fn finish(self) -> Vec<TechnicalEntry> {
+        self.finish_summary().entries
     }
 }
 
-pub fn list_archive_7z(
+pub fn list_archive_7z_summary(
     engine: &EngineInfo,
     archive: &Path,
     password: &str,
     kind: &str,
     timeout: Duration,
-) -> Result<Vec<TechnicalEntry>, CoreError> {
+) -> Result<SevenZipListing, CoreError> {
     if engine.kind != EngineKind::SevenZip || !engine.available {
         return Err(CoreError::InvalidConfig("7z engine not available".into()));
     }
@@ -784,7 +836,17 @@ pub fn list_archive_7z(
             },
         ));
     }
-    Ok(parser.finish())
+    Ok(parser.finish_summary())
+}
+
+pub fn list_archive_7z(
+    engine: &EngineInfo,
+    archive: &Path,
+    password: &str,
+    kind: &str,
+    timeout: Duration,
+) -> Result<Vec<TechnicalEntry>, CoreError> {
+    Ok(list_archive_7z_summary(engine, archive, password, kind, timeout)?.entries)
 }
 
 #[derive(Debug, Clone)]
@@ -950,26 +1012,30 @@ pub fn probe_engine_password_parallel(
     let mut entry_method = String::new();
 
     if engine.kind == EngineKind::SevenZip {
-        match list_archive_7z(engine, archive, "", kind, Duration::from_secs(10)) {
-            Ok(items) => {
-                let non_folder_count = items.iter().filter(|i| !i.is_folder).count();
-                let chosen = items
+        match list_archive_7z_summary(engine, archive, "", kind, Duration::from_secs(10)) {
+            Ok(listing) => {
+                let non_folder_count = listing.entries.iter().filter(|i| !i.is_folder).count();
+                let chosen = listing
+                    .entries
                     .iter()
+                    .chain(listing.smallest_encrypted_overflow.iter())
                     .filter(|i| i.encrypted && !i.is_folder && i.size > 0)
                     .min_by_key(|i| i.size)
                     .or_else(|| {
-                        items
+                        listing
+                            .entries
                             .iter()
+                            .chain(listing.smallest_encrypted_overflow.iter())
                             .filter(|i| i.encrypted && !i.is_folder)
                             .min_by_key(|i| i.size)
                     });
                 if let Some(enc) = chosen {
                     entry_size = enc.size;
                     entry_method = enc.method.clone();
-                    if non_folder_count > 1 && is_safe_7z_entry_filter(&enc.path) {
+                    if (non_folder_count > 1 || listing.truncated) && is_safe_7z_entry_filter(&enc.path) {
                         entry_filter = Some(enc.path.clone());
                     }
-                } else {
+                } else if !listing.any_encrypted {
                     return EngineProbeResult::NotEncrypted;
                 }
             }

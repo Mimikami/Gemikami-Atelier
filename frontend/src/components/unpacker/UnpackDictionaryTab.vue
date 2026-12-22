@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { Plus, Pin, Trash2, Upload, Download, Search } from "lucide-vue-next";
+import { useAppStore } from "../../stores/app";
 import {
   pickOpenPasswordDict,
   pickSavePasswordDict,
@@ -24,6 +25,7 @@ const emit = defineEmits<{
 }>();
 
 const { t } = useI18n();
+const store = useAppStore();
 const entries = ref<UnpackPasswordEntry[]>([]);
 const searchQuery = ref("");
 const newPassword = ref("");
@@ -114,6 +116,14 @@ function toggleAutoSave(checked: boolean) {
 onMounted(() => {
   void load();
 });
+
+watch(
+  () => store.unpackPasswordsRevision,
+  () => {
+    errorMsg.value = "";
+    void load();
+  }
+);
 </script>
 
 <template>

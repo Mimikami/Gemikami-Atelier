@@ -1274,3 +1274,40 @@ fn same_name_case_insensitive_three_level_nested_and_resume_max_depth_1() {
     assert!(!src2.exists(), "original source archive should be removed");
     assert_eq!(fs::read(dir2.join("same_2.zip")).unwrap(), payload_file);
 }
+
+#[test]
+fn seven_zip_tech_list_parser_counts_over_50000_and_tracks_truncation_and_encryption() {
+    use super::engines::{SevenZipTechListParser, MAX_TECH_LIST_ENTRIES};
+
+    let mut parser = SevenZipTechListParser::default();
+    parser.push_line("Listing archive: huge.7z");
+    parser.push_line("----------");
+    let total = MAX_TECH_LIST_ENTRIES + 5;
+    for i in 0..total {
+        let path = if i == MAX_TECH_LIST_ENTRIES + 3 {
+            "../evil_escape.txt".to_string()
+        } else {
+            format!("dir/file_{i:06}.bin")
+        };
+        parser.push_line(&format!("Path = {path}"));
+        parser.push_line("Folder = -");
+        parser.push_line(&format!("Size = {}", if i == MAX_TECH_LIST_ENTRIES + 2 { 42 } else { 128 }));
+        if i == MAX_TECH_LIST_ENTRIES + 2 {
+            parser.push_line("Encrypted = +");
+            parser.push_line("Method = LZMA2:12 7zAES");
+        } else {
+            parser.push_line("Encrypted = -");
+        }
+    }
+    let summary = parser.finish_summary();
+    assert_eq!(summary.entries.len(), MAX_TECH_LIST_ENTRIES);
+    assert_eq!(summary.total_entries, total);
+    assert!(summary.truncated);
+    assert!(summary.any_encrypted);
+    assert!(summary.has_unsafe_entries);
+    let overflow_enc = summary
+        .smallest_encrypted_overflow
+        .expect("encrypted entry beyond 50k cap must still be captured for probing");
+    assert_eq!(overflow_enc.size, 42);
+    assert!(overflow_enc.path.ends_with(&format!("file_{:06}.bin", MAX_TECH_LIST_ENTRIES + 2)));
+}
