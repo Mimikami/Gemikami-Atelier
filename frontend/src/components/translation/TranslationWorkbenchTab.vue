@@ -285,7 +285,7 @@ async function loadEntries(silent = false) {
     }
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
-    if (!silent && seq === loadSeq) loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
 }
 
