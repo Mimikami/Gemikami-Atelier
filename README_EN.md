@@ -36,13 +36,13 @@
 - **AI Translation Workbench & Live AI**: Supports OpenAI-compatible, Google Gemini, Anthropic Claude, and custom endpoints (API keys encrypted locally via Windows DPAPI); includes offline extraction, glossary, character-name preservation toggle, batch pre-translation, multi-format import/export, and in-game **Local Dict / Local + Live AI** switching.
 - **Smart Archive Unpacker**: Automatically drills through nested archives (image/video steganography, disguised/XOR payloads, encrypted `.enc`, and split volumes), supports a local password dictionary and in-place resume for encrypted inner layers, and scans extracted folders straight into your game library.
 - **Built-in Japanese Locale**: Automatically detects Japanese Shift-JIS games to prevent mojibake and crashes without external locale emulators.
-- **Themes & Localization**: Icon-inspired Dark, Light, and System themes with a trilingual UI (简体中文 / English / 日本語).
+- **Themes, Localization & Self-Updater**: Icon-inspired Dark, Light, and System themes with a trilingual UI (简体中文 / English / 日本語), plus silent startup update checks, optional HTTP proxy & verified mirror presets, mandatory SHA-256 verification, and rollback-safe portable upgrades.
 
 ---
 
 ## Quick Start
 
-1. Download `Gemikami-Atelier-v0.3.0-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
+1. Download `Gemikami-Atelier-v0.3.1-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
 2. Extract to any writable folder (avoid administrator-protected system directories).
 3. Launch `gemikami-atelier.exe`, select or drag & drop the game's `.exe`, and click **Launch & Inject**.
 

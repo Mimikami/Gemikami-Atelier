@@ -1,6 +1,6 @@
 # 前端界面架构与开发路线
 
-> **文档状态**：已同步至 `v0.3.0` 实际实现。
+> **文档状态**：已同步至 `v0.3.1` 实际实现。
 
 ---
 
@@ -22,7 +22,7 @@
 4. **智能解压（`UnpackerView`）**：
    - 内含解压工作台（`UnpackWorkbenchTab`）、密码字典（`UnpackDictionaryTab`）与历史/引擎状态（`UnpackHistoryEnginesTab`）三个子页签。
    - 支持多层嵌套隐写/伪装穿透、内层加密就地输入密码续解、以及解压完成后一键扫描加入游戏库。
-5. **设置（`SettingsView`）**：配置 AI 提供商（OpenAI 兼容 / Gemini / Anthropic）、模型与并发、界面语言、主题模式、诊断日志导出与项目关于信息。
+5. **设置（`SettingsView`）**：配置 AI 提供商（OpenAI 兼容 / Gemini / Anthropic）、模型与并发、界面语言、主题模式、检查更新与便携版自动升级（含 HTTP 代理、加速镜像预设、强制 SHA-256 校验与回滚保护）、诊断日志导出与项目关于信息。
 
 ---
 
