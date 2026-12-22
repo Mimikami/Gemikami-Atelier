@@ -1501,6 +1501,69 @@ fn batch_preserves_selected_archive_reverse_order_delete_source_and_volumes() {
 }
 
 #[test]
+fn batch_protects_directory_inputs_and_deduplicates_mixed_canonical_paths() {
+    // 1) Directory input containing a.zip (with inner b.zip) and b.zip preserves b.zip byte-for-byte
+    let td = TempDir::new("batch_dir_input");
+    let dir = td.path();
+    let a = dir.join("a.zip");
+    let b = dir.join("b.zip");
+    let original_b = build_test_zip(&[("original.txt", b"original")], None, false);
+    let inner_b = build_test_zip(&[("nested.txt", b"nested")], None, false);
+    fs::write(&a, build_test_zip(&[("b.zip", &inner_b)], None, false)).unwrap();
+    fs::write(&b, &original_b).unwrap();
+
+    let mut req = default_req(dir, Some(dir));
+    req.paths = vec![dir.display().to_string()];
+    let batch = super::pipeline::extract_batch_readonly(
+        &req,
+        &UnpackSettings::default(),
+        &[],
+        "batch-dir-protect",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(batch.succeeded, 2, "{batch:?}");
+    assert_eq!(batch.failed, 0);
+    assert_eq!(fs::read(&b).unwrap(), original_b, "directory input b.zip must stay intact");
+    assert_eq!(fs::read(dir.join("original.txt")).unwrap(), b"original");
+    assert_eq!(fs::read(dir.join("nested.txt")).unwrap(), b"nested");
+
+    // 2) Mixed slash / dot-segment duplicates deduplicate cleanly across targets, volumes, and renamed groups
+    let td2 = TempDir::new("batch_canonical_dedup");
+    let d2 = td2.path();
+    let obf1 = d2.join("obf1.dat");
+    let obf2 = d2.join("obf2.dat");
+    let vol1 = d2.join("pack.part1.rar");
+    let vol2 = d2.join("pack.part2.rar");
+    fs::write(&obf1, vec![0xABu8; 256]).unwrap();
+    fs::write(&obf2, vec![0xCDu8; 256]).unwrap();
+    fs::write(&vol1, vec![0x11u8; 256]).unwrap();
+    fs::write(&vol2, vec![0x22u8; 256]).unwrap();
+
+    let obf1_slash = PathBuf::from(obf1.to_string_lossy().replace('\\', "/"));
+    let obf1_dot = d2.join(".").join("obf1.dat");
+    let vol1_slash = PathBuf::from(vol1.to_string_lossy().replace('\\', "/"));
+    let vol2_dot = d2.join(".").join("pack.part2.rar");
+
+    let (primary, renamed_groups) = super::volumes::aggregate_input_paths(&[
+        obf1.clone(),
+        obf1_slash,
+        obf1_dot,
+        obf2.clone(),
+        vol1_slash,
+        vol2_dot,
+    ]);
+    assert_eq!(primary.len(), 3, "expected 2 obf files + 1 deduplicated volume head: {primary:?}");
+    assert_eq!(renamed_groups.len(), 1, "expected 1 renamed group: {renamed_groups:?}");
+    assert_eq!(
+        renamed_groups[0].len(),
+        2,
+        "mixed-slash/dot duplicates must not inflate renamed_groups: {:?}",
+        renamed_groups[0]
+    );
+}
+
+#[test]
 fn followup_relocation_reserves_other_incoming_volume_names() {
     use super::pipeline::{commit_staged_files, norm_file_key};
     use std::collections::HashSet;

@@ -1,7 +1,7 @@
 use crate::unpacker::engines::{list_archive_7z, EngineInfo, EngineKind};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -359,6 +359,20 @@ fn looks_like_split_head_or_body(path: &Path) -> bool {
     fs::metadata(path).map(|m| m.is_file() && m.len() >= 128).unwrap_or(false)
 }
 
+fn norm_path_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            if let Ok(cp) = fs::canonicalize(parent) {
+                return cp.join(name);
+            }
+        }
+        path.to_path_buf()
+    });
+    let s = resolved.to_string_lossy().replace('/', "\\");
+    let stripped = s.strip_prefix("\\\\?\\").unwrap_or(&s);
+    stripped.trim_end_matches('\\').to_ascii_lowercase()
+}
+
 /// Expands directories, deduplicates sibling volumes into a single representative path,
 /// and returns potential renamed-volume batches separately.
 pub fn aggregate_input_paths(inputs: &[PathBuf]) -> (Vec<PathBuf>, Vec<Vec<PathBuf>>) {
@@ -368,18 +382,21 @@ pub fn aggregate_input_paths(inputs: &[PathBuf]) -> (Vec<PathBuf>, Vec<Vec<PathB
     for input in inputs {
         if input.is_dir() {
             if let Ok(rd) = fs::read_dir(input) {
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        let key = p.to_string_lossy().to_ascii_lowercase();
-                        if seen_files.insert(key) {
-                            raw_files.push(p);
-                        }
+                let mut dir_entries: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|p| p.is_file())
+                    .collect();
+                dir_entries.sort_by(|a, b| norm_path_key(a).cmp(&norm_path_key(b)));
+                for p in dir_entries {
+                    let key = norm_path_key(&p);
+                    if seen_files.insert(key) {
+                        raw_files.push(p);
                     }
                 }
             }
         } else if input.is_file() {
-            let key = input.to_string_lossy().to_ascii_lowercase();
+            let key = norm_path_key(input);
             if seen_files.insert(key) {
                 raw_files.push(input.clone());
             }
@@ -388,14 +405,14 @@ pub fn aggregate_input_paths(inputs: &[PathBuf]) -> (Vec<PathBuf>, Vec<Vec<PathB
 
     let mut primary_paths = Vec::new();
     let mut seen_sets: HashSet<String> = HashSet::new();
-    let mut unpatterned_by_dir: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    let mut unpatterned_by_dir: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
 
     for file in raw_files {
+        let dir_key = file
+            .parent()
+            .map(norm_path_key)
+            .unwrap_or_default();
         if let Some(vset) = discover_volumes(&file) {
-            let dir_key = file
-                .parent()
-                .map(|p| p.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
             let set_key = format!("{dir_key}|{:?}|{}", vset.family, vset.stem.to_ascii_lowercase());
             if seen_sets.insert(set_key) {
                 if let Some((_, first)) = vset.entries.first() {
@@ -407,10 +424,6 @@ pub fn aggregate_input_paths(inputs: &[PathBuf]) -> (Vec<PathBuf>, Vec<Vec<PathB
         } else {
             primary_paths.push(file.clone());
             if looks_like_split_head_or_body(&file) {
-                let dir_key = file
-                    .parent()
-                    .map(|p| p.to_string_lossy().to_ascii_lowercase())
-                    .unwrap_or_default();
                 unpatterned_by_dir.entry(dir_key).or_default().push(file);
             }
         }
