@@ -1715,12 +1715,16 @@ async fn upsert_translation_entry(
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
     state
         .translation
+        .bump_entry_revisions(&project_id, [updated.original.as_str()]);
+    state
+        .translation
         .emit_project_updated(&app, &proj.project_id, 0, 1, proj.entries.len());
     Ok(updated)
 }
 
 #[tauri::command]
 async fn delete_translation_entries(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     project_id: String,
     title: String,
@@ -1736,6 +1740,12 @@ async fn delete_translation_entries(
     if removed > 0 {
         proj.updated_at = okm_core::translation::now_unix_secs();
         okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+        state
+            .translation
+            .bump_entry_revisions(&project_id, del_set.iter().map(String::as_str));
+        state
+            .translation
+            .emit_project_updated(&app, &proj.project_id, 0, removed, proj.entries.len());
     }
     Ok(removed)
 }
