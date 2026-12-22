@@ -31,6 +31,15 @@ import { exportDebugLogs, getLogsDir, openExternalUrl, openLogsDir } from "../ap
 const GITHUB_URL = "https://github.com/Mimikami/Gemikami-Atelier";
 const RELEASES_URL = "https://github.com/Mimikami/Gemikami-Atelier/releases";
 
+const MIRROR_PRESETS: { labelKey?: string; label?: string; value: string }[] = [
+  { labelKey: "settings.updateMirrorDirect", value: "" },
+  { label: "gh-proxy.com", value: "https://gh-proxy.com/" },
+  { label: "hk.gh-proxy.com", value: "https://hk.gh-proxy.com/" },
+  { label: "gh-proxy.org", value: "https://gh-proxy.org/" },
+  { label: "geekertao.top", value: "https://ghfile.geekertao.top/" },
+  { label: "ghproxy.net", value: "https://ghproxy.net/" },
+];
+
 const { t } = useI18n();
 const store = useAppStore();
 const logsDir = ref("");
@@ -96,6 +105,17 @@ async function handleSaveNetworkSettings() {
   } finally {
     savingNetwork.value = false;
   }
+}
+
+function isMirrorPresetActive(val: string): boolean {
+  const cur = mirrorDraft.value.trim().replace(/\/+$/, "").toLowerCase();
+  const target = val.trim().replace(/\/+$/, "").toLowerCase();
+  return cur === target;
+}
+
+async function handleSelectMirrorPreset(val: string) {
+  mirrorDraft.value = val;
+  await handleSaveNetworkSettings();
 }
 
 function formatBytesMb(bytes: number): string {
@@ -401,6 +421,25 @@ async function handleCopyRepo() {
               class="w-full rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
             />
           </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="text-[11px] text-slate-400">{{ t("settings.updateMirrorPresetsLabel") }}</span>
+          <button
+            v-for="preset in MIRROR_PRESETS"
+            :key="preset.value || 'direct'"
+            type="button"
+            :disabled="savingNetwork"
+            :title="preset.value || ''"
+            class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition disabled:opacity-50"
+            :class="
+              isMirrorPresetActive(preset.value)
+                ? 'border-indigo-500/60 bg-indigo-500/20 text-indigo-200'
+                : 'border-slate-700 bg-slate-900/70 text-slate-300 hover:border-slate-600 hover:bg-slate-800'
+            "
+            @click="handleSelectMirrorPreset(preset.value)"
+          >
+            {{ preset.labelKey ? t(preset.labelKey) : preset.label }}
+          </button>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="flex items-center gap-1.5 text-[11px] text-slate-400">

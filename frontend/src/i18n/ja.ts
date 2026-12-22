@@ -434,6 +434,8 @@ export default {
     updateNetworkToggle: "ネットワーク・ミラー設定",
     updateProxyLabel: "HTTP プロキシ（任意・空欄はシステム設定）",
     updateMirrorLabel: "GitHub ダウンロードミラー接頭辞（任意）",
+    updateMirrorPresetsLabel: "クイックミラー（クリックで即時適用）：",
+    updateMirrorDirect: "公式直結",
     updateShaHint: "ミラー使用時も公式 SHA-256 の検証を厳密に強制します",
     updateSaveNetwork: "ネットワーク設定を保存",
     updateNetworkSaved: "保存しました",

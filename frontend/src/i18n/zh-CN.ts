@@ -434,6 +434,8 @@ export default {
     updateNetworkToggle: "网络与镜像设置",
     updateProxyLabel: "HTTP 代理地址（可选，留空跟随系统）",
     updateMirrorLabel: "GitHub 下载加速镜像前缀（可选）",
+    updateMirrorPresetsLabel: "快捷加速镜像（点击即生效）：",
+    updateMirrorDirect: "直连官方",
     updateShaHint: "启用镜像时同样强制校验官方 SHA-256，防止文件被篡改",
     updateSaveNetwork: "保存网络设置",
     updateNetworkSaved: "已保存",

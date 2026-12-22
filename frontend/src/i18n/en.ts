@@ -434,6 +434,8 @@ export default {
     updateNetworkToggle: "Network & Mirror",
     updateProxyLabel: "HTTP Proxy (optional, blank uses system proxy)",
     updateMirrorLabel: "GitHub Mirror Prefix (optional)",
+    updateMirrorPresetsLabel: "Quick Mirror Presets (click to apply):",
+    updateMirrorDirect: "Direct (Official)",
     updateShaHint: "Official SHA-256 verification is strictly enforced even when using mirrors",
     updateSaveNetwork: "Save Network Settings",
     updateNetworkSaved: "Saved",
