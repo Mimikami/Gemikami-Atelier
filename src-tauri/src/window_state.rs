@@ -1,10 +1,9 @@
-use okm_core::storage::default_data_dir;
+use okm_core::storage::{default_data_dir, write_bytes_atomic_replace};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{PhysicalPosition, PhysicalSize, WebviewWindow, WindowEvent};
 
 const MIN_LOGICAL_WIDTH: f64 = 960.0;
@@ -81,17 +80,8 @@ impl WindowState {
                 self.width, self.height
             ));
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp = path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-        Ok(())
+        write_bytes_atomic_replace(path, text.as_bytes()).map_err(|e| e.to_string())
     }
 }
 
@@ -242,13 +232,180 @@ impl WindowStateTracker {
         self.state.clone()
     }
 
-    pub fn take_dirty_snapshot(&mut self) -> Option<WindowState> {
-        if self.dirty {
-            self.dirty = false;
-            Some(self.state.clone())
-        } else {
-            None
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.dirty = false;
+    }
+}
+
+struct DebouncedWriterState {
+    tracker: WindowStateTracker,
+    dirty_gen: u64,
+    saved_gen: u64,
+    deadline: Option<Instant>,
+    flush_requested: bool,
+    in_flight: bool,
+    shutdown: bool,
+}
+
+/// Single long-lived debounced serial writer for `window_state.json`.
+/// Never spawns a thread per resize/move event and only clears the dirty flag after disk write succeeds.
+#[derive(Clone)]
+pub struct DebouncedWindowStateWriter {
+    shared: Arc<(Mutex<DebouncedWriterState>, Condvar)>,
+}
+
+impl DebouncedWindowStateWriter {
+    pub fn spawn(initial: WindowState, path: PathBuf) -> Self {
+        let debounce = Duration::from_millis(SAVE_DEBOUNCE_MS);
+        let shared = Arc::new((
+            Mutex::new(DebouncedWriterState {
+                tracker: WindowStateTracker::new(initial),
+                dirty_gen: 0,
+                saved_gen: 0,
+                deadline: None,
+                flush_requested: false,
+                in_flight: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("okm-window-state".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let job: Option<(WindowState, u64, bool)> = {
+                        let mut st = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        loop {
+                            let force_init = st.flush_requested && !path.is_file();
+                            let needs_write = st.tracker.is_dirty() || force_init;
+                            if st.flush_requested && needs_write {
+                                st.flush_requested = false;
+                                st.deadline = None;
+                                st.in_flight = true;
+                                break Some((st.tracker.snapshot(), st.dirty_gen, st.tracker.is_dirty()));
+                            }
+                            if st.flush_requested && !needs_write {
+                                st.flush_requested = false;
+                                cvar.notify_all();
+                            }
+                            if let Some(dl) = st.deadline {
+                                let now = Instant::now();
+                                if now >= dl {
+                                    st.deadline = None;
+                                    if st.tracker.is_dirty() {
+                                        st.in_flight = true;
+                                        break Some((st.tracker.snapshot(), st.dirty_gen, true));
+                                    }
+                                    continue;
+                                }
+                                let wait = dl.saturating_duration_since(now);
+                                let (g, _) = match cvar.wait_timeout(st, wait) {
+                                    Ok(r) => r,
+                                    Err(e) => e.into_inner(),
+                                };
+                                st = g;
+                            } else if st.shutdown {
+                                break None;
+                            } else {
+                                st = match cvar.wait(st) {
+                                    Ok(g) => g,
+                                    Err(e) => e.into_inner(),
+                                };
+                            }
+                        }
+                    };
+
+                    let Some((snapshot, target_gen, was_dirty)) = job else {
+                        break;
+                    };
+                    let save_res = snapshot.save_atomic(&path);
+                    let mut st = match lock.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    st.in_flight = false;
+                    match save_res {
+                        Ok(()) => {
+                            if was_dirty && st.dirty_gen == target_gen {
+                                st.saved_gen = target_gen;
+                                st.tracker.clear_dirty();
+                            }
+                        }
+                        Err(e) => {
+                            okm_core::logging::append_default_log(
+                                "warn",
+                                "window-state",
+                                &format!("Failed to save window state (kept dirty for retry): {e}"),
+                            );
+                        }
+                    }
+                    if st.dirty_gen != st.saved_gen && st.deadline.is_none() && st.tracker.is_dirty() {
+                        // Keep retry eligible on next scheduled event or explicit flush
+                        let _ = debounce;
+                    }
+                    cvar.notify_all();
+                }
+            });
+        Self { shared }
+    }
+
+    pub fn schedule_snapshot(
+        &self,
+        minimized: bool,
+        maximized: bool,
+        inner_size: Option<(u32, u32)>,
+        outer_pos: Option<(i32, i32)>,
+    ) -> bool {
+        let (lock, cvar) = &*self.shared;
+        let mut st = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let changed = st.tracker.record_snapshot(minimized, maximized, inner_size, outer_pos);
+        if changed {
+            st.dirty_gen = st.dirty_gen.wrapping_add(1);
+            st.deadline = Some(Instant::now() + Duration::from_millis(SAVE_DEBOUNCE_MS));
+            cvar.notify_all();
         }
+        changed
+    }
+
+    pub fn flush_blocking(&self, timeout: Duration) {
+        let (lock, cvar) = &*self.shared;
+        let mut st = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        st.flush_requested = true;
+        st.deadline = None;
+        cvar.notify_all();
+        let wait_until = Instant::now() + timeout;
+        while st.flush_requested || st.in_flight {
+            let now = Instant::now();
+            if now >= wait_until {
+                break;
+            }
+            let (g, _) = match cvar.wait_timeout(st, wait_until - now) {
+                Ok(r) => r,
+                Err(e) => e.into_inner(),
+            };
+            st = g;
+        }
+    }
+
+    #[cfg(test)]
+    fn is_dirty(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        lock.lock().map(|st| st.tracker.is_dirty()).unwrap_or(false)
     }
 }
 
@@ -359,80 +516,22 @@ pub fn restore_and_track_main_window(window: &WebviewWindow) {
     }
     let _ = window.set_focus();
 
-    let tracker = Arc::new(Mutex::new(WindowStateTracker::new(initial_state)));
-    let save_gen = Arc::new(AtomicU64::new(0));
+    let writer = DebouncedWindowStateWriter::spawn(initial_state, path);
     let win_for_events = window.clone();
 
     window.on_window_event(move |event| match event {
         WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
             let (minimized, maximized, inner_size, outer_pos) = capture_window_snapshot(&win_for_events);
-            let changed = tracker
-                .lock()
-                .map(|mut t| t.record_snapshot(minimized, maximized, inner_size, outer_pos))
-                .unwrap_or(false);
-            if changed {
-                let gen = save_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let save_gen_c = Arc::clone(&save_gen);
-                let tracker_c = Arc::clone(&tracker);
-                let path_c = path.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(SAVE_DEBOUNCE_MS));
-                    if save_gen_c.load(Ordering::SeqCst) != gen {
-                        return;
-                    }
-                    let snapshot = tracker_c
-                        .lock()
-                        .ok()
-                        .and_then(|mut t| t.take_dirty_snapshot());
-                    if let Some(st) = snapshot {
-                        if let Err(e) = st.save_atomic(&path_c) {
-                            okm_core::logging::append_default_log(
-                                "warn",
-                                "window-state",
-                                &format!("Failed to save window state: {e}"),
-                            );
-                        }
-                    }
-                });
-            }
+            writer.schedule_snapshot(minimized, maximized, inner_size, outer_pos);
         }
         WindowEvent::CloseRequested { .. } => {
             let (minimized, maximized, inner_size, outer_pos) = capture_window_snapshot(&win_for_events);
-            let snapshot = tracker.lock().ok().and_then(|mut t| {
-                let _ = t.record_snapshot(minimized, maximized, inner_size, outer_pos);
-                t.take_dirty_snapshot().or_else(|| {
-                    if !path.is_file() {
-                        Some(t.snapshot())
-                    } else {
-                        None
-                    }
-                })
-            });
-            if let Some(st) = snapshot {
-                if let Err(e) = st.save_atomic(&path) {
-                    okm_core::logging::append_default_log(
-                        "warn",
-                        "window-state",
-                        &format!("Failed to flush window state on close: {e}"),
-                    );
-                }
-            }
+            writer.schedule_snapshot(minimized, maximized, inner_size, outer_pos);
+            writer.flush_blocking(Duration::from_secs(2));
         }
         WindowEvent::Destroyed => {
             // Do not re-query HWND during destruction; only flush any remaining dirty snapshot.
-            let snapshot = tracker
-                .lock()
-                .ok()
-                .and_then(|mut t| t.take_dirty_snapshot());
-            if let Some(st) = snapshot {
-                if let Err(e) = st.save_atomic(&path) {
-                    okm_core::logging::append_default_log(
-                        "warn",
-                        "window-state",
-                        &format!("Failed to flush window state on destroy: {e}"),
-                    );
-                }
-            }
+            writer.flush_blocking(Duration::from_secs(2));
         }
         _ => {}
     });
@@ -655,5 +754,64 @@ mod tests {
                 maximized: true,
             }
         );
+    }
+
+    #[test]
+    fn debounced_writer_coalesces_burst_and_flushes_on_close() {
+        let path = unique_temp_path("burst");
+        let writer = DebouncedWindowStateWriter::spawn(
+            WindowState {
+                width: 1000,
+                height: 700,
+                x: Some(10),
+                y: Some(20),
+                maximized: false,
+            },
+            path.clone(),
+        );
+        for i in 0..20u32 {
+            writer.schedule_snapshot(false, false, Some((1000 + i * 5, 700 + i * 3)), Some((50 + i as i32, 60)));
+        }
+        writer.flush_blocking(Duration::from_secs(2));
+        let saved = WindowState::load(&path).unwrap();
+        assert_eq!(saved.width, 1000 + 19 * 5);
+        assert_eq!(saved.height, 700 + 19 * 3);
+        assert_eq!(saved.x, Some(69));
+        assert!(!writer.is_dirty());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn debounced_writer_preserves_dirty_flag_and_retries_after_write_failure() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let path = unique_temp_path("dirty_retry");
+        let initial = WindowState {
+            width: 1000,
+            height: 700,
+            x: Some(10),
+            y: Some(20),
+            maximized: false,
+        };
+        initial.save_atomic(&path).unwrap();
+        let writer = DebouncedWindowStateWriter::spawn(initial, path.clone());
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        writer.schedule_snapshot(false, false, Some((1440, 900)), Some((100, 120)));
+        writer.flush_blocking(Duration::from_secs(2));
+        assert!(writer.is_dirty(), "dirty flag must remain set after failed save");
+        drop(lock);
+        assert_eq!(WindowState::load(&path).unwrap().width, 1000);
+
+        writer.flush_blocking(Duration::from_secs(2));
+        assert!(!writer.is_dirty(), "dirty flag should clear after retry succeeds");
+        assert_eq!(WindowState::load(&path).unwrap().width, 1440);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

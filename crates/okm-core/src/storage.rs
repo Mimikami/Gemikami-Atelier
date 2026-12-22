@@ -250,6 +250,86 @@ pub fn backup_corrupted_file(path: &Path) -> Result<PathBuf, CoreError> {
     Ok(target)
 }
 
+/// Atomically writes `bytes` to `path` via a unique same-directory temp file and
+/// `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on Windows without
+/// ever deleting the existing destination file first.
+pub fn write_bytes_atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut f, bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    let replace_res = {
+        #[cfg(windows)]
+        {
+            replace_file_windows(&tmp, path)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp, path)
+        }
+    };
+    if let Err(e) = replace_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(lp_existing: *const u16, lp_new: *const u16, dw_flags: u32) -> i32;
+    }
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut last_err = std::io::Error::last_os_error();
+    for delay_ms in [0u64, 10, 30] {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        last_err = std::io::Error::last_os_error();
+        if last_err.kind() != std::io::ErrorKind::PermissionDenied {
+            break;
+        }
+    }
+    Err(last_err)
+}
+
 pub fn load_lock_preset(game_id: &str) -> Result<Vec<Value>, CoreError> {
     load_lock_preset_in(&default_data_dir(), game_id)
 }
@@ -355,5 +435,35 @@ mod tests {
         assert_ne!(bak1, bak2);
         assert_eq!(fs::read(&bak1).unwrap(), b"{broken-1");
         assert_eq!(fs::read(&bak2).unwrap(), b"{broken-2");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_bytes_atomic_replace_preserves_existing_file_on_failure() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TempDir::new("storage_replace_lock");
+        let target = dir.0.join("state.json");
+        fs::write(&target, b"ORIGINAL_BYTES").unwrap();
+
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&target)
+            .unwrap();
+        assert!(write_bytes_atomic_replace(&target, b"NEW_BYTES").is_err());
+        drop(lock);
+
+        assert_eq!(fs::read(&target).unwrap(), b"ORIGINAL_BYTES");
+        let leftover_tmp: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty(), "temp file leaked: {leftover_tmp:?}");
+
+        write_bytes_atomic_replace(&target, b"NEW_BYTES").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"NEW_BYTES");
     }
 }

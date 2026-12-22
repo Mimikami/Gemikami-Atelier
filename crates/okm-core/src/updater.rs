@@ -66,16 +66,8 @@ impl UpdateSettings {
     }
 
     pub fn save_atomic(&self, path: &Path) -> Result<(), CoreError> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
         let text = serde_json::to_string_pretty(self)?;
-        fs::write(&tmp, text)?;
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp, path)?;
+        crate::storage::write_bytes_atomic_replace(path, text.as_bytes())?;
         Ok(())
     }
 }
@@ -158,16 +150,8 @@ fn read_update_state_in(install_root: &Path) -> Option<UpdateTaskState> {
 
 fn write_update_state_in(install_root: &Path, state: &UpdateTaskState) -> Result<(), CoreError> {
     let p = update_state_path_in(install_root);
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let text = serde_json::to_string_pretty(state)?;
-    let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, text.as_bytes())?;
-    if p.exists() {
-        let _ = fs::remove_file(&p);
-    }
-    fs::rename(&tmp, &p)?;
+    crate::storage::write_bytes_atomic_replace(&p, text.as_bytes())?;
     Ok(())
 }
 
