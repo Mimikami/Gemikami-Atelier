@@ -15,6 +15,166 @@ struct AobPattern {
     std::vector<bool> mask; // true = exact match, false = wildcard (??)
 };
 
+inline void append_utf8_codepoint(uint32_t cp, std::string& out) {
+    if (cp <= 0x7F) {
+        out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0x10FFFF) {
+        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+}
+
+inline bool parse_json_string_at(const std::string& json, size_t& i, std::string& out) {
+    if (i >= json.size() || json[i] != '"') return false;
+    ++i;
+    out.clear();
+    while (i < json.size()) {
+        char c = json[i++];
+        if (c == '"') return true;
+        if (c == '\\' && i < json.size()) {
+            char esc = json[i++];
+            switch (esc) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                case 'u': {
+                    if (i + 4 <= json.size()) {
+                        unsigned int u1 = 0;
+                        if (std::sscanf(json.substr(i, 4).c_str(), "%4x", &u1) == 1) {
+                            i += 4;
+                            if (u1 >= 0xD800 && u1 <= 0xDBFF && i + 6 <= json.size() &&
+                                json[i] == '\\' && json[i + 1] == 'u') {
+                                unsigned int u2 = 0;
+                                if (std::sscanf(json.substr(i + 2, 4).c_str(), "%4x", &u2) == 1 &&
+                                    u2 >= 0xDC00 && u2 <= 0xDFFF) {
+                                    i += 6;
+                                    uint32_t cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
+                                    append_utf8_codepoint(cp, out);
+                                    break;
+                                }
+                            }
+                            append_utf8_codepoint(u1, out);
+                        }
+                    }
+                    break;
+                }
+                default: out.push_back(esc); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+inline void skip_json_ws(const std::string& json, size_t& i) {
+    while (i < json.size() &&
+           (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) {
+        ++i;
+    }
+}
+
+inline bool skip_json_value(const std::string& json, size_t& i) {
+    skip_json_ws(json, i);
+    if (i >= json.size()) return false;
+    char ch = json[i];
+    if (ch == '"') {
+        ++i;
+        while (i < json.size()) {
+            char c = json[i++];
+            if (c == '\\') {
+                if (i < json.size()) ++i;
+            } else if (c == '"') {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (ch == '{' || ch == '[') {
+        int depth = 0;
+        bool in_str = false;
+        while (i < json.size()) {
+            char c = json[i++];
+            if (in_str) {
+                if (c == '\\') {
+                    if (i < json.size()) ++i;
+                } else if (c == '"') {
+                    in_str = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                in_str = true;
+            } else if (c == '{' || c == '[') {
+                ++depth;
+            } else if (c == '}' || c == ']') {
+                --depth;
+                if (depth == 0) return true;
+            }
+        }
+        return false;
+    }
+    while (i < json.size() && json[i] != ',' && json[i] != '}' && json[i] != ']' &&
+           json[i] != ' ' && json[i] != '\t' && json[i] != '\r' && json[i] != '\n') {
+        ++i;
+    }
+    return true;
+}
+
+inline size_t find_top_level_json_value_pos(const std::string& json, const std::string& key) {
+    size_t i = 0;
+    skip_json_ws(json, i);
+    if (i >= json.size() || json[i] != '{') return std::string::npos;
+    ++i;
+    std::string cur_key;
+    while (i < json.size()) {
+        skip_json_ws(json, i);
+        while (i < json.size() && json[i] == ',') {
+            ++i;
+            skip_json_ws(json, i);
+        }
+        if (i >= json.size() || json[i] == '}') return std::string::npos;
+        if (!parse_json_string_at(json, i, cur_key)) return std::string::npos;
+        skip_json_ws(json, i);
+        if (i >= json.size() || json[i] != ':') return std::string::npos;
+        ++i;
+        skip_json_ws(json, i);
+        if (cur_key == key) return i;
+        if (!skip_json_value(json, i)) return std::string::npos;
+    }
+    return std::string::npos;
+}
+
+inline std::string extract_top_level_json_string(const std::string& json, const std::string& key) {
+    size_t pos = find_top_level_json_value_pos(json, key);
+    if (pos == std::string::npos || pos >= json.size() || json[pos] != '"') return {};
+    std::string out;
+    if (!parse_json_string_at(json, pos, out)) return {};
+    return out;
+}
+
+inline bool extract_top_level_json_bool(const std::string& json, const std::string& key, bool default_val = false) {
+    size_t pos = find_top_level_json_value_pos(json, key);
+    if (pos == std::string::npos) return default_val;
+    if (json.compare(pos, 4, "true") == 0) return true;
+    if (json.compare(pos, 5, "false") == 0) return false;
+    return default_val;
+}
+
 inline std::string extract_json_string(const std::string& json, const std::string& key) {
     std::string needle = "\"" + key + "\"";
     auto pos = json.find(needle);

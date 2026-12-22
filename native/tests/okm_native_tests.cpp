@@ -6,6 +6,7 @@
 #include "okm_common.hpp"
 #include "aob_scanner.hpp"
 #include "wolf_save_path.hpp"
+#include "wolf_staged_dict.hpp"
 
 namespace {
 
@@ -127,12 +128,136 @@ void test_wolf_save_path() {
         cfg, L"D:\\Downloads\\藍華絢濫(Ver1.00)\\Data\\BasicData.wolf", mapped));
 }
 
+void test_wolf_staged_dict() {
+    okm::wolf_dict::WolfTransDictData active;
+    okm::wolf_dict::StagedWolfTransDict staged;
+    auto refs = [&]() {
+        return okm::wolf_dict::WolfDictRefs{
+            active.dict, active.dict_w, active.outputs_w, active.outputs_raw, active.output_sigs
+        };
+    };
+    auto insert_simple = [](okm::wolf_dict::WolfDictRefs& target, const std::string& k, const std::string& v) -> bool {
+        if (k.empty() || v.empty()) return false;
+        target.dict[k] = v;
+        target.outputs_raw.insert(v);
+        return true;
+    };
+
+    // 1. Seed initial active dictionary (legacy replace:true) including literal control-key names
+    //    ("replace", "staged", "commit", "abort", "txId") BEFORE top-level flags (serde_json BTreeMap order).
+    auto r0 = okm::wolf_dict::apply_set_entries_params(
+        R"({"entries":{"old":"prev","replace":"t1","staged":"t2","commit":"t3","abort":"t4","txId":"fake"},"replace":true})",
+        refs(),
+        staged,
+        insert_simple
+    );
+    EXPECT_TRUE(r0.ok);
+    EXPECT_TRUE(!r0.aborted && !r0.staged && !r0.committed);
+    EXPECT_EQ(active.dict.size(), static_cast<size_t>(6));
+    EXPECT_EQ(active.dict["old"], std::string("prev"));
+    EXPECT_EQ(active.dict["replace"], std::string("t1"));
+
+    // 2. Uninitialized staged continuation (replace:false without active staged tx) must fail & preserve active dict.
+    auto r_uninit = okm::wolf_dict::apply_set_entries_params(
+        R"({"commit":true,"entries":{"rogue":"bad"},"replace":false,"staged":true,"txId":"tx-orphan"})",
+        refs(),
+        staged,
+        insert_simple
+    );
+    EXPECT_TRUE(!r_uninit.ok);
+    EXPECT_TRUE(r_uninit.error.find("not initialized") != std::string::npos);
+    EXPECT_EQ(active.dict.size(), static_cast<size_t>(6));
+    EXPECT_EQ(active.dict["old"], std::string("prev"));
+
+    // 3. Multi-batch staged chunk 1 with colliding entry keys ("abort", "replace", "staged", "txId") + abort.
+    auto r_st1 = okm::wolf_dict::apply_set_entries_params(
+        R"({"commit":false,"entries":{"abort":"中止","replace":"替换","staged":"阶段","txId":"编号"},"replace":true,"staged":true,"txId":"tx-1"})",
+        refs(),
+        staged,
+        insert_simple
+    );
+    EXPECT_TRUE(r_st1.ok && r_st1.staged && !r_st1.committed && !r_st1.aborted);
+    EXPECT_EQ(r_st1.staged_size, static_cast<size_t>(4));
+    EXPECT_EQ(active.dict.size(), static_cast<size_t>(6)); // active untouched
+
+    // Wrong txId on continuation must fail and preserve both active & staged.
+    auto r_bad_tx = okm::wolf_dict::apply_set_entries_params(
+        R"({"commit":true,"entries":{"k2":"v2"},"replace":false,"staged":true,"txId":"tx-wrong"})",
+        refs(),
+        staged,
+        insert_simple
+    );
+    EXPECT_TRUE(!r_bad_tx.ok);
+    EXPECT_TRUE(r_bad_tx.error.find("txId mismatch") != std::string::npos);
+    EXPECT_TRUE(staged.active);
+    EXPECT_EQ(active.dict.size(), static_cast<size_t>(6));
+
+    // Missing txId when staged tx has txId must also fail.
+    auto r_empty_tx = okm::wolf_dict::apply_set_entries_params(
+        R"({"commit":true,"entries":{"k2":"v2"},"replace":false,"staged":true})",
+        refs(),
+        staged,
+        insert_simple
+    );
+    EXPECT_TRUE(!r_empty_tx.ok);
+    EXPECT_TRUE(staged.active);
+    EXPECT_EQ(active.dict.size(), static_cast<size_t>(6));
+
+    // Abort clears staged buffer while preserving active dict.
+    auto r_abort = okm::wolf_dict::apply_set_entries_params(
+        R"({"abort":true,"entries":{},"txId":"tx-1"})",
+        refs(),
+        staged,
+        insert_simple
+    );
+    EXPECT_TRUE(r_abort.ok && r_abort.aborted);
+    EXPECT_TRUE(!staged.active);
+    EXPECT_EQ(active.dict.size(), static_cast<size_t>(6));
+    EXPECT_EQ(active.dict["old"], std::string("prev"));
+
+    // 4. Full 2-batch staged commit atomically swaps active dict even with colliding keys & escaped braces.
+    auto r_c1 = okm::wolf_dict::apply_set_entries_params(
+        R"({"commit":false,"entries":{"replace":"替换}","commit":"{提交}"},"replace":true,"staged":true,"txId":"tx-2"})",
+        refs(),
+        staged,
+        insert_simple
+    );
+    EXPECT_TRUE(r_c1.ok && r_c1.staged);
+    EXPECT_EQ(active.dict["old"], std::string("prev"));
+
+    auto r_c2 = okm::wolf_dict::apply_set_entries_params(
+        R"({"commit":true,"entries":{"abort":"\"中止\"","staged":"阶段"},"replace":false,"staged":true,"txId":"tx-2"})",
+        refs(),
+        staged,
+        insert_simple
+    );
+    EXPECT_TRUE(r_c2.ok && r_c2.committed && r_c2.did_apply_active);
+    EXPECT_TRUE(!staged.active);
+    EXPECT_EQ(active.dict.size(), static_cast<size_t>(4));
+    EXPECT_TRUE(active.dict.find("old") == active.dict.end());
+    EXPECT_EQ(active.dict["replace"], std::string("替换}"));
+    EXPECT_EQ(active.dict["commit"], std::string("{提交}"));
+    EXPECT_EQ(active.dict["abort"], std::string("\"中止\""));
+    EXPECT_EQ(active.dict["staged"], std::string("阶段"));
+
+    // 5. Empty dict staged commit clears active dict cleanly.
+    auto r_empty_commit = okm::wolf_dict::apply_set_entries_params(
+        R"({"commit":true,"entries":{},"replace":true,"staged":true,"txId":"tx-empty"})",
+        refs(),
+        staged,
+        insert_simple
+    );
+    EXPECT_TRUE(r_empty_commit.ok && r_empty_commit.committed);
+    EXPECT_EQ(active.dict.size(), static_cast<size_t>(0));
+}
+
 } // namespace
 
 int main() {
     test_json_helpers();
     test_aob_scanner();
     test_wolf_save_path();
+    test_wolf_staged_dict();
     if (g_failures > 0) {
         std::fprintf(stderr, "okm_native_tests FAILED (%d assertions)\n", g_failures);
         return 1;

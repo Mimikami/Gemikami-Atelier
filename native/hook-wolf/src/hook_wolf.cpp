@@ -27,6 +27,7 @@
 #include "okm_early_log.hpp"
 #include "okm_jp_locale.hpp"
 #include "wolf_save_path.hpp"
+#include "wolf_staged_dict.hpp"
 
 namespace {
 
@@ -122,16 +123,7 @@ std::unordered_map<std::wstring, std::wstring> g_trans_dict_w;
 std::unordered_set<std::wstring> g_trans_outputs_w;
 std::unordered_set<std::string> g_trans_outputs_raw;
 std::unordered_set<std::string> g_trans_output_sigs;
-struct StagedWolfTransDict {
-    bool active = false;
-    std::string tx_id;
-    std::unordered_map<std::string, std::string> dict;
-    std::unordered_map<std::wstring, std::wstring> dict_w;
-    std::unordered_set<std::wstring> outputs_w;
-    std::unordered_set<std::string> outputs_raw;
-    std::unordered_set<std::string> output_sigs;
-};
-StagedWolfTransDict g_trans_staged;
+okm::wolf_dict::StagedWolfTransDict g_trans_staged;
 std::deque<std::pair<std::string, std::string>> g_trans_captured;
 std::unordered_set<std::string> g_trans_captured_set;
 std::atomic<uint64_t> g_trans_hits{0};
@@ -2221,98 +2213,6 @@ std::string trim_ascii_ws(const std::string& s) {
     size_t b = s.size();
     while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
     return s.substr(a, b - a);
-}
-
-void append_utf8_cp(uint32_t cp, std::string& out) {
-    if (cp <= 0x7F) {
-        out.push_back(static_cast<char>(cp));
-    } else if (cp <= 0x7FF) {
-        out.push_back(static_cast<char>(0xC0 | ((cp >> 6) & 0x1F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0xFFFF) {
-        out.push_back(static_cast<char>(0xE0 | ((cp >> 12) & 0x0F)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    } else if (cp <= 0x10FFFF) {
-        out.push_back(static_cast<char>(0xF0 | ((cp >> 18) & 0x07)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-        out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-    }
-}
-
-bool parse_json_str_at(const std::string& s, size_t& i, std::string& out) {
-    if (i >= s.size() || s[i] != '"') return false;
-    ++i;
-    out.clear();
-    while (i < s.size()) {
-        char c = s[i++];
-        if (c == '"') return true;
-        if (c == '\\' && i < s.size()) {
-            char e = s[i++];
-            switch (e) {
-                case '"': out.push_back('"'); break;
-                case '\\': out.push_back('\\'); break;
-                case '/': out.push_back('/'); break;
-                case 'b': out.push_back('\b'); break;
-                case 'f': out.push_back('\f'); break;
-                case 'n': out.push_back('\n'); break;
-                case 'r': out.push_back('\r'); break;
-                case 't': out.push_back('\t'); break;
-                case 'u': {
-                    if (i + 4 <= s.size()) {
-                        unsigned int u1 = 0;
-                        if (std::sscanf(s.substr(i, 4).c_str(), "%4x", &u1) == 1) {
-                            i += 4;
-                            if (u1 >= 0xD800 && u1 <= 0xDBFF && i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
-                                unsigned int u2 = 0;
-                                if (std::sscanf(s.substr(i + 2, 4).c_str(), "%4x", &u2) == 1 && u2 >= 0xDC00 && u2 <= 0xDFFF) {
-                                    i += 6;
-                                    uint32_t cp = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
-                                    append_utf8_cp(cp, out);
-                                    break;
-                                }
-                            }
-                            append_utf8_cp(u1, out);
-                        }
-                    }
-                    break;
-                }
-                default: out.push_back(e); break;
-            }
-        } else {
-            out.push_back(c);
-        }
-    }
-    return false;
-}
-
-std::unordered_map<std::string, std::string> parse_json_string_map(const std::string& json, const std::string& key) {
-    std::unordered_map<std::string, std::string> res;
-    std::string pat = "\"" + key + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string::npos) return res;
-    pos += pat.size();
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n' || json[pos] == ':')) ++pos;
-    if (pos >= json.size() || json[pos] != '{') return res;
-    ++pos;
-    while (pos < json.size()) {
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n' || json[pos] == ',')) ++pos;
-        if (pos >= json.size() || json[pos] == '}') break;
-        std::string k, v;
-        if (!parse_json_str_at(json, pos, k)) break;
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n' || json[pos] == ':')) ++pos;
-        if (pos < json.size() && json[pos] == '"') {
-            if (!parse_json_str_at(json, pos, v)) break;
-            if (!k.empty() && !v.empty()) {
-                res[std::move(k)] = std::move(v);
-            }
-        } else {
-            // skip non-string value
-            while (pos < json.size() && json[pos] != ',' && json[pos] != '}') ++pos;
-        }
-    }
-    return res;
 }
 
 bool wolf_is_single_junk_w(const std::wstring& w) {
@@ -4499,114 +4399,49 @@ std::string handle_translation_configure_rpc(const std::string& p) {
 }
 
 std::string handle_translation_set_entries_rpc(const std::string& p, std::string* err_out) {
-    bool replace = okm::extract_json_bool(p, "replace", false);
-    bool staged = okm::extract_json_bool(p, "staged", false);
-    bool commit = okm::extract_json_bool(p, "commit", false);
-    bool abort_tx = okm::extract_json_bool(p, "abort", false);
-    std::string tx_id = okm::extract_json_string(p, "txId");
-
-    if (abort_tx) {
-        size_t dict_sz = 0;
-        {
-            std::lock_guard<std::mutex> lk(g_trans_mu);
-            if (g_trans_staged.active && (tx_id.empty() || g_trans_staged.tx_id.empty() || g_trans_staged.tx_id == tx_id)) {
-                g_trans_staged = StagedWolfTransDict{};
-            }
-            dict_sz = g_trans_dict.size();
-        }
-        std::ostringstream oss;
-        oss << "{\"ok\":1,\"aborted\":1,\"dictSize\":" << dict_sz << "}";
-        return oss.str();
-    }
-
-    auto incoming = parse_json_string_map(p, "entries");
-    size_t added = 0;
-    size_t dict_sz = 0;
-    size_t staged_sz = 0;
-    bool did_apply_active = false;
+    okm::wolf_dict::SetEntriesResult outcome;
     {
         std::lock_guard<std::mutex> lk(g_trans_mu);
-        if (staged || commit) {
-            if (replace || !g_trans_staged.active) {
-                g_trans_staged = StagedWolfTransDict{};
-                g_trans_staged.active = true;
-                g_trans_staged.tx_id = tx_id;
-            } else if (!tx_id.empty() && !g_trans_staged.tx_id.empty() && g_trans_staged.tx_id != tx_id) {
-                if (err_out) *err_out = "translation.setEntries staged txId mismatch";
-                return "{}";
-            }
-            for (const auto& kv : incoming) {
-                std::wstring kw = utf8_to_wide(kv.first);
-                std::wstring vw = utf8_to_wide(kv.second);
-                if (!kw.empty() && !vw.empty() && !wolf_is_single_junk_w(kw)) {
-                    g_trans_staged.dict[kv.first] = kv.second;
-                    g_trans_staged.dict_w[kw] = vw;
-                    g_trans_staged.outputs_w.insert(vw);
-                    g_trans_staged.outputs_raw.insert(kv.second);
-                    std::string stripped = strip_wolf_control_codes_u8(kv.second);
-                    if (!stripped.empty()) {
-                        g_trans_staged.outputs_raw.insert(stripped);
-                        std::string sig = wolf_extract_cjk_sig(stripped);
-                        if (!sig.empty()) g_trans_staged.output_sigs.insert(std::move(sig));
-                    }
-                    ++added;
+        okm::wolf_dict::WolfDictRefs active_refs{
+            g_trans_dict,
+            g_trans_dict_w,
+            g_trans_outputs_w,
+            g_trans_outputs_raw,
+            g_trans_output_sigs,
+        };
+        outcome = okm::wolf_dict::apply_set_entries_params(
+            p,
+            active_refs,
+            g_trans_staged,
+            [](okm::wolf_dict::WolfDictRefs& target, const std::string& k, const std::string& v) -> bool {
+                std::wstring kw = utf8_to_wide(k);
+                std::wstring vw = utf8_to_wide(v);
+                if (kw.empty() || vw.empty() || wolf_is_single_junk_w(kw)) {
+                    return false;
                 }
-            }
-            if (commit) {
-                g_trans_dict.swap(g_trans_staged.dict);
-                g_trans_dict_w.swap(g_trans_staged.dict_w);
-                g_trans_outputs_w.swap(g_trans_staged.outputs_w);
-                g_trans_outputs_raw.swap(g_trans_staged.outputs_raw);
-                g_trans_output_sigs.swap(g_trans_staged.output_sigs);
-                g_trans_staged = StagedWolfTransDict{};
-                did_apply_active = true;
-            } else {
-                staged_sz = g_trans_staged.dict.size();
-            }
-            dict_sz = g_trans_dict.size();
-        } else {
-            if (replace) {
-                g_trans_staged = StagedWolfTransDict{};
-                g_trans_dict.clear();
-                g_trans_dict_w.clear();
-                g_trans_outputs_w.clear();
-                g_trans_outputs_raw.clear();
-                g_trans_output_sigs.clear();
-            }
-            for (const auto& kv : incoming) {
-                std::wstring kw = utf8_to_wide(kv.first);
-                std::wstring vw = utf8_to_wide(kv.second);
-                if (!kw.empty() && !vw.empty() && !wolf_is_single_junk_w(kw)) {
-                    g_trans_dict[kv.first] = kv.second;
-                    g_trans_dict_w[kw] = vw;
-                    g_trans_outputs_w.insert(vw);
-                    g_trans_outputs_raw.insert(kv.second);
-                    std::string stripped = strip_wolf_control_codes_u8(kv.second);
-                    if (!stripped.empty()) {
-                        g_trans_outputs_raw.insert(stripped);
-                        std::string sig = wolf_extract_cjk_sig(stripped);
-                        if (!sig.empty()) g_trans_output_sigs.insert(std::move(sig));
-                    }
-                    ++added;
+                target.dict[k] = v;
+                target.dict_w[kw] = vw;
+                target.outputs_w.insert(vw);
+                target.outputs_raw.insert(v);
+                std::string stripped = strip_wolf_control_codes_u8(v);
+                if (!stripped.empty()) {
+                    target.outputs_raw.insert(stripped);
+                    std::string sig = wolf_extract_cjk_sig(stripped);
+                    if (!sig.empty()) target.output_sigs.insert(std::move(sig));
                 }
+                return true;
             }
-            did_apply_active = added > 0;
-            dict_sz = g_trans_dict.size();
-        }
+        );
     }
-    if (did_apply_active && g_trans_enabled.load()) {
-        if (dict_sz > 0) apply_wolf_db_translations();
+    if (!outcome.ok) {
+        if (err_out) *err_out = outcome.error;
+        return "{}";
+    }
+    if (outcome.did_apply_active && g_trans_enabled.load()) {
+        if (outcome.dict_size > 0) apply_wolf_db_translations();
         sync_wolf_window_title();
     }
-    std::ostringstream oss;
-    if (staged && !commit) {
-        oss << "{\"ok\":1,\"added\":" << added << ",\"staged\":1,\"stagedSize\":" << staged_sz << ",\"dictSize\":" << dict_sz << "}";
-    } else if (commit) {
-        oss << "{\"ok\":1,\"added\":" << added << ",\"committed\":1,\"dictSize\":" << dict_sz << "}";
-    } else {
-        oss << "{\"ok\":1,\"added\":" << added << ",\"dictSize\":" << dict_sz << "}";
-    }
-    return oss.str();
+    return outcome.to_json();
 }
 
 std::string handle_translation_poll_captured_rpc(const std::string& p) {
