@@ -2,6 +2,7 @@ mod launcher;
 mod translation_runtime;
 mod unpacker_runtime;
 mod updater_runtime;
+mod window_state;
 
 use launcher::{
     attach_running_process, launch_game_entry, LaunchLogEntry, LaunchResult,
@@ -1971,6 +1972,9 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState::new())
         .setup(|app| {
+            if let Some(main_window) = app.get_webview_window("main") {
+                window_state::restore_and_track_main_window(&main_window);
+            }
             let app_handle = app.handle().clone();
             let mut rx = app.state::<AppState>().sessions.subscribe();
             let translation_rt = Arc::clone(&app.state::<AppState>().translation);
