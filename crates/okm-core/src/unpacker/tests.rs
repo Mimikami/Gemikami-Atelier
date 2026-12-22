@@ -1001,3 +1001,66 @@ fn audit_renamed_volumes_default_output_survives_assembled_drop() {
     assert!(marker.is_file(), "output must survive AssembledVolumes drop");
     assert_eq!(fs::read(&marker).unwrap(), b"persisted");
 }
+
+#[test]
+fn audit_7z_listing_retains_all_three_entries() {
+    use super::engines::{list_archive_7z, EngineKind};
+    use std::{process::Command, time::Duration};
+    let engines = resolve_engines(&UnpackSettings::default());
+    let Some(engine) = engines
+        .iter()
+        .find(|e| e.available && e.kind == EngineKind::SevenZip)
+    else {
+        eprintln!("Skipping 7z listing fixture because 7z is unavailable");
+        return;
+    };
+    let td = TempDir::new("listing");
+    let names = ["first.txt", "second.txt", "third.txt"];
+    for name in names {
+        fs::write(td.path().join(name), name).unwrap();
+    }
+    let arc = td.path().join("sample.7z");
+    let created = Command::new(&engine.path)
+        .current_dir(td.path())
+        .args(["a", "-t7z", "sample.7z"])
+        .args(names)
+        .output()
+        .unwrap();
+    assert!(created.status.success());
+    let listing = list_archive_7z(engine, &arc, "", "7z", Duration::from_secs(5)).unwrap();
+    let mut actual: Vec<_> = listing.iter().map(|it| it.path.as_str()).collect();
+    actual.sort();
+    assert_eq!(actual, names);
+}
+
+#[test]
+fn seven_zip_tech_list_parser_handles_no_blank_lines_dirs_and_over_400_lines() {
+    use super::engines::SevenZipTechListParser;
+
+    let mut parser = SevenZipTechListParser::default();
+    parser.push_line("Listing archive: sample.7z");
+    parser.push_line("Volume Index = 0");
+    parser.push_line("----------");
+    // Mix directory + 60 files (>400 lines total) without blank lines between entries
+    parser.push_line("Path = sub");
+    parser.push_line("Folder = +");
+    parser.push_line("Size = 0");
+    for i in 0..60 {
+        parser.push_line(&format!("Path = sub/file_{i:02}.txt"));
+        parser.push_line("Folder = -");
+        parser.push_line(&format!("Size = {}", i + 10));
+        parser.push_line("Encrypted = +");
+        parser.push_line("Method = LZMA2:12");
+        parser.push_line("Attributes = A");
+        parser.push_line("CRC = 12345678");
+    }
+    let items = parser.finish();
+    assert_eq!(items.len(), 61);
+    assert!(items[0].is_folder && items[0].path == "sub");
+    assert_eq!(items[1].path, "sub/file_00.txt");
+    assert_eq!(items[1].size, 10);
+    assert!(items[1].encrypted);
+    assert_eq!(items[1].volume_index, Some(0));
+    assert_eq!(items[60].path, "sub/file_59.txt");
+    assert_eq!(items[60].size, 69);
+}

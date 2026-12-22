@@ -368,18 +368,33 @@ pub(crate) fn is_safe_7z_entry_filter(entry: &str) -> bool {
 fn spawn_lossy_line_reader<R: Read + Send + 'static>(
     stream: R,
     tx: std::sync::mpsc::Sender<String>,
+    preserve_empty_lines: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stream);
         let mut buf = [0u8; 4096];
         let mut pending = Vec::new();
+        let mut last_was_cr = false;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
                     for &b in &buf[..n] {
-                        if b == b'\n' || b == b'\r' {
-                            if !pending.is_empty() {
+                        if b == b'\n' {
+                            if last_was_cr {
+                                last_was_cr = false;
+                                continue;
+                            }
+                            if !pending.is_empty() || preserve_empty_lines {
+                                let s = String::from_utf8_lossy(&pending).into_owned();
+                                pending.clear();
+                                if tx.send(s).is_err() {
+                                    return;
+                                }
+                            }
+                        } else if b == b'\r' {
+                            last_was_cr = true;
+                            if !pending.is_empty() || preserve_empty_lines {
                                 let s = String::from_utf8_lossy(&pending).into_owned();
                                 pending.clear();
                                 if tx.send(s).is_err() {
@@ -387,6 +402,7 @@ fn spawn_lossy_line_reader<R: Read + Send + 'static>(
                                 }
                             }
                         } else {
+                            last_was_cr = false;
                             pending.push(b);
                             if pending.len() >= 16_384 {
                                 let s = String::from_utf8_lossy(&pending).into_owned();
@@ -416,6 +432,21 @@ pub fn run_engine_process<F>(
     cancel: &AtomicBool,
     timeout: Option<Duration>,
     abort_on_wrong_pw: bool,
+    on_line: F,
+) -> Result<ProcessRunResult, CoreError>
+where
+    F: FnMut(&str) -> bool,
+{
+    run_engine_process_opts(exe, args, cancel, timeout, abort_on_wrong_pw, false, on_line)
+}
+
+fn run_engine_process_opts<F>(
+    exe: &str,
+    args: &[String],
+    cancel: &AtomicBool,
+    timeout: Option<Duration>,
+    abort_on_wrong_pw: bool,
+    preserve_empty_lines: bool,
     mut on_line: F,
 ) -> Result<ProcessRunResult, CoreError>
 where
@@ -440,8 +471,8 @@ where
     let stderr = child.stderr.take();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
 
-    let t_err = stderr.map(|err| spawn_lossy_line_reader(err, tx.clone()));
-    let t_out = stdout.map(|out| spawn_lossy_line_reader(out, tx));
+    let t_err = stderr.map(|err| spawn_lossy_line_reader(err, tx.clone(), preserve_empty_lines));
+    let t_out = stdout.map(|out| spawn_lossy_line_reader(out, tx, preserve_empty_lines));
 
     let started = Instant::now();
     let mut output_lines = Vec::new();
@@ -609,6 +640,101 @@ pub fn build_extract_args(
 }
 
 /// Parses `7z l -slt` output into structured technical entries.
+const MAX_TECH_LIST_ENTRIES: usize = 50_000;
+
+/// Streaming parser for `7z l -slt` technical listing output.
+/// Splits records on `----------`, blank lines, and new `Path = ` headers so entries
+/// are never dropped even if blank lines are stripped or output exceeds UI log limits.
+#[derive(Default)]
+pub struct SevenZipTechListParser {
+    items: Vec<TechnicalEntry>,
+    cur: Option<TechnicalEntry>,
+    in_entries: bool,
+    top_volume_index: Option<u32>,
+}
+
+impl SevenZipTechListParser {
+    pub fn push_line(&mut self, line: &str) -> bool {
+        if self.items.len() >= MAX_TECH_LIST_ENTRIES {
+            return false;
+        }
+        if line.starts_with("----------") {
+            self.in_entries = true;
+            if let Some(prev) = self.cur.take() {
+                if !prev.path.is_empty() {
+                    self.items.push(prev);
+                }
+            }
+            self.cur = Some(TechnicalEntry::default());
+            return true;
+        }
+        if let Some((k, v)) = line.split_once(" = ") {
+            if !self.in_entries {
+                if k == "Volume Index" {
+                    self.top_volume_index = v.trim().parse::<u32>().ok();
+                }
+                return true;
+            }
+            if k == "Path" {
+                if let Some(prev) = self.cur.as_ref() {
+                    if !prev.path.is_empty() {
+                        let finished = self.cur.take().unwrap();
+                        self.items.push(finished);
+                        if self.items.len() >= MAX_TECH_LIST_ENTRIES {
+                            return false;
+                        }
+                    }
+                }
+                let entry = self.cur.get_or_insert_with(TechnicalEntry::default);
+                entry.path = v.to_string();
+                return true;
+            }
+            if let Some(ref mut e) = self.cur {
+                match k {
+                    "Size" => e.size = v.trim().parse::<u64>().unwrap_or(0),
+                    "Folder" => e.is_folder = v.trim() == "+",
+                    "Encrypted" => e.encrypted = v.trim() == "+",
+                    "Method" => e.method = v.to_string(),
+                    "Volume Index" => e.volume_index = v.trim().parse::<u32>().ok(),
+                    _ => {}
+                }
+            } else if k == "Volume Index" {
+                self.top_volume_index = v.trim().parse::<u32>().ok();
+            }
+        } else if line.trim().is_empty() && self.in_entries {
+            if let Some(prev) = self.cur.take() {
+                if !prev.path.is_empty() {
+                    self.items.push(prev);
+                }
+            }
+        }
+        true
+    }
+
+    pub fn finish(mut self) -> Vec<TechnicalEntry> {
+        if let Some(last) = self.cur.take() {
+            if !last.path.is_empty() && self.items.len() < MAX_TECH_LIST_ENTRIES {
+                self.items.push(last);
+            }
+        }
+        if self.items.is_empty() {
+            if let Some(vidx) = self.top_volume_index {
+                self.items.push(TechnicalEntry {
+                    volume_index: Some(vidx),
+                    ..Default::default()
+                });
+            }
+        } else if let Some(vidx) = self.top_volume_index {
+            for it in &mut self.items {
+                if it.volume_index.is_none() {
+                    it.volume_index = Some(vidx);
+                }
+            }
+        }
+        self.items
+    }
+}
+
 pub fn list_archive_7z(
     engine: &EngineInfo,
     archive: &Path,
@@ -636,7 +762,19 @@ pub fn list_archive_7z(
         args.push(format!("-t{fmt}"));
     }
     let cancel = AtomicBool::new(false);
-    let res = run_engine_process(&engine.path, &args, &cancel, Some(timeout), true, |_| true)?;
+    let mut parser = SevenZipTechListParser::default();
+    let res = run_engine_process_opts(
+        &engine.path,
+        &args,
+        &cancel,
+        Some(timeout),
+        true,
+        true,
+        |line| {
+            let _ = parser.push_line(line);
+            true
+        },
+    )?;
     if res.aborted_wrong_pw || res.timed_out || res.exit_code != 0 {
         return Err(CoreError::InvalidConfig(
             if res.aborted_wrong_pw {
@@ -646,71 +784,7 @@ pub fn list_archive_7z(
             },
         ));
     }
-    let mut items = Vec::new();
-    let mut cur: Option<TechnicalEntry> = None;
-    let mut in_entries = false;
-    let mut top_volume_index: Option<u32> = None;
-
-    for line in res.output.lines() {
-        if line.starts_with("----------") {
-            in_entries = true;
-            if let Some(prev) = cur.take() {
-                if !prev.path.is_empty() {
-                    items.push(prev);
-                }
-            }
-            cur = Some(TechnicalEntry::default());
-            continue;
-        }
-        if let Some((k, v)) = line.split_once(" = ") {
-            if !in_entries {
-                if k == "Volume Index" {
-                    top_volume_index = v.trim().parse::<u32>().ok();
-                }
-                continue;
-            }
-            if let Some(ref mut e) = cur {
-                match k {
-                    "Path" => e.path = v.to_string(),
-                    "Size" => e.size = v.trim().parse::<u64>().unwrap_or(0),
-                    "Folder" => e.is_folder = v.trim() == "+",
-                    "Encrypted" => e.encrypted = v.trim() == "+",
-                    "Method" => e.method = v.to_string(),
-                    "Volume Index" => e.volume_index = v.trim().parse::<u32>().ok(),
-                    _ => {}
-                }
-            } else if k == "Volume Index" {
-                top_volume_index = v.trim().parse::<u32>().ok();
-            }
-        } else if line.trim().is_empty() && in_entries {
-            if let Some(prev) = cur.take() {
-                if !prev.path.is_empty() {
-                    items.push(prev);
-                }
-            }
-            cur = Some(TechnicalEntry::default());
-        }
-    }
-    if let Some(last) = cur.take() {
-        if !last.path.is_empty() {
-            items.push(last);
-        }
-    }
-    if items.is_empty() {
-        if let Some(vidx) = top_volume_index {
-            items.push(TechnicalEntry {
-                volume_index: Some(vidx),
-                ..Default::default()
-            });
-        }
-    } else if let Some(vidx) = top_volume_index {
-        for it in &mut items {
-            if it.volume_index.is_none() {
-                it.volume_index = Some(vidx);
-            }
-        }
-    }
-    Ok(items)
+    Ok(parser.finish())
 }
 
 #[derive(Debug, Clone)]
@@ -753,7 +827,7 @@ fn probe_7z_extract_prefix(
         let err_flag = Arc::clone(&err_detected);
         std::thread::spawn(move || {
             let (tx, rx) = std::sync::mpsc::channel::<String>();
-            let reader_handle = spawn_lossy_line_reader(err, tx);
+            let reader_handle = spawn_lossy_line_reader(err, tx, false);
             for line in rx {
                 let low = line.to_ascii_lowercase();
                 if line_has_wrong_password(&line)
