@@ -138,14 +138,46 @@ pub fn update_state_path_in(install_root: &Path) -> PathBuf {
     install_root.join("data").join("update_state.json")
 }
 
-fn read_update_state_in(install_root: &Path) -> Option<UpdateTaskState> {
+enum UpdateStateLoad {
+    Missing,
+    Corrupt(String),
+    Valid(UpdateTaskState),
+}
+
+fn load_update_state_in(install_root: &Path) -> UpdateStateLoad {
     let p = update_state_path_in(install_root);
-    let text = fs::read_to_string(&p).ok()?;
-    let trimmed = text.trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() {
-        return None;
+    match fs::read_to_string(&p) {
+        Ok(text) => {
+            let trimmed = text.trim_start_matches('\u{feff}').trim();
+            if trimmed.is_empty() {
+                return UpdateStateLoad::Corrupt("update_state.json is empty".into());
+            }
+            match serde_json::from_str::<UpdateTaskState>(trimmed) {
+                Ok(st) => UpdateStateLoad::Valid(st),
+                Err(e) => {
+                    UpdateStateLoad::Corrupt(format!("failed to parse update_state.json: {e}"))
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => UpdateStateLoad::Missing,
+        Err(e) => UpdateStateLoad::Corrupt(format!("failed to read update_state.json: {e}")),
     }
-    serde_json::from_str(trimmed).ok()
+}
+
+fn read_update_state_in(install_root: &Path) -> Option<UpdateTaskState> {
+    match load_update_state_in(install_root) {
+        UpdateStateLoad::Valid(st) => Some(st),
+        UpdateStateLoad::Missing | UpdateStateLoad::Corrupt(_) => None,
+    }
+}
+
+fn versions_match(current: &str, target: &str) -> bool {
+    let cur = current.trim();
+    let tgt = target.trim();
+    if cur.is_empty() || tgt.is_empty() {
+        return false;
+    }
+    compare_versions(cur, tgt) == Ordering::Equal
 }
 
 fn write_update_state_in(install_root: &Path, state: &UpdateTaskState) -> Result<(), CoreError> {
@@ -213,46 +245,97 @@ pub fn try_confirm_update_startup(
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let env_version = std::env::var("OKM_UPDATE_VERSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    let state = read_update_state_in(install_root);
-    let is_pending = |s: &UpdateTaskState| matches!(s.stage.as_str(), "replaced" | "launching");
-    let matches_env = env_id
-        .as_deref()
-        .is_some_and(|id| state.as_ref().is_some_and(|s| s.update_id == id && is_pending(s)));
-    let matches_pending_version = env_id.is_none()
-        && state.as_ref().is_some_and(|s| {
-            is_pending(s) && compare_versions(current_version, &s.version) == Ordering::Equal
-        });
-
-    if !matches_env && !matches_pending_version {
-        if let Some(st) = state.as_ref() {
-            let same_or_no_env = env_id
-                .as_deref()
-                .is_none_or(|id| st.update_id == id);
-            if same_or_no_env
-                && (st.stage == "confirmed"
-                    || st.stage == "rollback_complete"
-                    || st.stage == "rollback_incomplete")
-            {
+    let st = match load_update_state_in(install_root) {
+        UpdateStateLoad::Corrupt(reason) => {
+            return Err(CoreError::InvalidConfig(format!(
+                "update_state.json unreadable/corrupt: {reason}"
+            )));
+        }
+        UpdateStateLoad::Missing => {
+            if let (Some(id), Some(cf)) = (env_id.as_deref(), env_confirm.as_deref()) {
+                let Some(ev) = env_version.as_deref() else {
+                    return Err(CoreError::InvalidConfig(
+                        "missing OKM_UPDATE_VERSION for fallback update confirmation without update_state.json".into(),
+                    ));
+                };
+                if !versions_match(current_version, ev) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "fallback update target version mismatch: running={current_version}, expected={ev}"
+                    )));
+                }
+                let cf_path = PathBuf::from(cf);
+                if cf_path.is_dir() {
+                    return Err(CoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("confirm file path is a directory: {}", cf_path.display()),
+                    )));
+                }
+                crate::storage::write_bytes_atomic_replace(&cf_path, id.as_bytes())?;
+                return Ok(true);
+            }
+            if env_id.is_some() || env_confirm.is_some() || env_version.is_some() {
+                return Err(CoreError::InvalidConfig(
+                    "incomplete update confirmation environment without update_state.json".into(),
+                ));
+            }
+            return Ok(false);
+        }
+        UpdateStateLoad::Valid(st) => {
+            if matches!(
+                st.stage.as_str(),
+                "confirmed" | "rollback_complete" | "rollback_incomplete"
+            ) {
+                if let Some(id) = env_id.as_deref() {
+                    if st.update_id != id {
+                        return Err(CoreError::InvalidConfig(format!(
+                            "update launch id mismatch: env={id}, state={} (stage={})",
+                            st.update_id, st.stage
+                        )));
+                    }
+                }
                 return Ok(false);
             }
-        }
-        if let (Some(id), Some(cf)) = (env_id.as_deref(), env_confirm.as_deref()) {
-            let cf_path = PathBuf::from(cf);
-            if cf_path.is_dir() {
-                return Err(CoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!("confirm file path is a directory: {}", cf_path.display()),
+
+            if !matches!(st.stage.as_str(), "replaced" | "launching") {
+                if env_id.is_some() || env_confirm.is_some() || env_version.is_some() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "update state stage '{}' is not confirmable",
+                        st.stage
+                    )));
+                }
+                return Ok(false);
+            }
+
+            // Strictly verify running version against recorded target version before/alongside OKM_UPDATE_ID.
+            if !versions_match(current_version, &st.version) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "update target version mismatch: running={current_version}, expected={}",
+                    st.version
                 )));
             }
-            crate::storage::write_bytes_atomic_replace(&cf_path, id.as_bytes())?;
-            return Ok(true);
+            if let Some(ev) = env_version.as_deref() {
+                if !versions_match(current_version, ev) || !versions_match(ev, &st.version) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "update env version mismatch: running={current_version}, env={ev}, state={}",
+                        st.version
+                    )));
+                }
+            }
+            if let Some(id) = env_id.as_deref() {
+                if st.update_id != id {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "update launch id mismatch: env={id}, state={}",
+                        st.update_id
+                    )));
+                }
+            }
+            st
         }
-        return Ok(false);
-    }
-
-    let Some(st) = state else {
-        return Ok(false);
     };
 
     let confirm_target = env_confirm
@@ -1201,6 +1284,7 @@ try {
 
   $updateId = [string]$m.updateId
   $confirmFile = [string]$m.confirmFile
+  $targetVersion = [string]$m.version
   $confirmTimeoutMs = 15000
   if ($null -ne $m.PSObject.Properties['confirmTimeoutMs'] -and [int]$m.confirmTimeoutMs -ge 0) {
     $confirmTimeoutMs = [int]$m.confirmTimeoutMs
@@ -1222,6 +1306,9 @@ try {
   }
   if ($confirmFile) {
     $psi.EnvironmentVariables['OKM_UPDATE_CONFIRM_FILE'] = $confirmFile
+  }
+  if ($targetVersion) {
+    $psi.EnvironmentVariables['OKM_UPDATE_VERSION'] = $targetVersion
   }
 
   Write-UpdateState 'launching'
@@ -2338,5 +2425,237 @@ mod tests {
         assert!(!stage_dir.exists());
 
         let _ = fs::remove_dir_all(&install_dir);
+    }
+
+    #[test]
+    fn followup_launch_id_alone_does_not_confirm_the_wrong_version() {
+        // Isolate OKM_UPDATE_* from parallel tests.
+        if let Some(child_id) = std::env::var_os("OKM_TEST_VERSION_CHILD") {
+            let id = Uuid::parse_str(&child_id.to_string_lossy()).unwrap();
+            let root = std::env::temp_dir().join(format!("okm_version_{}", id.simple()));
+            let ack = root.join("data/update_confirmed_fixture-id.txt");
+            assert_eq!(std::env::var_os("OKM_UPDATE_CONFIRM_FILE").unwrap(), ack.as_os_str());
+            assert_eq!(std::env::var("OKM_UPDATE_ID").unwrap(), "fixture-id");
+            let res = try_confirm_update_startup(&root, "0.3.2");
+            assert!(res.is_err(), "wrong version must return Err, got {res:?}");
+            fs::write(root.join("fixture-complete"), b"done").unwrap();
+            return;
+        }
+        let id = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("okm_version_{}", id.simple()));
+        let backup = root.join(".okm_update_backup_12345678");
+        let ack = root.join("data/update_confirmed_fixture-id.txt");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(backup.join("prev.txt"), b"old").unwrap();
+        write_update_state_in(
+            &root,
+            &UpdateTaskState {
+                update_id: "fixture-id".into(),
+                version: "0.4.0".into(),
+                stage: "launching".into(),
+                backup_dir: backup.display().to_string(),
+                stage_dir: String::new(),
+                confirm_file: ack.display().to_string(),
+                updated_at: "1".into(),
+            },
+        )
+        .unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "updater::tests::followup_launch_id_alone_does_not_confirm_the_wrong_version",
+            ])
+            .env("OKM_TEST_VERSION_CHILD", id.to_string())
+            .env("OKM_UPDATE_ID", "fixture-id")
+            .env("OKM_UPDATE_CONFIRM_FILE", &ack)
+            .output()
+            .unwrap();
+        let stage = read_update_state_in(&root).unwrap().stage;
+        let retained = backup.join("prev.txt").is_file();
+        let acked = ack.is_file();
+        let completed = root.join("fixture-complete").is_file();
+        let _ = fs::remove_dir_all(&root);
+        assert!(child.status.success() && completed, "{child:?}");
+        assert!(
+            retained && !acked && stage != "confirmed",
+            "wrong version: stage={stage}, backup={retained}, ack={acked}"
+        );
+    }
+
+    #[test]
+    fn confirm_startup_strictly_guards_corrupt_stage_stale_id_and_fallback_version() {
+        assert!(
+            APPLY_UPDATE_PS1.contains("OKM_UPDATE_VERSION"),
+            "apply_update.ps1 must inject OKM_UPDATE_VERSION"
+        );
+
+        // Child dispatcher for env-isolated verification of every confirmation branch.
+        if let Some(case) = std::env::var_os("OKM_TEST_STRICT_CONFIRM_CASE") {
+            let case = case.to_string_lossy().to_string();
+            let root = PathBuf::from(std::env::var_os("OKM_TEST_STRICT_CONFIRM_ROOT").unwrap());
+            let running_ver = std::env::var("OKM_TEST_STRICT_CONFIRM_RUNNING_VER").unwrap();
+            let res = try_confirm_update_startup(&root, &running_ver);
+            match case.as_str() {
+                "corrupt" | "replacing" | "stale_id" | "fallback_missing_ver"
+                | "fallback_wrong_ver" => {
+                    assert!(res.is_err(), "case={case} must reject with Err, got {res:?}");
+                }
+                "fallback_match_ver" | "valid_match_all" => {
+                    assert_eq!(res.unwrap(), true, "case={case} must confirm");
+                }
+                other => panic!("unexpected case: {other}"),
+            }
+            fs::write(root.join("child-ok"), b"1").unwrap();
+            return;
+        }
+
+        let run_child = |case: &str,
+                         root: &Path,
+                         running_ver: &str,
+                         env_id: Option<&str>,
+                         env_confirm: Option<&Path>,
+                         env_ver: Option<&str>| {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "updater::tests::confirm_startup_strictly_guards_corrupt_stage_stale_id_and_fallback_version",
+            ])
+            .env("OKM_TEST_STRICT_CONFIRM_CASE", case)
+            .env("OKM_TEST_STRICT_CONFIRM_ROOT", root)
+            .env("OKM_TEST_STRICT_CONFIRM_RUNNING_VER", running_ver)
+            .env_remove("OKM_UPDATE_ID")
+            .env_remove("OKM_UPDATE_CONFIRM_FILE")
+            .env_remove("OKM_UPDATE_VERSION");
+            if let Some(v) = env_id {
+                cmd.env("OKM_UPDATE_ID", v);
+            }
+            if let Some(p) = env_confirm {
+                cmd.env("OKM_UPDATE_CONFIRM_FILE", p);
+            }
+            if let Some(v) = env_ver {
+                cmd.env("OKM_UPDATE_VERSION", v);
+            }
+            let out = cmd.output().unwrap();
+            assert!(
+                out.status.success() && root.join("child-ok").is_file(),
+                "case={case} failed: stdout={}, stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 1) Corrupt update_state.json must be rejected even with matching env vars
+        {
+            let root = std::env::temp_dir().join(format!("okm_strict_corrupt_{}", Uuid::new_v4().simple()));
+            let backup = root.join(".okm_update_backup_11111111");
+            let ack = root.join("data/ack.txt");
+            fs::create_dir_all(&backup).unwrap();
+            fs::create_dir_all(root.join("data")).unwrap();
+            fs::write(backup.join("old.txt"), b"old").unwrap();
+            fs::write(update_state_path_in(&root), b"{corrupt").unwrap();
+            run_child("corrupt", &root, "0.4.0", Some("id1"), Some(&ack), Some("0.4.0"));
+            assert!(!ack.exists());
+            assert!(backup.join("old.txt").is_file());
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 2) `replacing` stage must not fall through to fallback confirmation
+        {
+            let root = std::env::temp_dir().join(format!("okm_strict_rep_{}", Uuid::new_v4().simple()));
+            let backup = root.join(".okm_update_backup_22222222");
+            let ack = root.join("data/ack.txt");
+            fs::create_dir_all(&backup).unwrap();
+            fs::write(backup.join("old.txt"), b"old").unwrap();
+            write_update_state_in(
+                &root,
+                &UpdateTaskState {
+                    update_id: "id1".into(),
+                    version: "0.4.0".into(),
+                    stage: "replacing".into(),
+                    backup_dir: backup.display().to_string(),
+                    stage_dir: String::new(),
+                    confirm_file: ack.display().to_string(),
+                    updated_at: "1".into(),
+                },
+            )
+            .unwrap();
+            run_child("replacing", &root, "0.4.0", Some("id1"), Some(&ack), Some("0.4.0"));
+            assert!(!ack.exists());
+            assert!(backup.join("old.txt").is_file());
+            assert_eq!(read_update_state_in(&root).unwrap().stage, "replacing");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 3) Stale OKM_UPDATE_ID must not fall through to fallback confirmation
+        {
+            let root = std::env::temp_dir().join(format!("okm_strict_stale_{}", Uuid::new_v4().simple()));
+            let backup = root.join(".okm_update_backup_33333333");
+            let ack = root.join("data/ack.txt");
+            fs::create_dir_all(&backup).unwrap();
+            fs::write(backup.join("old.txt"), b"old").unwrap();
+            write_update_state_in(
+                &root,
+                &UpdateTaskState {
+                    update_id: "current-id".into(),
+                    version: "0.4.0".into(),
+                    stage: "launching".into(),
+                    backup_dir: backup.display().to_string(),
+                    stage_dir: String::new(),
+                    confirm_file: ack.display().to_string(),
+                    updated_at: "1".into(),
+                },
+            )
+            .unwrap();
+            run_child("stale_id", &root, "0.4.0", Some("stale-id"), Some(&ack), Some("0.4.0"));
+            assert!(!ack.exists());
+            assert!(backup.join("old.txt").is_file());
+            assert_eq!(read_update_state_in(&root).unwrap().stage, "launching");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 4) Fallback without update_state.json: rejects missing/wrong OKM_UPDATE_VERSION, confirms exact match
+        {
+            let root = std::env::temp_dir().join(format!("okm_strict_fb_{}", Uuid::new_v4().simple()));
+            let ack = root.join("data/ack.txt");
+            fs::create_dir_all(root.join("data")).unwrap();
+            run_child("fallback_missing_ver", &root, "0.4.0", Some("id-fb"), Some(&ack), None);
+            assert!(!ack.exists());
+            let _ = fs::remove_file(root.join("child-ok"));
+
+            run_child("fallback_wrong_ver", &root, "0.3.2", Some("id-fb"), Some(&ack), Some("0.4.0"));
+            assert!(!ack.exists());
+            let _ = fs::remove_file(root.join("child-ok"));
+
+            run_child("fallback_match_ver", &root, "0.4.0", Some("id-fb"), Some(&ack), Some("0.4.0"));
+            assert_eq!(fs::read_to_string(&ack).unwrap(), "id-fb");
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        // 5) Valid launching state + matching version + matching env ID confirms cleanly and removes backup
+        {
+            let root = std::env::temp_dir().join(format!("okm_strict_ok_{}", Uuid::new_v4().simple()));
+            let backup = root.join(".okm_update_backup_44444444");
+            let ack = root.join("data/ack.txt");
+            fs::create_dir_all(&backup).unwrap();
+            fs::write(backup.join("old.txt"), b"old").unwrap();
+            write_update_state_in(
+                &root,
+                &UpdateTaskState {
+                    update_id: "id-ok".into(),
+                    version: "0.4.0".into(),
+                    stage: "launching".into(),
+                    backup_dir: backup.display().to_string(),
+                    stage_dir: String::new(),
+                    confirm_file: ack.display().to_string(),
+                    updated_at: "1".into(),
+                },
+            )
+            .unwrap();
+            run_child("valid_match_all", &root, "0.4.0", Some("id-ok"), Some(&ack), Some("0.4.0"));
+            assert_eq!(fs::read_to_string(&ack).unwrap(), "id-ok");
+            assert!(!backup.exists());
+            assert_eq!(read_update_state_in(&root).unwrap().stage, "confirmed");
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }
