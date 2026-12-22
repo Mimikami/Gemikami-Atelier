@@ -851,6 +851,61 @@ async fn launch_game(
     res
 }
 
+fn normalize_win_path_for_match(path: &str) -> String {
+    let mut s = path.replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s.to_ascii_lowercase()
+}
+
+fn match_library_game_for_process<'a>(
+    games: &'a [GameEntry],
+    proc_exe: &str,
+) -> Option<&'a GameEntry> {
+    let exe_norm = normalize_win_path_for_match(proc_exe);
+    if exe_norm.is_empty() {
+        return None;
+    }
+    // Pass 1: exact executable path match across the entire library
+    if let Some(exact) = games
+        .iter()
+        .find(|g| normalize_win_path_for_match(&g.exe_path) == exe_norm)
+    {
+        return Some(exact);
+    }
+    // Pass 2: boundary-safe longest work_dir prefix; refuse ambiguous ties
+    let mut best_len = 0usize;
+    let mut best_match: Option<&GameEntry> = None;
+    let mut tied = false;
+    for g in games {
+        let dir_norm = normalize_win_path_for_match(&g.work_dir);
+        if dir_norm.is_empty() {
+            continue;
+        }
+        let prefix = if dir_norm.ends_with('\\') {
+            dir_norm.clone()
+        } else {
+            format!("{dir_norm}\\")
+        };
+        if exe_norm.starts_with(&prefix) {
+            let dlen = dir_norm.len();
+            if dlen > best_len {
+                best_len = dlen;
+                best_match = Some(g);
+                tied = false;
+            } else if dlen == best_len {
+                tied = true;
+            }
+        }
+    }
+    if tied {
+        None
+    } else {
+        best_match
+    }
+}
+
 #[tauri::command]
 async fn attach_process(
     state: State<'_, AppState>,
@@ -874,16 +929,9 @@ async fn attach_process(
 
     let session_meta = {
         let guard = state.library.lock().map_err(|e| e.to_string())?;
-        let matched = proc_exe_lower.as_deref().and_then(|exe_l| {
-            guard.games.iter().find(|g| {
-                let g_exe = g.exe_path.replace('/', "\\").to_ascii_lowercase();
-                if g_exe == exe_l {
-                    return true;
-                }
-                let g_dir = g.work_dir.replace('/', "\\").to_ascii_lowercase();
-                !g_dir.is_empty() && exe_l.starts_with(&g_dir)
-            })
-        });
+        let matched = proc_exe_lower
+            .as_deref()
+            .and_then(|exe_l| match_library_game_for_process(&guard.games, exe_l));
         if let Some(g) = matched {
             let eff_engine = g.config.engine_override.unwrap_or(g.detected_engine);
             let eff_trans_mode = if matches!(eff_engine, EngineId::Krkr | EngineId::WolfRpg) {
@@ -2564,5 +2612,56 @@ mod tests {
         assert!(upsert_and_save_library(&mut store, &lib_path, report).is_err());
         assert!(store.games.is_empty(), "failed save must not mutate in-memory library");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_process_matching_respects_exact_path_boundary_and_longest_prefix() {
+        let mk = |id: &str, exe: &str, dir: &str| GameEntry {
+            id: id.into(),
+            title: id.into(),
+            exe_path: exe.into(),
+            work_dir: dir.into(),
+            detected_engine: EngineId::Unknown,
+            is_64_bit: true,
+            packer: okm_protocol::PackerKind::None,
+            engine_detail: None,
+            warnings: Vec::new(),
+            config: GameConfig::default(),
+            exe_exists: true,
+            cover_source: None,
+            has_cover: false,
+        };
+        let g1 = mk("g1", r"D:\Games\Game\Game.exe", r"D:\Games\Game");
+        let g2 = mk("g2", r"D:\Games\Game2\Game.exe", r"D:\Games\Game2");
+
+        // Order-independent exact match and boundary-safe child process match
+        for order in [[g1.clone(), g2.clone()], [g2.clone(), g1.clone()]] {
+            assert_eq!(
+                match_library_game_for_process(&order, r"D:\Games\Game2\Game.exe").map(|g| g.id.as_str()),
+                Some("g2")
+            );
+            assert_eq!(
+                match_library_game_for_process(&order, r"d:/games/game2/bin/helper.exe").map(|g| g.id.as_str()),
+                Some("g2")
+            );
+            assert!(
+                match_library_game_for_process(&order, r"D:\Games\Game20\other.exe").is_none()
+            );
+        }
+
+        // Longest nested work_dir wins
+        let ga = mk("a", r"D:\Games\A\A.exe", r"D:\Games\A");
+        let gsub = mk("sub", r"D:\Games\A\Sub\Sub.exe", r"D:\Games\A\Sub");
+        assert_eq!(
+            match_library_game_for_process(&[ga.clone(), gsub.clone()], r"D:\Games\A\Sub\child.exe").map(|g| g.id.as_str()),
+            Some("sub")
+        );
+
+        // Ambiguous tie on identical work_dir returns None for unknown child process
+        let t1 = mk("t1", r"D:\Games\Shared\One.exe", r"D:\Games\Shared");
+        let t2 = mk("t2", r"D:\Games\Shared\Two.exe", r"D:\Games\Shared");
+        assert!(
+            match_library_game_for_process(&[t1, t2], r"D:\Games\Shared\helper.exe").is_none()
+        );
     }
 }
