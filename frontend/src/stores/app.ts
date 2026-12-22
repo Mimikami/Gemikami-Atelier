@@ -34,6 +34,14 @@ import {
   startDemoSession,
   startLanWebUi,
   stopLanWebUi,
+  applyStagedUpdateAndRestart,
+  cancelUpdateDownload,
+  checkForUpdates,
+  clearLastUpdateError,
+  downloadAndStageUpdate,
+  getLastUpdateError,
+  getUpdateSettings,
+  saveUpdateSettings,
   updateGameConfig,
   type AiProviderPreset,
   type AiProviderSettingsPublic,
@@ -46,14 +54,19 @@ import {
   type GlossaryDisplayMode,
   type GlossaryPreview,
   type LanWebUiStatus,
+  type LastUpdateError,
   type LaunchLogEntry,
   type ProcessInfo,
   type PromptPreset,
   type RealtimeTranslationStatus,
   type SelftestReport,
   type SessionSummary,
+  type StagedUpdateInfo,
   type TranslationProjectSummary,
   type TranslationProjectUpdatedPayload,
+  type UpdateCheckResult,
+  type UpdateProgressEvent,
+  type UpdateSettings,
 } from "../api/tauri";
 import type { SupportedLocale } from "../i18n";
 
@@ -145,6 +158,89 @@ export const useAppStore = defineStore("app", () => {
   const selftestResult = ref<SelftestReport | null>(null);
   const selftestError = ref<string | null>(null);
 
+  const updateSettings = ref<UpdateSettings>({
+    autoCheckOnStartup: true,
+    proxyUrl: "",
+    mirrorPrefix: "",
+  });
+  const updateCheck = ref<UpdateCheckResult | null>(null);
+  const updateChecking = ref(false);
+  const updateError = ref<string | null>(null);
+  const updateProgress = ref<UpdateProgressEvent | null>(null);
+  const updateDownloading = ref(false);
+  const stagedUpdate = ref<StagedUpdateInfo | null>(null);
+  const lastUpdateError = ref<LastUpdateError | null>(null);
+  let updateListenerBound = false;
+
+  async function saveUpdateSettingsAction(next: UpdateSettings) {
+    const saved = await saveUpdateSettings(next);
+    updateSettings.value = saved;
+    return saved;
+  }
+
+  async function checkUpdates(silent = false) {
+    if (updateChecking.value) return;
+    updateChecking.value = true;
+    if (!silent) {
+      updateError.value = null;
+    }
+    try {
+      const res = await checkForUpdates();
+      updateCheck.value = res;
+      if (stagedUpdate.value && stagedUpdate.value.version !== res.latestVersion) {
+        stagedUpdate.value = null;
+      }
+      if (!silent && !res.hasUpdate) {
+        updateError.value = null;
+      }
+    } catch (err) {
+      if (!silent) {
+        updateError.value = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      updateChecking.value = false;
+    }
+  }
+
+  async function downloadUpdate() {
+    if (!updateCheck.value || updateDownloading.value) return;
+    updateDownloading.value = true;
+    updateError.value = null;
+    updateProgress.value = {
+      stage: "downloading",
+      downloadedBytes: 0,
+      totalBytes: updateCheck.value.assetSize || null,
+      percent: 0,
+      message: "",
+    };
+    try {
+      const staged = await downloadAndStageUpdate(updateCheck.value);
+      stagedUpdate.value = staged;
+    } catch (err) {
+      updateError.value = err instanceof Error ? err.message : String(err);
+    } finally {
+      updateDownloading.value = false;
+    }
+  }
+
+  async function cancelUpdate() {
+    await cancelUpdateDownload();
+  }
+
+  async function applyUpdateNow() {
+    updateError.value = null;
+    try {
+      await applyStagedUpdateAndRestart();
+    } catch (err) {
+      updateError.value = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  async function dismissLastUpdateError() {
+    lastUpdateError.value = null;
+    await clearLastUpdateError();
+  }
+
   const glossaryMode = ref<GlossaryDisplayMode>("bilingual");
   const glossaryMap = ref<Record<string, string>>({});
   const glossaryPreview = ref<GlossaryPreview | null>(null);
@@ -214,7 +310,7 @@ export const useAppStore = defineStore("app", () => {
   }
 
   async function bootstrap() {
-    const [info, eng, lib, sess, aiSet, aiPre, prmPre, trProjs, corrupts] = await Promise.all([
+    const [info, eng, lib, sess, aiSet, aiPre, prmPre, trProjs, corrupts, updSet, updErr] = await Promise.all([
       getAppInfo(),
       listEngines(),
       listLibrary(),
@@ -224,6 +320,8 @@ export const useAppStore = defineStore("app", () => {
       listPromptPresets(),
       listTranslationProjects(),
       getConfigCorruptions(),
+      getUpdateSettings(),
+      getLastUpdateError(),
     ]);
     appInfo.value = info;
     engines.value = eng;
@@ -234,6 +332,8 @@ export const useAppStore = defineStore("app", () => {
     promptPresets.value = prmPre;
     translationProjects.value = trProjs;
     configCorruptions.value = corrupts;
+    updateSettings.value = updSet;
+    lastUpdateError.value = updErr;
     if (lib.length > 0 && activeTranslationProjectId.value === "custom-default") {
       const firstSupported = lib.find((g) =>
         isTranslationSupportedEngine(g.config.engineOverride || g.detectedEngine)
@@ -243,6 +343,22 @@ export const useAppStore = defineStore("app", () => {
       }
     }
     syncSessionWatcher();
+
+    if (!updateListenerBound) {
+      updateListenerBound = true;
+      try {
+        await listen<UpdateProgressEvent>("okm:update-progress", (ev) => {
+          if (ev.payload) {
+            updateProgress.value = ev.payload;
+          }
+        });
+      } catch {
+        // non-Tauri preview
+      }
+      if (updSet.autoCheckOnStartup) {
+        void checkUpdates(true);
+      }
+    }
 
     if (!sessionListenerBound) {
       sessionListenerBound = true;
@@ -757,6 +873,20 @@ export const useAppStore = defineStore("app", () => {
     selftestLoading,
     selftestResult,
     selftestError,
+    updateSettings,
+    updateCheck,
+    updateChecking,
+    updateError,
+    updateProgress,
+    updateDownloading,
+    stagedUpdate,
+    lastUpdateError,
+    saveUpdateSettingsAction,
+    checkUpdates,
+    downloadUpdate,
+    cancelUpdate,
+    applyUpdateNow,
+    dismissLastUpdateError,
     glossaryMode,
     glossaryPreview,
     glossaryError,

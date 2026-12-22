@@ -1350,3 +1350,86 @@ export async function pickSavePasswordDict(
   if (!isTauriEnv()) return null;
   return invoke<string | null>("pick_save_password_dict", { defaultName, defaultExt });
 }
+
+export interface UpdateSettings {
+  autoCheckOnStartup: boolean;
+  proxyUrl: string;
+  mirrorPrefix: string;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  htmlUrl: string;
+  assetName: string;
+  assetSize: number;
+  downloadUrl: string;
+  expectedSha256: string | null;
+  canAutoUpdate: boolean;
+  autoUpdateBlockReason: string | null;
+}
+
+export interface UpdateProgressEvent {
+  stage: "downloading" | "verifying" | "extracting" | "ready" | string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number;
+  message: string;
+}
+
+export interface StagedUpdateInfo {
+  version: string;
+  stageDir: string;
+  payloadDir: string;
+  sha256: string;
+  fileCount: number;
+}
+
+export interface LastUpdateError {
+  timestamp: string;
+  version: string;
+  error: string;
+}
+
+export async function getUpdateSettings(): Promise<UpdateSettings> {
+  if (!isTauriEnv()) {
+    return { autoCheckOnStartup: true, proxyUrl: "", mirrorPrefix: "" };
+  }
+  return invoke<UpdateSettings>("get_update_settings");
+}
+
+export async function saveUpdateSettings(settings: UpdateSettings): Promise<UpdateSettings> {
+  return invoke<UpdateSettings>("save_update_settings", { settings });
+}
+
+export async function getLastUpdateError(): Promise<LastUpdateError | null> {
+  if (!isTauriEnv()) return null;
+  return invoke<LastUpdateError | null>("get_last_update_error");
+}
+
+export async function clearLastUpdateError(): Promise<void> {
+  if (!isTauriEnv()) return;
+  return invoke<void>("clear_last_update_error");
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  return invoke<UpdateCheckResult>("check_for_updates");
+}
+
+export async function downloadAndStageUpdate(
+  check: UpdateCheckResult
+): Promise<StagedUpdateInfo> {
+  return invoke<StagedUpdateInfo>("download_and_stage_update", { check });
+}
+
+export async function cancelUpdateDownload(): Promise<boolean> {
+  return invoke<boolean>("cancel_update_download");
+}
+
+export async function applyStagedUpdateAndRestart(): Promise<void> {
+  return invoke<void>("apply_staged_update_and_restart");
+}

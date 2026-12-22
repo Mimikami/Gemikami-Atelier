@@ -1,4 +1,6 @@
 use crate::CoreError;
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedUrl {
@@ -23,6 +25,13 @@ pub struct HttpResponse {
     pub status: u16,
     pub body: String,
     pub retry_after_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpDownloadResult {
+    pub status: u16,
+    pub total_bytes: u64,
+    pub sha256: String,
 }
 
 pub fn parse_http_url(raw_url: &str) -> Result<ParsedUrl, CoreError> {
@@ -118,12 +127,41 @@ pub fn send_http_request(req: &HttpRequest) -> Result<HttpResponse, CoreError> {
     }
 }
 
+pub fn download_http_to_file<F>(
+    req: &HttpRequest,
+    dest_path: &Path,
+    cancel: &AtomicBool,
+    max_bytes: u64,
+    on_progress: F,
+) -> Result<HttpDownloadResult, CoreError>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    #[cfg(windows)]
+    {
+        winhttp_impl::download_winhttp(req, dest_path, cancel, max_bytes, on_progress)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (req, dest_path, cancel, max_bytes, on_progress);
+        Err(CoreError::InvalidConfig(
+            "HTTP client is only supported on Windows".into(),
+        ))
+    }
+}
+
 #[cfg(windows)]
 mod winhttp_impl {
-    use super::{parse_http_url, HttpRequest, HttpResponse};
+    use super::{parse_http_url, HttpDownloadResult, HttpRequest, HttpResponse};
     use crate::CoreError;
+    use sha2::{Digest, Sha256};
     use std::ffi::c_void;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::path::Path;
     use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     type HInternet = *mut c_void;
 
@@ -133,6 +171,7 @@ mod winhttp_impl {
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
     const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
+    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_RETRY_AFTER: u32 = 46;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
@@ -241,9 +280,11 @@ mod winhttp_impl {
         s.trim_end_matches('/').to_string()
     }
 
-    pub(super) fn send_winhttp(req: &HttpRequest) -> Result<HttpResponse, CoreError> {
+    fn open_and_send_request(
+        req: &HttpRequest,
+    ) -> Result<(WinHttpHandle, WinHttpHandle, WinHttpHandle, u16), CoreError> {
         let parsed = parse_http_url(&req.url)?;
-        let ua_w = to_wide("GemikamiAtelier/0.2");
+        let ua_w = to_wide(concat!("GemikamiAtelier/", env!("CARGO_PKG_VERSION")));
 
         let proxy_clean = req
             .proxy_url
@@ -401,6 +442,12 @@ mod winhttp_impl {
             return Err(CoreError::Io(std::io::Error::last_os_error()));
         }
 
+        Ok((h_session, h_connect, h_request, status_code as u16))
+    }
+
+    pub(super) fn send_winhttp(req: &HttpRequest) -> Result<HttpResponse, CoreError> {
+        let (_h_session, _h_connect, h_request, status_code) = open_and_send_request(req)?;
+
         let retry_after_secs = if status_code == 429 || status_code == 503 {
             let mut ra_buf = [0u16; 64];
             let mut ra_bytes = (ra_buf.len() * std::mem::size_of::<u16>()) as u32;
@@ -461,9 +508,134 @@ mod winhttp_impl {
         }
 
         Ok(HttpResponse {
-            status: status_code as u16,
+            status: status_code,
             body: String::from_utf8_lossy(&out_bytes).into_owned(),
             retry_after_secs,
+        })
+    }
+
+    pub(super) fn download_winhttp<F>(
+        req: &HttpRequest,
+        dest_path: &Path,
+        cancel: &AtomicBool,
+        max_bytes: u64,
+        mut on_progress: F,
+    ) -> Result<HttpDownloadResult, CoreError>
+    where
+        F: FnMut(u64, Option<u64>),
+    {
+        let (_h_session, _h_connect, h_request, status_code) = open_and_send_request(req)?;
+        if status_code != 200 {
+            return Ok(HttpDownloadResult {
+                status: status_code,
+                total_bytes: 0,
+                sha256: String::new(),
+            });
+        }
+
+        let mut cl_buf = [0u16; 64];
+        let mut cl_bytes = (cl_buf.len() * std::mem::size_of::<u16>()) as u32;
+        let content_length = unsafe {
+            if WinHttpQueryHeaders(
+                h_request.0,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                ptr::null(),
+                cl_buf.as_mut_ptr() as *mut c_void,
+                &mut cl_bytes,
+                ptr::null_mut(),
+            ) != 0
+                && cl_bytes > 0
+            {
+                let len = (cl_bytes as usize / std::mem::size_of::<u16>()).min(cl_buf.len());
+                String::from_utf16_lossy(&cl_buf[..len])
+                    .trim()
+                    .trim_matches('\0')
+                    .parse::<u64>()
+                    .ok()
+            } else {
+                None
+            }
+        };
+        if let Some(cl) = content_length {
+            if cl > max_bytes {
+                return Err(CoreError::InvalidConfig(format!(
+                    "download size {cl} exceeds maximum allowed limit of {max_bytes} bytes"
+                )));
+            }
+        }
+
+        if let Some(parent) = dest_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = File::create(dest_path)?;
+        let mut hasher = Sha256::new();
+        let mut total_bytes: u64 = 0;
+        let mut last_reported_bytes: u64 = 0;
+        let mut last_report_at = Instant::now();
+        let mut buf = vec![0u8; 64 * 1024];
+
+        let stream_res: Result<(), CoreError> = (|| {
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CoreError::InvalidConfig("下载已取消".into()));
+                }
+                let mut avail: u32 = 0;
+                if unsafe { WinHttpQueryDataAvailable(h_request.0, &mut avail) } == 0 {
+                    return Err(CoreError::Io(std::io::Error::last_os_error()));
+                }
+                if avail == 0 {
+                    break;
+                }
+                let want = (avail as usize).min(buf.len()) as u32;
+                let mut read: u32 = 0;
+                if unsafe {
+                    WinHttpReadData(
+                        h_request.0,
+                        buf.as_mut_ptr() as *mut c_void,
+                        want,
+                        &mut read,
+                    )
+                } == 0
+                {
+                    return Err(CoreError::Io(std::io::Error::last_os_error()));
+                }
+                if read == 0 {
+                    break;
+                }
+                let next_total = total_bytes.saturating_add(read as u64);
+                if next_total > max_bytes {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "download exceeded maximum allowed limit of {max_bytes} bytes"
+                    )));
+                }
+                let chunk = &buf[..read as usize];
+                file.write_all(chunk)?;
+                hasher.update(chunk);
+                total_bytes = next_total;
+
+                if total_bytes.saturating_sub(last_reported_bytes) >= 128 * 1024
+                    || last_report_at.elapsed() >= Duration::from_millis(100)
+                {
+                    last_reported_bytes = total_bytes;
+                    last_report_at = Instant::now();
+                    on_progress(total_bytes, content_length);
+                }
+            }
+            file.flush()?;
+            Ok(())
+        })();
+
+        drop(file);
+        if let Err(e) = stream_res {
+            let _ = fs::remove_file(dest_path);
+            return Err(e);
+        }
+
+        on_progress(total_bytes, content_length);
+        Ok(HttpDownloadResult {
+            status: status_code,
+            total_bytes,
+            sha256: hex::encode(hasher.finalize()),
         })
     }
 }
@@ -542,6 +714,64 @@ mod tests {
 
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, "{\"ok\":true}");
+        server.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winhttp_loopback_download_streams_and_hashes() {
+        use sha2::{Digest, Sha256};
+
+        let payload: Vec<u8> = (0..(300 * 1024)).map(|i| (i * 37 % 251) as u8).collect();
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let server_payload = payload.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                server_payload.len()
+            );
+            stream.write_all(header.as_bytes()).unwrap();
+            stream.write_all(&server_payload).unwrap();
+        });
+
+        let dest = std::env::temp_dir().join(format!(
+            "okm_dl_test_{}.bin",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cancel = AtomicBool::new(false);
+        let mut ticks = Vec::new();
+
+        let res = download_http_to_file(
+            &HttpRequest {
+                method: "GET".into(),
+                url: format!("http://127.0.0.1:{}/pkg.zip", addr.port()),
+                headers: Vec::new(),
+                body: None,
+                proxy_url: None,
+                timeout_secs: 15,
+            },
+            &dest,
+            &cancel,
+            10 * 1024 * 1024,
+            |got, total| ticks.push((got, total)),
+        )
+        .unwrap();
+
+        assert_eq!(res.status, 200);
+        assert_eq!(res.total_bytes, payload.len() as u64);
+        assert_eq!(res.sha256, expected_sha);
+        assert!(!ticks.is_empty());
+        assert_eq!(ticks.last().unwrap().0, payload.len() as u64);
+        assert_eq!(ticks.last().unwrap().1, Some(payload.len() as u64));
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        let _ = std::fs::remove_file(&dest);
         server.join().unwrap();
     }
 }

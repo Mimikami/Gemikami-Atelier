@@ -73,8 +73,17 @@ const themeOptions: { id: ThemeMode; labelKey: string; icon: unknown }[] = [
           <div class="truncate text-sm font-semibold tracking-wide text-white">
             {{ t("app.name") }}
           </div>
-          <div class="text-[11px] text-slate-400">
-            v{{ store.appInfo?.version ?? "0.3.0" }} · GPL-3.0
+          <div class="flex items-center gap-1.5 text-[11px] text-slate-400">
+            <span>v{{ store.appInfo?.version ?? "0.3.0" }} · GPL-3.0</span>
+            <button
+              v-if="store.updateCheck?.hasUpdate"
+              type="button"
+              class="rounded-full bg-amber-500/20 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-300 ring-1 ring-amber-400/40 transition hover:bg-amber-500/30"
+              :title="t('nav.updateAvailableTitle', { version: store.updateCheck.latestVersion })"
+              @click="store.activeTab = 'settings'"
+            >
+              {{ t("nav.updateBadge") }}
+            </button>
           </div>
         </div>
       </div>
@@ -93,7 +102,12 @@ const themeOptions: { id: ThemeMode; labelKey: string; icon: unknown }[] = [
           @click="store.activeTab = item.id"
         >
           <component :is="item.icon" class="h-4 w-4 shrink-0" />
-          <span class="truncate">{{ t(item.labelKey) }}</span>
+          <span class="truncate flex-1">{{ t(item.labelKey) }}</span>
+          <span
+            v-if="item.id === 'settings' && store.updateCheck?.hasUpdate"
+            class="h-2 w-2 shrink-0 rounded-full bg-amber-400 ring-2 ring-amber-400/30"
+            :title="t('nav.updateAvailableTitle', { version: store.updateCheck.latestVersion })"
+          />
         </button>
       </nav>
 

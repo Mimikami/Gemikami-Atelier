@@ -1,6 +1,7 @@
 mod launcher;
 mod translation_runtime;
 mod unpacker_runtime;
+mod updater_runtime;
 
 use launcher::{
     attach_running_process, launch_game_entry, LaunchLogEntry, LaunchResult,
@@ -40,6 +41,7 @@ pub struct AppState {
     launch_logs: Arc<Mutex<Vec<LaunchLogEntry>>>,
     translation: Arc<translation_runtime::TranslationRuntime>,
     unpacker: Arc<unpacker_runtime::UnpackerRuntime>,
+    updater: Arc<updater_runtime::UpdaterRuntime>,
 }
 
 impl AppState {
@@ -76,6 +78,7 @@ impl AppState {
             launch_logs: Arc::new(Mutex::new(Vec::new())),
             translation: Arc::new(translation_runtime::TranslationRuntime::new()),
             unpacker: Arc::new(unpacker_runtime::UnpackerRuntime::new()),
+            updater: Arc::new(updater_runtime::UpdaterRuntime::new()),
         }
     }
 }
@@ -1958,6 +1961,14 @@ pub fn run() {
             pick_tool_exe,
             pick_open_password_dict,
             pick_save_password_dict,
+            get_update_settings,
+            save_update_settings,
+            get_last_update_error,
+            clear_last_update_error,
+            check_for_updates,
+            download_and_stage_update,
+            cancel_update_download,
+            apply_staged_update_and_restart,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Gemikami Atelier Tauri application");
@@ -2149,6 +2160,72 @@ async fn pick_save_password_dict(default_name: String, default_ext: String) -> R
         default_ext,
     )
     .await
+}
+
+#[tauri::command]
+fn get_update_settings(
+    state: State<'_, AppState>,
+) -> Result<okm_core::updater::UpdateSettings, String> {
+    state.updater.get_settings()
+}
+
+#[tauri::command]
+fn save_update_settings(
+    state: State<'_, AppState>,
+    settings: okm_core::updater::UpdateSettings,
+) -> Result<okm_core::updater::UpdateSettings, String> {
+    state.updater.save_settings(settings)
+}
+
+#[tauri::command]
+fn get_last_update_error(
+    state: State<'_, AppState>,
+) -> Option<okm_core::updater::LastUpdateError> {
+    state.updater.get_last_error()
+}
+
+#[tauri::command]
+fn clear_last_update_error(state: State<'_, AppState>) {
+    state.updater.clear_last_error();
+}
+
+#[tauri::command]
+async fn check_for_updates(
+    state: State<'_, AppState>,
+) -> Result<okm_core::updater::UpdateCheckResult, String> {
+    let updater = Arc::clone(&state.updater);
+    tokio::task::spawn_blocking(move || updater.check_updates())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn download_and_stage_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    check: okm_core::updater::UpdateCheckResult,
+) -> Result<okm_core::updater::StagedUpdateInfo, String> {
+    let updater = Arc::clone(&state.updater);
+    tokio::task::spawn_blocking(move || updater.download_and_stage(app, check))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn cancel_update_download(state: State<'_, AppState>) -> bool {
+    state.updater.cancel_download()
+}
+
+#[tauri::command]
+async fn apply_staged_update_and_restart(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let has_active_sessions = !state.sessions.list_sessions().await.is_empty();
+    let unpacker_running = state.unpacker.is_running();
+    state
+        .updater
+        .apply_staged(app, has_active_sessions, unpacker_running)
 }
 
 #[cfg(test)]

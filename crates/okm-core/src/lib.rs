@@ -17,6 +17,7 @@ pub mod storage;
 pub mod translation;
 pub mod transport;
 pub mod unpacker;
+pub mod updater;
 pub mod wolf_runtime;
 pub mod wolf_signatures;
 pub mod ws_bridge;
