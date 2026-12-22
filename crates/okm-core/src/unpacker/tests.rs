@@ -1390,3 +1390,112 @@ fn volume_group_protected_relocation_preserves_rar_part_zip_old_and_numeric_spli
     assert!(vset3.missing_indices.is_empty());
     assert_eq!(vset3.entries.len(), 2);
 }
+
+#[test]
+fn followup_batch_preserves_the_next_selected_archive() {
+    let td = TempDir::new("batch_paths");
+    let dir = td.path();
+    let a = dir.join("a.zip");
+    let b = dir.join("b.zip");
+    let original_b = build_test_zip(&[("original.txt", b"original")], None, false);
+    let inner_b = build_test_zip(&[("nested.txt", b"nested")], None, false);
+    fs::write(&a, build_test_zip(&[("b.zip", &inner_b)], None, false)).unwrap();
+    fs::write(&b, &original_b).unwrap();
+    let mut req = default_req(&a, Some(dir));
+    req.paths.push(b.display().to_string());
+    assert!(!req.delete_source_on_success);
+    let batch = super::pipeline::extract_batch_readonly(
+        &req,
+        &UnpackSettings::default(),
+        &[],
+        "batch-protect",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    let retained = fs::read(&b).ok().as_ref() == Some(&original_b);
+    let nested = fs::read(dir.join("nested.txt")).ok().as_deref() == Some(b"nested");
+    let original = fs::read(dir.join("original.txt")).ok().as_deref() == Some(b"original");
+    assert!(
+        retained && original && nested && batch.succeeded == 2,
+        "batch ok={}, failed={}, original archive exists={}, original bytes intact={retained}, original output={original}, nested output={nested}",
+        batch.succeeded,
+        batch.failed,
+        b.exists()
+    );
+}
+
+#[test]
+fn batch_preserves_selected_archive_reverse_order_delete_source_and_volumes() {
+    // 1) Reverse order [b.zip, a.zip] with delete_source_on_success=false
+    let td = TempDir::new("batch_paths_rev");
+    let dir = td.path();
+    let a = dir.join("a.zip");
+    let b = dir.join("b.zip");
+    let original_b = build_test_zip(&[("original.txt", b"original")], None, false);
+    let inner_b = build_test_zip(&[("nested.txt", b"nested")], None, false);
+    fs::write(&a, build_test_zip(&[("b.zip", &inner_b)], None, false)).unwrap();
+    fs::write(&b, &original_b).unwrap();
+    let mut req = default_req(&b, Some(dir));
+    req.paths.push(a.display().to_string());
+    let batch = super::pipeline::extract_batch_readonly(
+        &req,
+        &UnpackSettings::default(),
+        &[],
+        "batch-protect-rev",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(batch.succeeded, 2, "{batch:?}");
+    assert_eq!(batch.failed, 0);
+    assert_eq!(fs::read(&b).unwrap(), original_b, "b.zip must remain byte-for-byte intact");
+    assert_eq!(fs::read(dir.join("original.txt")).unwrap(), b"original");
+    assert_eq!(fs::read(dir.join("nested.txt")).unwrap(), b"nested");
+    assert!(!dir.join("b_2.zip").exists(), "relocated consumed inner b_2.zip should be cleaned up");
+
+    // 2) [a.zip, b.zip] with delete_source_on_success=true: a.zip must not destroy b.zip before b.zip runs,
+    //    and each item deletes only its own source after succeeding.
+    let td2 = TempDir::new("batch_paths_del");
+    let dir2 = td2.path();
+    let a2 = dir2.join("a.zip");
+    let b2 = dir2.join("b.zip");
+    fs::write(&a2, build_test_zip(&[("b.zip", &inner_b)], None, false)).unwrap();
+    fs::write(&b2, &original_b).unwrap();
+    let mut req2 = default_req(&a2, Some(dir2));
+    req2.paths.push(b2.display().to_string());
+    req2.delete_source_on_success = true;
+    let batch2 = super::pipeline::extract_batch_readonly(
+        &req2,
+        &UnpackSettings::default(),
+        &[],
+        "batch-protect-del",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(batch2.succeeded, 2, "{batch2:?}");
+    assert_eq!(batch2.failed, 0);
+    assert_eq!(fs::read(dir2.join("original.txt")).unwrap(), b"original");
+    assert_eq!(fs::read(dir2.join("nested.txt")).unwrap(), b"nested");
+    assert!(!a2.exists(), "a.zip should be deleted after its own clean extraction");
+    assert!(!b2.exists(), "b.zip should be deleted after its own clean extraction");
+
+    // 3) Protection set includes sibling volumes and renamed_groups original files
+    let td3 = TempDir::new("batch_prot_set");
+    let d3 = td3.path();
+    let v1 = d3.join("vol.part1.rar");
+    let v2 = d3.join("vol.part2.rar");
+    let ren1 = d3.join("obf_alpha.dat");
+    let ren2 = d3.join("obf_beta.dat");
+    fs::write(&v1, vec![0u8; 256]).unwrap();
+    fs::write(&v2, vec![0u8; 256]).unwrap();
+    fs::write(&ren1, vec![1u8; 256]).unwrap();
+    fs::write(&ren2, vec![2u8; 256]).unwrap();
+    let keys = super::pipeline::collect_batch_protected_keys(
+        &[v1.clone()],
+        &[v1.clone()],
+        &[vec![ren1.clone(), ren2.clone()]],
+    );
+    assert!(keys.contains(&super::pipeline::norm_file_key(&v1)));
+    assert!(keys.contains(&super::pipeline::norm_file_key(&v2)));
+    assert!(keys.contains(&super::pipeline::norm_file_key(&ren1)));
+    assert!(keys.contains(&super::pipeline::norm_file_key(&ren2)));
+}

@@ -589,6 +589,7 @@ fn is_protected_game_exe(path: &Path) -> bool {
 fn find_inner_archives_in_files(
     candidates: &[PathBuf],
     exclude: &Path,
+    protected_keys: &HashSet<String>,
     seen: &HashSet<(u64, String)>,
     settings: &UnpackSettings,
 ) -> Vec<PathBuf> {
@@ -598,6 +599,9 @@ fn find_inner_archives_in_files(
     let mut seen_vol_sets = HashSet::new();
 
     for p in candidates {
+        if protected_keys.contains(&norm_file_key(p)) {
+            continue;
+        }
         let meta = match fs::symlink_metadata(p) {
             Ok(m) => m,
             Err(_) => continue,
@@ -645,6 +649,13 @@ fn find_inner_archives_in_files(
             continue;
         }
         if let Some(vset) = discover_volumes(p) {
+            if vset
+                .entries
+                .iter()
+                .any(|(_, vp)| protected_keys.contains(&norm_file_key(vp)))
+            {
+                continue;
+            }
             let dir_key = p
                 .parent()
                 .map(|d| d.to_string_lossy().to_ascii_lowercase())
@@ -1615,6 +1626,33 @@ fn summarize_engine_error(output: &str) -> String {
     out
 }
 
+pub(super) fn collect_batch_protected_keys(
+    input_paths: &[PathBuf],
+    targets: &[PathBuf],
+    renamed_groups: &[Vec<PathBuf>],
+) -> HashSet<String> {
+    let mut keys = HashSet::new();
+    let mut insert_with_volumes = |path: &Path| {
+        for p in collect_input_paths_with_volumes(path) {
+            keys.insert(norm_file_key(&p));
+        }
+    };
+    for p in input_paths {
+        if !p.is_dir() {
+            insert_with_volumes(p);
+        }
+    }
+    for t in targets {
+        insert_with_volumes(t);
+    }
+    for group in renamed_groups {
+        for p in group {
+            insert_with_volumes(p);
+        }
+    }
+    keys
+}
+
 /// Full 6-stage recursive smart unpacker pipeline for a single input path (or split volume head).
 pub fn extract_universal<F>(
     src: &Path,
@@ -1627,6 +1665,37 @@ pub fn extract_universal<F>(
     task_id: &str,
     cancel: &AtomicBool,
     mut on_progress: F,
+) -> SingleExtractResult
+where
+    F: FnMut(UnpackProgressEvent),
+{
+    extract_universal_with_protected(
+        src,
+        req,
+        settings,
+        engines,
+        dict_passwords,
+        &HashSet::new(),
+        item_index,
+        item_total,
+        task_id,
+        cancel,
+        &mut on_progress,
+    )
+}
+
+fn extract_universal_with_protected<F>(
+    src: &Path,
+    req: &ExtractRequest,
+    settings: &UnpackSettings,
+    engines: &[EngineInfo],
+    dict_passwords: &[String],
+    extra_protected_keys: &HashSet<String>,
+    item_index: usize,
+    item_total: usize,
+    task_id: &str,
+    cancel: &AtomicBool,
+    on_progress: &mut F,
 ) -> SingleExtractResult
 where
     F: FnMut(UnpackProgressEvent),
@@ -1684,10 +1753,10 @@ where
             (p, fp)
         })
         .collect();
-    let root_protected_keys: HashSet<String> = src_targets
-        .iter()
-        .map(|(p, _)| norm_file_key(p))
-        .collect();
+    let mut root_protected_keys: HashSet<String> = extra_protected_keys.clone();
+    for (p, _) in &src_targets {
+        root_protected_keys.insert(norm_file_key(p));
+    }
     let mut current = vec![src.to_path_buf()];
     let mut layer_dict: Vec<String> = dict_passwords.to_vec();
     let mut seen_fingerprints: HashSet<(u64, String)> = HashSet::new();
@@ -1739,7 +1808,7 @@ where
                 item_total,
                 task_id,
                 cancel,
-                &mut on_progress,
+                on_progress,
             );
             result.logs.extend(one.logs);
             result.skipped_conflicts += one.skipped_conflicts;
@@ -1856,6 +1925,7 @@ where
         let next_round = find_inner_archives_in_files(
             &layer_committed_files,
             src,
+            &root_protected_keys,
             &seen_fingerprints,
             &eff_settings,
         );
@@ -1978,6 +2048,8 @@ where
     let engines = resolve_engines(settings);
     let input_paths: Vec<PathBuf> = req.paths.iter().map(PathBuf::from).collect();
     let (mut targets, renamed_groups) = aggregate_input_paths(&input_paths);
+    let batch_protected_keys =
+        collect_batch_protected_keys(&input_paths, &targets, &renamed_groups);
 
     let mut results = Vec::new();
     let mut succeeded = 0usize;
@@ -1992,7 +2064,7 @@ where
             probe_renamed_encrypted_volumes(&group, &engines, ordered_passwords, &req.manual_password, cancel)
         {
             for p in &group {
-                handled_renamed.insert(p.to_string_lossy().to_ascii_lowercase());
+                handled_renamed.insert(norm_file_key(p));
             }
             let orig_first = &group[0];
             let persistent_out_dir = resolve_renamed_group_output_dir(orig_first, req);
@@ -2011,12 +2083,13 @@ where
             sub_req.out_root = Some(safe_out_dir.to_string_lossy().into_owned());
             sub_req.subfolder = false;
             sub_req.reuse_exact_out_dir = true;
-            let mut r = extract_universal(
+            let mut r = extract_universal_with_protected(
                 &assembled.first_volume,
                 &sub_req,
                 settings,
                 &engines,
                 ordered_passwords,
+                &batch_protected_keys,
                 1,
                 1,
                 task_id,
@@ -2041,19 +2114,24 @@ where
         }
     }
 
-    targets.retain(|p| !handled_renamed.contains(&p.to_string_lossy().to_ascii_lowercase()));
+    let mut seen_target_keys: HashSet<String> = HashSet::new();
+    targets.retain(|p| {
+        let key = norm_file_key(p);
+        !handled_renamed.contains(&key) && seen_target_keys.insert(key)
+    });
 
     let total = targets.len();
     for (idx, src) in targets.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let r = extract_universal(
+        let r = extract_universal_with_protected(
             src,
             req,
             settings,
             &engines,
             ordered_passwords,
+            &batch_protected_keys,
             idx + 1,
             total,
             task_id,
