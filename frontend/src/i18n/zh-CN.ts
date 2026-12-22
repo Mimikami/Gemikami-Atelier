@@ -643,6 +643,7 @@ export default {
     title: "配置文件解析失败",
     libraryName: "游戏库 (library.json)",
     aiProvidersName: "AI 提供商 (ai_providers.json)",
+    unpackPasswordsName: "智能解压密码字典 (unpack_passwords.json)",
     desc: "已阻止自动覆盖原文件，避免数据丢失。请先手动修复后点击「重新读取」，或点击「备份原件并重置」。",
     reloadBtn: "重新读取",
     backupResetBtn: "备份原件并重置",

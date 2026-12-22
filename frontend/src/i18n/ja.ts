@@ -643,6 +643,7 @@ export default {
     title: "設定ファイルの読み込みに失敗しました",
     libraryName: "ライブラリ (library.json)",
     aiProvidersName: "AI プロバイダ (ai_providers.json)",
+    unpackPasswordsName: "スマート解凍パスワード辞書 (unpack_passwords.json)",
     desc: "データ損失を防ぐため上書き保存を停止しています。修正後に「再読み込み」するか、「バックアップして初期化」を実行してください。",
     reloadBtn: "再読み込み",
     backupResetBtn: "バックアップして初期化",

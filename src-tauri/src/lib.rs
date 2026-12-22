@@ -106,6 +106,9 @@ fn get_config_corruptions(
     if let Some(issue) = state.translation.get_ai_corruption() {
         out.push(issue);
     }
+    if let Some(issue) = state.unpacker.get_passwords_corruption() {
+        out.push(issue);
+    }
     out
 }
 
@@ -138,6 +141,7 @@ fn reload_corrupted_config(state: State<'_, AppState>, kind: String) -> Result<(
             let _ = state.translation.reload_ai_config()?;
             Ok(())
         }
+        "unpack-passwords" => state.unpacker.reload_passwords_config(),
         other => Err(format!("未知配置类型: {other}")),
     }
 }
@@ -170,6 +174,7 @@ fn backup_and_reset_corrupted_config(
             Ok(bak)
         }
         "ai-providers" => state.translation.backup_and_reset_ai_config(),
+        "unpack-passwords" => state.unpacker.backup_and_reset_passwords_config(),
         other => Err(format!("未知配置类型: {other}")),
     }
 }

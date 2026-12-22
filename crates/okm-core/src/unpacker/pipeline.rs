@@ -112,6 +112,8 @@ pub struct SingleExtractResult {
     pub blocked_entries: usize,
     pub elapsed_sec: f64,
     pub password_used: String,
+    #[serde(default)]
+    pub passwords_hit: Vec<String>,
     pub engine_used: String,
     pub message: String,
     pub logs: Vec<String>,
@@ -1439,6 +1441,7 @@ where
         blocked_entries: 0,
         elapsed_sec: 0.0,
         password_used: String::new(),
+        passwords_hit: Vec::new(),
         engine_used: String::new(),
         message: String::new(),
         logs: Vec::new(),
@@ -1530,6 +1533,9 @@ where
             if !one.password_used.is_empty() {
                 if result.password_used.is_empty() {
                     result.password_used = one.password_used.clone();
+                }
+                if !result.passwords_hit.iter().any(|p| p == &one.password_used) {
+                    result.passwords_hit.push(one.password_used.clone());
                 }
                 if !layer_dict.iter().any(|p| p == &one.password_used) {
                     layer_dict.insert(0, one.password_used);
@@ -1669,12 +1675,12 @@ pub fn resolve_renamed_group_output_dir(orig_first: &Path, req: &ExtractRequest)
     out_dir
 }
 
-/// Runs a batch extraction across multiple files/directories, deduplicating split volumes
-/// and probing renamed encrypted-header volume sets when detected.
-pub fn extract_batch<F>(
+/// Runs a batch extraction without mutating a password store snapshot, so callers can
+/// merge returned hits safely into the latest store state after concurrent edits.
+pub fn extract_batch_readonly<F>(
     req: &ExtractRequest,
     settings: &UnpackSettings,
-    store: &mut UnpackPasswordStore,
+    ordered_passwords: &[String],
     task_id: &str,
     cancel: &AtomicBool,
     mut on_progress: F,
@@ -1683,7 +1689,6 @@ where
     F: FnMut(UnpackProgressEvent),
 {
     let engines = resolve_engines(settings);
-    let ordered_passwords = store.ordered_passwords();
     let input_paths: Vec<PathBuf> = req.paths.iter().map(PathBuf::from).collect();
     let (mut targets, renamed_groups) = aggregate_input_paths(&input_paths);
 
@@ -1691,14 +1696,13 @@ where
     let mut succeeded = 0usize;
     let mut failed = 0usize;
 
-    // First attempt renamed encrypted-header volume ordering for any unpatterned multi-file groups
     let mut handled_renamed: HashSet<String> = HashSet::new();
     for group in renamed_groups {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         if let Some((assembled, matched_pw)) =
-            probe_renamed_encrypted_volumes(&group, &engines, &ordered_passwords, &req.manual_password, cancel)
+            probe_renamed_encrypted_volumes(&group, &engines, ordered_passwords, &req.manual_password, cancel)
         {
             for p in &group {
                 handled_renamed.insert(p.to_string_lossy().to_ascii_lowercase());
@@ -1725,7 +1729,7 @@ where
                 &sub_req,
                 settings,
                 &engines,
-                &ordered_passwords,
+                ordered_passwords,
                 1,
                 1,
                 task_id,
@@ -1740,9 +1744,6 @@ where
                 .to_string();
             let orig_list: Vec<String> = group.iter().map(|p| p.display().to_string()).collect();
             r.logs.push(format!("原始改名分卷列表：{}", orig_list.join(", ")));
-            if !r.password_used.is_empty() {
-                store.record_hit(&r.password_used, settings.auto_save_password);
-            }
             if r.ok {
                 succeeded += 1;
             } else {
@@ -1765,16 +1766,13 @@ where
             req,
             settings,
             &engines,
-            &ordered_passwords,
+            ordered_passwords,
             idx + 1,
             total,
             task_id,
             cancel,
             &mut on_progress,
         );
-        if !r.password_used.is_empty() {
-            store.record_hit(&r.password_used, settings.auto_save_password);
-        }
         if r.ok {
             succeeded += 1;
         } else {
@@ -1790,4 +1788,31 @@ where
         cancelled: cancel.load(Ordering::Relaxed),
         results,
     }
+}
+
+/// Runs a batch extraction across multiple files/directories, deduplicating split volumes
+/// and probing renamed encrypted-header volume sets when detected.
+pub fn extract_batch<F>(
+    req: &ExtractRequest,
+    settings: &UnpackSettings,
+    store: &mut UnpackPasswordStore,
+    task_id: &str,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> BatchExtractResult
+where
+    F: FnMut(UnpackProgressEvent),
+{
+    let ordered_passwords = store.ordered_passwords();
+    let batch = extract_batch_readonly(req, settings, &ordered_passwords, task_id, cancel, on_progress);
+    for r in &batch.results {
+        if !r.passwords_hit.is_empty() {
+            for pw in &r.passwords_hit {
+                store.record_hit(pw, settings.auto_save_password);
+            }
+        } else if !r.password_used.is_empty() {
+            store.record_hit(&r.password_used, settings.auto_save_password);
+        }
+    }
+    batch
 }

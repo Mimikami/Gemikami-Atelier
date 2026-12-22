@@ -1,10 +1,12 @@
+use crate::translation_runtime::ConfigCorruptionIssue;
 use okm_core::unpacker::{
     aggregate_input_paths, analyze_file, default_unpack_history_path,
-    default_unpack_passwords_path, default_unpack_settings_path, extract_batch, resolve_engines,
-    scan_games_in_dir, AnalysisReport, BatchExtractResult, DetectedGameCandidate, EngineInfo,
-    ExtractRequest, PasswordImportReport, UnpackHistoryEntry, UnpackHistoryStore,
-    UnpackPasswordEntry, UnpackPasswordStore, UnpackSettings,
+    default_unpack_passwords_path, default_unpack_settings_path, extract_batch_readonly,
+    resolve_engines, scan_games_in_dir, AnalysisReport, BatchExtractResult,
+    DetectedGameCandidate, EngineInfo, ExtractRequest, PasswordImportReport, UnpackHistoryEntry,
+    UnpackHistoryStore, UnpackPasswordEntry, UnpackPasswordStore, UnpackSettings,
 };
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,11 +51,30 @@ fn build_history_entry_from_result(
     }
 }
 
+fn merge_hit_into_current_store(
+    store: &mut UnpackPasswordStore,
+    password: &str,
+    initial_passwords: &HashSet<String>,
+    auto_save_new: bool,
+) -> bool {
+    if password.is_empty() {
+        return false;
+    }
+    if store.entries.iter().any(|e| e.password == password) {
+        return store.record_hit(password, false);
+    }
+    if initial_passwords.contains(password) {
+        return false;
+    }
+    store.record_hit(password, auto_save_new)
+}
+
 pub struct UnpackerRuntime {
     passwords_path: PathBuf,
     settings_path: PathBuf,
     history_path: PathBuf,
     passwords: Mutex<UnpackPasswordStore>,
+    passwords_corruption: Mutex<Option<ConfigCorruptionIssue>>,
     settings: Mutex<UnpackSettings>,
     history: Mutex<UnpackHistoryStore>,
     running: AtomicBool,
@@ -63,11 +84,38 @@ pub struct UnpackerRuntime {
 
 impl UnpackerRuntime {
     pub fn new() -> Self {
-        let passwords_path = default_unpack_passwords_path();
-        let settings_path = default_unpack_settings_path();
-        let history_path = default_unpack_history_path();
+        Self::new_with_paths(
+            default_unpack_passwords_path(),
+            default_unpack_settings_path(),
+            default_unpack_history_path(),
+        )
+    }
 
-        let passwords = UnpackPasswordStore::load_or_default(&passwords_path).unwrap_or_default();
+    pub fn new_with_paths(
+        passwords_path: PathBuf,
+        settings_path: PathBuf,
+        history_path: PathBuf,
+    ) -> Self {
+        let (passwords, passwords_corruption) =
+            match UnpackPasswordStore::load_or_default(&passwords_path) {
+                Ok(s) => (s, None),
+                Err(e) => {
+                    let err_str = e.to_string();
+                    okm_core::logging::append_default_log(
+                        "error",
+                        "unpacker",
+                        &format!("Failed to load {}: {err_str}", passwords_path.display()),
+                    );
+                    (
+                        UnpackPasswordStore::default(),
+                        Some(ConfigCorruptionIssue {
+                            kind: "unpack-passwords".to_string(),
+                            path: passwords_path.display().to_string(),
+                            error: err_str,
+                        }),
+                    )
+                }
+            };
         let settings = UnpackSettings::load_or_default(&settings_path).unwrap_or_default();
         let history = UnpackHistoryStore::load_or_default(&history_path).unwrap_or_default();
 
@@ -76,12 +124,76 @@ impl UnpackerRuntime {
             settings_path,
             history_path,
             passwords: Mutex::new(passwords),
+            passwords_corruption: Mutex::new(passwords_corruption),
             settings: Mutex::new(settings),
             history: Mutex::new(history),
             running: AtomicBool::new(false),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             active_task_id: Mutex::new(None),
         }
+    }
+
+    pub fn get_passwords_corruption(&self) -> Option<ConfigCorruptionIssue> {
+        self.passwords_corruption.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn ensure_passwords_writable(&self) -> Result<(), String> {
+        if let Ok(g) = self.passwords_corruption.lock() {
+            if let Some(ref issue) = *g {
+                return Err(format!(
+                    "解压密码字典已损坏，已阻止覆盖原文件（{}）。请先在顶部横幅中「重新读取」或「备份原件并重置」。",
+                    issue.path
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn reload_passwords_config(&self) -> Result<(), String> {
+        match UnpackPasswordStore::load_or_default(&self.passwords_path) {
+            Ok(store) => {
+                if let Ok(mut g) = self.passwords.lock() {
+                    *g = store;
+                }
+                if let Ok(mut cg) = self.passwords_corruption.lock() {
+                    *cg = None;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let err_str = e.to_string();
+                if let Ok(mut cg) = self.passwords_corruption.lock() {
+                    *cg = Some(ConfigCorruptionIssue {
+                        kind: "unpack-passwords".to_string(),
+                        path: self.passwords_path.display().to_string(),
+                        error: err_str.clone(),
+                    });
+                }
+                Err(err_str)
+            }
+        }
+    }
+
+    pub fn backup_and_reset_passwords_config(&self) -> Result<String, String> {
+        let bak = if self.passwords_path.exists() {
+            okm_core::storage::backup_corrupted_file(&self.passwords_path)
+                .map_err(|e| e.to_string())?
+                .display()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let fresh = UnpackPasswordStore::default();
+        fresh
+            .save_atomic(&self.passwords_path)
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut g) = self.passwords.lock() {
+            *g = fresh;
+        }
+        if let Ok(mut cg) = self.passwords_corruption.lock() {
+            *cg = None;
+        }
+        Ok(bak)
     }
 
     pub fn is_running(&self) -> bool {
@@ -142,44 +254,56 @@ impl UnpackerRuntime {
         category: String,
         pinned: bool,
     ) -> Result<UnpackPasswordEntry, String> {
+        self.ensure_passwords_writable()?;
         let mut g = self.passwords.lock().map_err(|e| e.to_string())?;
-        let entry = g
+        let mut next = g.clone();
+        let entry = next
             .upsert(id.as_deref(), &password, &label, &category, pinned)
             .map_err(|e| e.to_string())?;
-        g.save_atomic(&self.passwords_path)
+        next.save_atomic(&self.passwords_path)
             .map_err(|e| e.to_string())?;
+        *g = next;
         Ok(entry)
     }
 
     pub fn delete_password(&self, id: String) -> Result<bool, String> {
+        self.ensure_passwords_writable()?;
         let mut g = self.passwords.lock().map_err(|e| e.to_string())?;
-        let removed = g.remove(&id);
+        let mut next = g.clone();
+        let removed = next.remove(&id);
         if removed {
-            g.save_atomic(&self.passwords_path)
+            next.save_atomic(&self.passwords_path)
                 .map_err(|e| e.to_string())?;
+            *g = next;
         }
         Ok(removed)
     }
 
     pub fn toggle_pin_password(&self, id: String) -> Result<Option<UnpackPasswordEntry>, String> {
+        self.ensure_passwords_writable()?;
         let mut g = self.passwords.lock().map_err(|e| e.to_string())?;
-        let updated = g.toggle_pin(&id);
+        let mut next = g.clone();
+        let updated = next.toggle_pin(&id);
         if updated.is_some() {
-            g.save_atomic(&self.passwords_path)
+            next.save_atomic(&self.passwords_path)
                 .map_err(|e| e.to_string())?;
+            *g = next;
         }
         Ok(updated)
     }
 
     pub fn import_passwords_file(&self, file_path: String) -> Result<PasswordImportReport, String> {
+        self.ensure_passwords_writable()?;
         let content = std::fs::read_to_string(&file_path)
             .map_err(|e| format!("读取字典文件失败：{e}"))?;
         let is_json = file_path.to_ascii_lowercase().ends_with(".json")
             || content.trim_start().starts_with('[');
         let mut g = self.passwords.lock().map_err(|e| e.to_string())?;
-        let rep = g.import_text(&content, is_json).map_err(|e| e.to_string())?;
-        g.save_atomic(&self.passwords_path)
+        let mut next = g.clone();
+        let rep = next.import_text(&content, is_json).map_err(|e| e.to_string())?;
+        next.save_atomic(&self.passwords_path)
             .map_err(|e| e.to_string())?;
+        *g = next;
         Ok(rep)
     }
 
@@ -246,24 +370,74 @@ impl UnpackerRuntime {
 
         std::thread::spawn(move || {
             let settings = runtime.get_settings().unwrap_or_default();
-            let mut store_snapshot = runtime
+            let (ordered_passwords, initial_passwords): (Vec<String>, HashSet<String>) = runtime
                 .passwords
                 .lock()
-                .map(|g| g.clone())
+                .map(|g| {
+                    let ordered = g.ordered_passwords();
+                    let initial = g.entries.iter().map(|e| e.password.clone()).collect();
+                    (ordered, initial)
+                })
                 .unwrap_or_default();
-            let before_json = serde_json::to_string(&store_snapshot.entries).unwrap_or_default();
 
             let app_prog = app.clone();
-            let batch: BatchExtractResult =
-                extract_batch(&req, &settings, &mut store_snapshot, &tid, &cancel, |evt| {
+            let batch: BatchExtractResult = extract_batch_readonly(
+                &req,
+                &settings,
+                &ordered_passwords,
+                &tid,
+                &cancel,
+                |evt| {
                     let _ = app_prog.emit("unpack:progress", &evt);
-                });
+                },
+            );
 
-            let after_json = serde_json::to_string(&store_snapshot.entries).unwrap_or_default();
-            if after_json != before_json {
-                if let Ok(mut g) = runtime.passwords.lock() {
-                    *g = store_snapshot.clone();
-                    let _ = g.save_atomic(&runtime.passwords_path);
+            let mut hit_passwords: Vec<String> = Vec::new();
+            for r in &batch.results {
+                if !r.passwords_hit.is_empty() {
+                    hit_passwords.extend(r.passwords_hit.iter().cloned());
+                } else if !r.password_used.is_empty() {
+                    hit_passwords.push(r.password_used.clone());
+                }
+            }
+            if !hit_passwords.is_empty() {
+                let latest_auto_save = runtime
+                    .get_settings()
+                    .map(|s| s.auto_save_password)
+                    .unwrap_or(settings.auto_save_password);
+                if runtime.ensure_passwords_writable().is_ok() {
+                    if let Ok(mut g) = runtime.passwords.lock() {
+                        let mut next = g.clone();
+                        let mut changed = false;
+                        for pw in &hit_passwords {
+                            if merge_hit_into_current_store(
+                                &mut next,
+                                pw,
+                                &initial_passwords,
+                                latest_auto_save,
+                            ) {
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            match next.save_atomic(&runtime.passwords_path) {
+                                Ok(()) => *g = next,
+                                Err(e) => {
+                                    okm_core::logging::append_default_log(
+                                        "warn",
+                                        "unpacker",
+                                        &format!("Failed to save password dictionary hits: {e}"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    okm_core::logging::append_default_log(
+                        "warn",
+                        "unpacker",
+                        "Skipping password hit save because unpack_passwords.json is corrupted",
+                    );
                 }
             }
 
@@ -599,6 +773,7 @@ mod tests {
             blocked_entries: 0,
             elapsed_sec: 0.1,
             password_used: dummy_pw.into(),
+            passwords_hit: vec![dummy_pw.into()],
             engine_used: "builtin".into(),
             message: "ok".into(),
             logs: Vec::new(),
@@ -624,6 +799,65 @@ mod tests {
         store.save_atomic(&hist_path).unwrap();
         let raw_cleared = std::fs::read_to_string(&hist_path).unwrap();
         assert!(!raw_cleared.contains(dummy_pw));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn password_hit_merge_preserves_concurrent_add_pin_and_delete() {
+        let mut initial = UnpackPasswordStore::default();
+        let e_keep = initial.upsert(None, "keep_pw", "Keep", "", false).unwrap();
+        let e_del = initial.upsert(None, "del_pw", "Del", "", false).unwrap();
+        let initial_set: HashSet<String> =
+            initial.entries.iter().map(|e| e.password.clone()).collect();
+
+        let mut current = initial.clone();
+        assert!(current.remove(&e_del.id));
+        assert!(current.toggle_pin(&e_keep.id).is_some());
+        current.upsert(None, "user_added", "New", "", true).unwrap();
+
+        assert!(merge_hit_into_current_store(&mut current, "keep_pw", &initial_set, true));
+        assert!(!merge_hit_into_current_store(&mut current, "del_pw", &initial_set, true));
+        assert!(merge_hit_into_current_store(&mut current, "fresh_pw", &initial_set, true));
+
+        assert!(current.entries.iter().find(|e| e.password == "keep_pw").is_some_and(|e| e.pinned && e.hit_count == 1));
+        assert!(!current.entries.iter().any(|e| e.password == "del_pw"));
+        assert!(current.entries.iter().any(|e| e.password == "user_added"));
+        assert!(current.entries.iter().any(|e| e.password == "fresh_pw"));
+    }
+
+    #[test]
+    fn corrupted_password_store_blocks_overwrite_until_reloaded_or_backed_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "okm_test_pw_corrupt_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pw_path = dir.join("unpack_passwords.json");
+        let bad = br#"[ { "password": "#;
+        std::fs::write(&pw_path, bad).unwrap();
+
+        let rt = UnpackerRuntime::new_with_paths(
+            pw_path.clone(),
+            dir.join("unpack_settings.json"),
+            dir.join("unpack_history.json"),
+        );
+        assert!(rt.get_passwords_corruption().is_some());
+        assert!(rt
+            .upsert_password(None, "abc".into(), String::new(), String::new(), false)
+            .is_err());
+        assert_eq!(std::fs::read(&pw_path).unwrap(), bad);
+
+        let bak = rt.backup_and_reset_passwords_config().unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), bad);
+        assert!(rt.get_passwords_corruption().is_none());
+        assert!(rt
+            .upsert_password(None, "abc".into(), String::new(), String::new(), false)
+            .is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

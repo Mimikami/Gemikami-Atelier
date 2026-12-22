@@ -19,7 +19,8 @@ pub use dictionary::{
 };
 pub use engines::{resolve_engines, EngineInfo, EngineKind};
 pub use pipeline::{
-    extract_batch, extract_universal, scan_games_in_dir, BatchExtractResult,
-    DetectedGameCandidate, ExtractRequest, SingleExtractResult, UnpackProgressEvent,
+    extract_batch, extract_batch_readonly, extract_universal, scan_games_in_dir,
+    BatchExtractResult, DetectedGameCandidate, ExtractRequest, SingleExtractResult,
+    UnpackProgressEvent,
 };
 pub use volumes::{aggregate_input_paths, discover_volumes, VolumeFamily, VolumeInfo};

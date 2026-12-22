@@ -643,6 +643,7 @@ export default {
     title: "Config file failed to parse",
     libraryName: "Library (library.json)",
     aiProvidersName: "AI Providers (ai_providers.json)",
+    unpackPasswordsName: "Unpacker Password Dictionary (unpack_passwords.json)",
     desc: "Overwriting the original file is blocked to prevent data loss. Repair it and click Reload, or Back up & Reset.",
     reloadBtn: "Reload",
     backupResetBtn: "Back up & Reset",

@@ -195,7 +195,13 @@ const themeOptions: { id: ThemeMode; labelKey: string; icon: unknown }[] = [
           <div class="min-w-0 space-y-0.5">
             <div class="font-semibold text-amber-200">
               {{ t("configRecovery.title") }}：
-              {{ item.kind === "library" ? t("configRecovery.libraryName") : t("configRecovery.aiProvidersName") }}
+              {{
+                item.kind === "library"
+                  ? t("configRecovery.libraryName")
+                  : item.kind === "unpack-passwords"
+                  ? t("configRecovery.unpackPasswordsName")
+                  : t("configRecovery.aiProvidersName")
+              }}
             </div>
             <div class="break-all font-mono text-[11px] text-amber-300/90">
               {{ item.path }} — {{ item.error }}
