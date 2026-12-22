@@ -741,7 +741,7 @@ onUnmounted(() => {
             </div>
             <p class="text-xs text-slate-300">{{ r.message }}</p>
             <p
-              v-if="r.ok || r.innerPaused || (r.cancelled && r.layers > 0)"
+              v-if="(r.ok || r.innerPaused || (r.cancelled && r.layers > 0)) && r.outputDir"
               class="truncate font-mono text-[11px] text-slate-400"
             >
               {{ r.outputDir }}
@@ -753,7 +753,7 @@ onUnmounted(() => {
           </div>
           <div class="flex shrink-0 items-center gap-2">
             <button
-              v-if="r.ok || r.innerPaused || (r.cancelled && r.layers > 0)"
+              v-if="(r.ok || r.innerPaused || (r.cancelled && r.layers > 0)) && r.outputDir"
               type="button"
               class="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs"
               :class="

@@ -1822,7 +1822,7 @@ fn summarize_engine_error(output: &str) -> String {
                             });
                         }
                     }
-                    true
+                    !cancel.load(Ordering::Relaxed)
                 },
             );
             match res {
@@ -2323,6 +2323,7 @@ where
     } else if result.layers > 0 {
         let can_delete_source = result.skipped_conflicts == 0 && result.blocked_entries == 0;
         let mut aborted_by_cancel = false;
+        let mut deleted_any_source = false;
         if req.delete_source_on_success {
             if can_delete_source {
                 for (sp, expected_fp) in &src_targets {
@@ -2338,6 +2339,7 @@ where
                     }
                     let sp_key = norm_file_key(sp);
                     if fs::remove_file(sp).is_ok() {
+                        deleted_any_source = true;
                         committed_final.remove(&sp_key);
                     }
                 }
@@ -2358,10 +2360,17 @@ where
         if aborted_by_cancel {
             result.cancelled = true;
             result.ok = false;
-            result.message = format!(
-                "任务已取消（已解出前 {} 层、{} 个文件，原压缩包已保留）",
-                result.layers, result.files
-            );
+            result.message = if deleted_any_source {
+                format!(
+                    "任务已取消（已解出前 {} 层、{} 个文件，部分源分卷清理已中止）",
+                    result.layers, result.files
+                )
+            } else {
+                format!(
+                    "任务已取消（已解出前 {} 层、{} 个文件，原压缩包已保留）",
+                    result.layers, result.files
+                )
+            };
         } else {
             result.ok = true;
             result.message = format!(

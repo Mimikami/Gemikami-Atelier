@@ -509,6 +509,9 @@ where
                     output_lines.push(line);
                 }
                 if !keep_going {
+                    if cancel.load(Ordering::Relaxed) {
+                        cancelled = true;
+                    }
                     let _ = child.kill();
                     break;
                 }
