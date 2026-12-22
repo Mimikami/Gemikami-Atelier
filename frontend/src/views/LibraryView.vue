@@ -13,11 +13,36 @@ const store = useAppStore();
 const editingGame = ref<GameEntry | null>(null);
 const picking = ref(false);
 const renamingId = ref<string | null>(null);
+const relocatingId = ref<string | null>(null);
 const renameDraft = ref("");
 const renameSaving = ref(false);
 const renameError = ref<string | null>(null);
 const renameInputEl = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
 let unlistenDrag: (() => void) | null = null;
+
+function isMissingGame(game: GameEntry): boolean {
+  return game.exeExists === false;
+}
+
+function onWindowFocus() {
+  void store.refreshLibrary();
+}
+
+async function handleRelocate(game: GameEntry) {
+  if (relocatingId.value) return;
+  relocatingId.value = game.id;
+  try {
+    const selected = await pickGameExe();
+    if (selected) {
+      await store.relocateGame(game.id, selected);
+    }
+  } catch (err) {
+    store.failedLaunchGameId = game.id;
+    store.launchError = err instanceof Error ? err.message : String(err);
+  } finally {
+    relocatingId.value = null;
+  }
+}
 
 async function startRename(game: GameEntry) {
   renamingId.value = game.id;
@@ -62,6 +87,8 @@ async function commitRename(game: GameEntry) {
 }
 
 onMounted(async () => {
+  void store.refreshLibrary();
+  window.addEventListener("focus", onWindowFocus);
   if ("__TAURI_INTERNALS__" in window) {
     unlistenDrag = await getCurrentWebview().onDragDropEvent((event) => {
       if (event.payload.type === "drop" && event.payload.paths.length > 0) {
@@ -75,6 +102,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener("focus", onWindowFocus);
   if (unlistenDrag) {
     unlistenDrag();
   }
@@ -144,9 +172,29 @@ function isConnectedGame(game: GameEntry): boolean {
       <p v-if="store.libraryError" class="font-mono text-xs text-rose-400">
         {{ store.libraryError }}
       </p>
-      <p v-if="store.launchError" class="font-mono text-xs text-rose-400">
-        {{ store.launchError }}
-      </p>
+    </div>
+
+    <!-- Prominent Launch Error Banner -->
+    <div
+      v-if="store.launchError"
+      class="flex items-start justify-between gap-3 rounded-xl border border-rose-500/45 bg-rose-500/15 px-4 py-3 text-xs text-rose-200"
+    >
+      <div class="flex min-w-0 items-start gap-2.5">
+        <AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+        <div class="min-w-0 space-y-0.5">
+          <div class="font-semibold text-rose-300">{{ t("library.launchFailedTitle") }}</div>
+          <p class="break-all font-mono text-[11px] leading-relaxed text-rose-100/95">
+            {{ store.launchError }}
+          </p>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="shrink-0 rounded-md p-1 text-rose-300 transition hover:bg-rose-500/20 hover:text-white"
+        @click="store.clearLaunchError()"
+      >
+        <X class="h-4 w-4" />
+      </button>
     </div>
 
     <!-- Active Session Banner -->
@@ -207,7 +255,9 @@ function isConnectedGame(game: GameEntry): boolean {
             ? store.activeSession
               ? 'border-emerald-500/40 ring-1 ring-emerald-500/20'
               : 'border-amber-500/40 ring-1 ring-amber-500/20'
-            : 'border-slate-800'
+            : isMissingGame(game)
+              ? 'border-rose-500/45 bg-rose-950/15 ring-1 ring-rose-500/20'
+              : 'border-slate-800'
         "
       >
         <div>
@@ -263,11 +313,24 @@ function isConnectedGame(game: GameEntry): boolean {
                   <Pencil class="h-3 w-3" />
                 </button>
               </div>
-              <div class="mt-0.5 truncate font-mono text-[11px] text-slate-400">{{ game.exePath }}</div>
+              <div
+                class="mt-0.5 truncate font-mono text-[11px]"
+                :class="isMissingGame(game) ? 'text-rose-300/80 line-through' : 'text-slate-400'"
+                :title="game.exePath"
+              >
+                {{ game.exePath }}
+              </div>
             </div>
             <div class="flex shrink-0 items-center gap-1.5">
               <span
-                v-if="isConnectedGame(game)"
+                v-if="isMissingGame(game)"
+                class="inline-flex items-center gap-1 rounded bg-rose-500/20 px-2 py-0.5 text-[11px] font-medium text-rose-300 ring-1 ring-rose-500/40"
+              >
+                <AlertTriangle class="h-3 w-3" />
+                {{ t("library.missingBadge") }}
+              </span>
+              <span
+                v-else-if="isConnectedGame(game)"
                 class="rounded px-2 py-0.5 text-[11px] font-medium"
                 :class="
                   store.activeSession
@@ -297,6 +360,21 @@ function isConnectedGame(game: GameEntry): boolean {
               <AlertTriangle class="h-3 w-3" />
               {{ game.packer }}
             </span>
+          </div>
+
+          <div
+            v-if="isMissingGame(game)"
+            class="mt-3 flex items-start gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-200"
+          >
+            <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+            <span>{{ t("library.missingHint") }}</span>
+          </div>
+          <div
+            v-else-if="store.failedLaunchGameId === game.id && store.launchError"
+            class="mt-3 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 font-mono text-[11px] text-rose-200"
+          >
+            <AlertTriangle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+            <span class="break-all">{{ store.launchError }}</span>
           </div>
 
           <div
@@ -349,6 +427,16 @@ function isConnectedGame(game: GameEntry): boolean {
               {{ t("library.disconnectGame") }}
             </button>
           </template>
+          <button
+            v-else-if="isMissingGame(game)"
+            type="button"
+            :disabled="relocatingId === game.id"
+            class="flex items-center gap-1.5 rounded-lg bg-amber-600/90 px-3 py-1 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+            @click="handleRelocate(game)"
+          >
+            <FolderOpen class="h-3.5 w-3.5" />
+            {{ relocatingId === game.id ? t("library.relocating") : t("library.relocate") }}
+          </button>
           <button
             v-else
             type="button"

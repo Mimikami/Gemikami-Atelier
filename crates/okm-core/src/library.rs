@@ -40,6 +40,10 @@ impl Default for GameConfig {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameEntry {
@@ -56,6 +60,8 @@ pub struct GameEntry {
     #[serde(default)]
     pub warnings: Vec<DetectionWarning>,
     pub config: GameConfig,
+    #[serde(default = "default_true")]
+    pub exe_exists: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -105,6 +111,7 @@ impl LibraryStore {
         let norm = report.exe_path.to_ascii_lowercase();
         let id = sha256_str(&norm)[..16].to_string();
         let is_64_bit = report.arch == PeArch::X64 || report.arch == PeArch::Arm64;
+        let exe_exists = Path::new(&report.exe_path).is_file();
 
         if let Some(existing) = self.games.iter_mut().find(|g| g.id == id) {
             existing.work_dir = report.work_dir;
@@ -113,6 +120,7 @@ impl LibraryStore {
             existing.packer = report.packer;
             existing.engine_detail = report.engine_detail;
             existing.warnings = report.warnings;
+            existing.exe_exists = exe_exists;
             return existing.clone();
         }
 
@@ -130,9 +138,42 @@ impl LibraryStore {
                 launch_mode: report.recommended_launch_mode,
                 ..GameConfig::default()
             },
+            exe_exists,
         };
         self.games.push(entry.clone());
         entry
+    }
+
+    pub fn refresh_exe_exists(&mut self) {
+        for g in self.games.iter_mut() {
+            g.exe_exists = Path::new(&g.exe_path).is_file();
+        }
+    }
+
+    pub fn relocate_game(&mut self, id: &str, report: DetectionReport) -> Result<GameEntry, CoreError> {
+        let new_norm = report.exe_path.replace('/', "\\").to_ascii_lowercase();
+        if self
+            .games
+            .iter()
+            .any(|g| g.id != id && g.exe_path.replace('/', "\\").to_ascii_lowercase() == new_norm)
+        {
+            return Err(CoreError::InvalidConfig(
+                "所选游戏路径已在游戏库中存在".into(),
+            ));
+        }
+        let Some(entry) = self.games.iter_mut().find(|g| g.id == id) else {
+            return Err(CoreError::InvalidConfig(format!("game not found: {id}")));
+        };
+        let is_64_bit = report.arch == PeArch::X64 || report.arch == PeArch::Arm64;
+        entry.exe_path = report.exe_path;
+        entry.work_dir = report.work_dir;
+        entry.detected_engine = report.engine_id;
+        entry.is_64_bit = is_64_bit;
+        entry.packer = report.packer;
+        entry.engine_detail = report.engine_detail;
+        entry.warnings = report.warnings;
+        entry.exe_exists = Path::new(&entry.exe_path).is_file();
+        Ok(entry.clone())
     }
 
     pub fn update_config(&mut self, id: &str, config: GameConfig) -> Result<GameEntry, CoreError> {
@@ -199,5 +240,43 @@ mod tests {
         // Re-detecting same exe must preserve custom user title
         let updated = store.upsert_from_detection(sample_report("D:\\Games\\Test\\Game.exe", "FolderName"));
         assert_eq!(updated.title, "新游戏名称");
+    }
+
+    #[test]
+    fn refresh_exe_exists_and_relocate_preserve_identity_and_block_duplicates() {
+        let dir = std::env::temp_dir().join(format!("okm_lib_test_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_a = dir.join("GameA.exe");
+        let exe_b = dir.join("GameB.exe");
+        std::fs::write(&exe_a, b"mz").unwrap();
+        std::fs::write(&exe_b, b"mz").unwrap();
+
+        let mut store = LibraryStore::default();
+        let a = store.upsert_from_detection(sample_report(exe_a.to_str().unwrap(), "GameA"));
+        let b = store.upsert_from_detection(sample_report(exe_b.to_str().unwrap(), "GameB"));
+        store.rename_game(&a.id, "自定义标题").unwrap();
+
+        std::fs::remove_file(&exe_a).unwrap();
+        store.refresh_exe_exists();
+        assert!(!store.games.iter().find(|g| g.id == a.id).unwrap().exe_exists);
+        assert!(store.games.iter().find(|g| g.id == b.id).unwrap().exe_exists);
+
+        // Relocating onto GameB's path must fail.
+        assert!(store
+            .relocate_game(&a.id, sample_report(exe_b.to_str().unwrap(), "NewB"))
+            .is_err());
+
+        // Relocating onto a new existing file keeps id, custom title, and config.
+        let exe_c = dir.join("GameC.exe");
+        std::fs::write(&exe_c, b"mz").unwrap();
+        let relocated = store
+            .relocate_game(&a.id, sample_report(exe_c.to_str().unwrap(), "FolderC"))
+            .unwrap();
+        assert_eq!(relocated.id, a.id);
+        assert_eq!(relocated.title, "自定义标题");
+        assert_eq!(relocated.exe_path, exe_c.to_str().unwrap());
+        assert!(relocated.exe_exists);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

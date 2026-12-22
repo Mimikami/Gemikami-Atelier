@@ -50,6 +50,7 @@ export interface GameEntry {
   engineDetail: string | null;
   warnings: DetectionWarning[];
   config: GameConfig;
+  exeExists?: boolean;
 }
 
 export interface ProcessInfo {
@@ -294,6 +295,11 @@ export async function updateGameConfig(gameId: string, config: GameConfig): Prom
 export async function renameGameInLibrary(gameId: string, title: string): Promise<GameEntry> {
   if (!isTauriEnv()) throw new Error("Renaming game requires Tauri desktop host.");
   return invoke<GameEntry>("rename_game_in_library", { gameId, title });
+}
+
+export async function relocateGameInLibrary(gameId: string, exePath: string): Promise<GameEntry> {
+  if (!isTauriEnv()) throw new Error("Relocating game requires Tauri desktop host.");
+  return invoke<GameEntry>("relocate_game_in_library", { gameId, exePath });
 }
 
 export async function removeGameFromLibrary(gameId: string): Promise<void> {

@@ -239,6 +239,7 @@ fn list_library(state: State<'_, AppState>) -> Result<Vec<GameEntry>, String> {
     if changed && ensure_library_writable(&state).is_ok() {
         let _ = guard.save_atomic(&state.library_path);
     }
+    guard.refresh_exe_exists();
     Ok(guard.games.clone())
 }
 
@@ -262,12 +263,13 @@ fn update_game_config(
 ) -> Result<GameEntry, String> {
     ensure_library_writable(&state)?;
     let mut guard = state.library.lock().map_err(|e| e.to_string())?;
-    let entry = guard
+    let mut entry = guard
         .update_config(&game_id, config)
         .map_err(|e| e.to_string())?;
     guard
         .save_atomic(&state.library_path)
         .map_err(|e| e.to_string())?;
+    entry.exe_exists = Path::new(&entry.exe_path).is_file();
     Ok(entry)
 }
 
@@ -278,7 +280,7 @@ async fn rename_game_in_library(
     title: String,
 ) -> Result<GameEntry, String> {
     ensure_library_writable(&state)?;
-    let entry = {
+    let mut entry = {
         let mut guard = state.library.lock().map_err(|e| e.to_string())?;
         let updated = guard
             .rename_game(&game_id, &title)
@@ -288,6 +290,7 @@ async fn rename_game_in_library(
             .map_err(|e| e.to_string())?;
         updated
     };
+    entry.exe_exists = Path::new(&entry.exe_path).is_file();
     if let Err(err) = state
         .translation
         .rename_existing_project_title(&game_id, &entry.title)
@@ -299,6 +302,28 @@ async fn rename_game_in_library(
             &format!("Failed to sync translation project title for {game_id}: {err}"),
         );
     }
+    Ok(entry)
+}
+
+#[tauri::command]
+fn relocate_game_in_library(
+    state: State<'_, AppState>,
+    game_id: String,
+    exe_path: String,
+) -> Result<GameEntry, String> {
+    ensure_library_writable(&state)?;
+    let target = Path::new(&exe_path);
+    if !target.is_file() {
+        return Err(format!("所选文件不存在：{exe_path}"));
+    }
+    let report = core_detect_game(target).map_err(|e| e.to_string())?;
+    let mut guard = state.library.lock().map_err(|e| e.to_string())?;
+    let entry = guard
+        .relocate_game(&game_id, report)
+        .map_err(|e| e.to_string())?;
+    guard
+        .save_atomic(&state.library_path)
+        .map_err(|e| e.to_string())?;
     Ok(entry)
 }
 
@@ -558,6 +583,19 @@ async fn launch_game(
         }
         guard.games[idx].clone()
     };
+
+    if !Path::new(&game.exe_path).is_file() {
+        let msg = format!(
+            "游戏主程序不存在，可能已被移动或删除：{}",
+            game.exe_path
+        );
+        launcher::push_log(
+            &state.launch_logs,
+            "error",
+            format!("Launch '{}' failed: {msg}", game.title),
+        );
+        return Err(msg);
+    }
 
     let mut ws_guard = state.ws_bridge.lock().await;
     if ws_guard.is_none() {
@@ -1880,6 +1918,7 @@ pub fn run() {
             add_game_to_library,
             update_game_config,
             rename_game_in_library,
+            relocate_game_in_library,
             remove_game_from_library,
             list_processes,
             inspect_proxy_status,

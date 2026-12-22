@@ -298,9 +298,34 @@ fn spawn_x86_oep(
         }
     }
 
-    let _ = child.kill();
+    let mut err_buf = String::new();
+    let status = match child.try_wait() {
+        Ok(Some(st)) => Some(st),
+        _ => {
+            let _ = child.kill();
+            child.wait().ok()
+        }
+    };
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut err_buf);
+    }
     let _ = std::fs::remove_file(boot_file);
-    Err(format!("x86 injector failed: {}", line.trim()))
+    let mut parts: Vec<String> = Vec::new();
+    if !line.trim().is_empty() {
+        parts.push(line.trim().to_string());
+    }
+    if !err_buf.trim().is_empty() {
+        parts.push(err_buf.trim().to_string());
+    }
+    let detail = if parts.is_empty() {
+        match status {
+            Some(st) => format!("exit={st}"),
+            None => "no output from injector".to_string(),
+        }
+    } else {
+        parts.join(" | ")
+    };
+    Err(format!("x86 injector failed: {detail}"))
 }
 
 fn spawn_x86_pid(
@@ -336,9 +361,34 @@ fn spawn_x86_pid(
         return Ok(());
     }
 
-    let _ = child.kill();
+    let mut err_buf = String::new();
+    let status = match child.try_wait() {
+        Ok(Some(st)) => Some(st),
+        _ => {
+            let _ = child.kill();
+            child.wait().ok()
+        }
+    };
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = std::io::Read::read_to_string(&mut stderr, &mut err_buf);
+    }
     let _ = std::fs::remove_file(boot_file);
-    Err(format!("x86 pid attach failed: {}", line.trim()))
+    let mut parts: Vec<String> = Vec::new();
+    if !line.trim().is_empty() {
+        parts.push(line.trim().to_string());
+    }
+    if !err_buf.trim().is_empty() {
+        parts.push(err_buf.trim().to_string());
+    }
+    let detail = if parts.is_empty() {
+        match status {
+            Some(st) => format!("exit={st}"),
+            None => "no output from injector".to_string(),
+        }
+    } else {
+        parts.join(" | ")
+    };
+    Err(format!("x86 pid attach failed: {detail}"))
 }
 
 pub async fn launch_game_entry(
@@ -357,6 +407,13 @@ pub async fn launch_game_entry(
             "LaunchMode is set to 'pid'; start the game manually and use Attach in SessionView."
                 .to_string(),
         );
+    }
+
+    if !Path::new(&game.exe_path).is_file() {
+        return Err(format!(
+            "游戏主程序不存在，可能已被移动或删除：{}",
+            game.exe_path
+        ));
     }
 
     let eff_trans_mode = if matches!(engine_id, EngineId::Krkr | EngineId::WolfRpg) {

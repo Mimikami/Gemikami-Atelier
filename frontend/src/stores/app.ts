@@ -28,6 +28,7 @@ import {
   previewGlossaryFile,
   previewGlossaryText,
   reloadCorruptedConfig,
+  relocateGameInLibrary,
   removeGameFromLibrary,
   renameGameInLibrary,
   startDemoSession,
@@ -186,6 +187,7 @@ export const useAppStore = defineStore("app", () => {
   const launchLogs = ref<LaunchLogEntry[]>([]);
   const launching = ref(false);
   const launchError = ref<string | null>(null);
+  const failedLaunchGameId = ref<string | null>(null);
 
   const updateSettings = ref<UpdateSettings>({
     autoCheckOnStartup: true,
@@ -480,6 +482,30 @@ export const useAppStore = defineStore("app", () => {
     return updated;
   }
 
+  async function refreshLibrary() {
+    try {
+      library.value = await listLibrary();
+    } catch {
+      // ignore background refresh failures
+    }
+  }
+
+  async function relocateGame(gameId: string, exePath: string): Promise<GameEntry> {
+    const updated = await relocateGameInLibrary(gameId, exePath);
+    const idx = library.value.findIndex((g) => g.id === updated.id);
+    if (idx >= 0) library.value[idx] = updated;
+    if (failedLaunchGameId.value === gameId) {
+      launchError.value = null;
+      failedLaunchGameId.value = null;
+    }
+    return updated;
+  }
+
+  function clearLaunchError() {
+    launchError.value = null;
+    failedLaunchGameId.value = null;
+  }
+
   async function deleteGame(gameId: string) {
     await removeGameFromLibrary(gameId);
     library.value = library.value.filter((g) => g.id !== gameId);
@@ -579,6 +605,7 @@ export const useAppStore = defineStore("app", () => {
     }
     launching.value = true;
     launchError.value = null;
+    failedLaunchGameId.value = null;
     const g = library.value.find((item) => item.id === gameId);
     if (g) {
       activeGameId.value = g.id;
@@ -593,7 +620,9 @@ export const useAppStore = defineStore("app", () => {
       await refreshLaunchLogs();
       pollSessionConnect();
     } catch (err) {
+      failedLaunchGameId.value = gameId;
       launchError.value = err instanceof Error ? err.message : String(err);
+      void refreshLibrary();
     } finally {
       launching.value = false;
     }
@@ -898,6 +927,8 @@ export const useAppStore = defineStore("app", () => {
     launchLogs,
     launching,
     launchError,
+    failedLaunchGameId,
+    clearLaunchError,
     updateSettings,
     updateCheck,
     updateChecking,
@@ -933,8 +964,10 @@ export const useAppStore = defineStore("app", () => {
     stopSessionAutoBackup,
     bootstrap,
     addGame,
+    refreshLibrary,
     saveGameConfig,
     renameGame,
+    relocateGame,
     deleteGame,
     refreshProcesses,
     refreshSessions,
