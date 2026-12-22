@@ -236,6 +236,12 @@ impl TranslationRuntime {
         if let Ok(mut g) = self.project_generations.lock() {
             let next = g.get(project_id).copied().unwrap_or(0).wrapping_add(1);
             g.insert(project_id.to_string(), next);
+            // Safe to reclaim per-project entry revisions here because every in-flight
+            // single/batch/realtime writer captures (start_gen, expected_rev) atomically
+            // under `project_io_lock` and rejects writeback/dequeue when generation changes.
+            if let Ok(mut revs) = self.entry_revisions.lock() {
+                revs.retain(|(pid, _), _| pid != project_id);
+            }
             next
         } else {
             0
@@ -519,10 +525,10 @@ impl TranslationRuntime {
     ) -> Result<TranslationEntry, String> {
         let (provider, key, sys_prompt, src_lang, tgt_lang) =
             self.resolve_provider_and_key(provider_id)?;
-        let start_gen = self.current_project_generation(project_id);
 
-        let (ctx, terms, proj_src, proj_tgt, existed_before, expected_rev, entry_guard) = {
+        let (start_gen, ctx, terms, proj_src, proj_tgt, existed_before, expected_rev, entry_guard) = {
             let _io = self.project_io_lock.lock().await;
+            let start_gen = self.current_project_generation(project_id);
             let proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
             let existing = proj.entries.iter().find(|e| e.original == original);
             if existing.is_some_and(|e| e.locked) {
@@ -546,6 +552,7 @@ impl TranslationRuntime {
             };
             let (eff_src, eff_tgt) = resolve_project_langs(&proj, &src_lang, &tgt_lang);
             (
+                start_gen,
                 ctx,
                 proj.term_glossary.clone(),
                 eff_src,
@@ -683,8 +690,9 @@ impl TranslationRuntime {
                 }
             };
 
-        let (items_to_translate, entry_guards, terms, src_lang, tgt_lang) = {
+        let (start_gen, items_to_translate, entry_guards, terms, src_lang, tgt_lang) = {
             let _io = self.project_io_lock.lock().await;
+            let start_gen = self.current_project_generation(&project_id);
             let proj = match load_or_create_project(&project_id, &title) {
                 Ok(p) => p,
                 Err(e) => {
@@ -722,7 +730,7 @@ impl TranslationRuntime {
                 }
             }
             let (eff_src, eff_tgt) = resolve_project_langs(&proj, &default_src, &default_tgt);
-            (items, guards, proj.term_glossary.clone(), eff_src, eff_tgt)
+            (start_gen, items, guards, proj.term_glossary.clone(), eff_src, eff_tgt)
         };
 
         let total = items_to_translate.len();
@@ -742,7 +750,6 @@ impl TranslationRuntime {
             return Ok(initial_status);
         }
 
-        let start_gen = self.current_project_generation(&project_id);
         {
             let mut guard = self.batch_jobs.lock().await;
             if let Some(h) = guard.get_mut(&project_id).filter(|h| h.job_id == job_id) {
@@ -1232,6 +1239,24 @@ impl TranslationRuntime {
         guard.get(session_id).map(|h| h.status.clone())
     }
 
+    async fn prune_session_lock_if_idle(
+        &self,
+        session_id: &str,
+        held_lock: Option<&Arc<AsyncMutex<()>>>,
+    ) {
+        let mut locks = self.session_locks.lock().await;
+        if self.realtime_sessions.lock().await.contains_key(session_id) {
+            return;
+        }
+        let expected_count = if held_lock.is_some() { 2 } else { 1 };
+        if let Some(entry) = locks.get(session_id) {
+            let ptr_ok = held_lock.is_none_or(|h| Arc::ptr_eq(entry, h));
+            if ptr_ok && Arc::strong_count(entry) == expected_count {
+                locks.remove(session_id);
+            }
+        }
+    }
+
     pub async fn stop_session(&self, session_id: &str) {
         let sess_lock = self.session_lock(session_id).await;
         let _sess_guard = sess_lock.lock().await;
@@ -1239,6 +1264,8 @@ impl TranslationRuntime {
         if let Some(h) = removed {
             h.cancel.store(true, Ordering::Relaxed);
         }
+        self.prune_session_lock_if_idle(session_id, Some(&sess_lock))
+            .await;
     }
 
     async fn push_and_configure_with_rollback_inner(
@@ -1400,6 +1427,8 @@ impl TranslationRuntime {
             if let Some(prev) = self.realtime_sessions.lock().await.remove(&session_id) {
                 prev.cancel.store(true, Ordering::Relaxed);
             }
+            self.prune_session_lock_if_idle(&session_id, Some(&sess_lock))
+                .await;
             let st = RealtimeTranslationStatus {
                 session_id: session_id.clone(),
                 project_id,
@@ -1520,7 +1549,7 @@ impl TranslationRuntime {
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
             let mut in_flight: HashSet<String> = HashSet::new();
-            let mut queued_revs: HashMap<String, u64> = HashMap::new();
+            let mut queued_revs: HashMap<String, (u64, u64)> = HashMap::new();
             let mut pending_dialogue: Vec<(String, String)> = Vec::new();
             let mut pending_ui: Vec<(String, String)> = Vec::new();
             let mut join_set: tokio::task::JoinSet<(
@@ -1598,32 +1627,51 @@ impl TranslationRuntime {
                         if raw_batch_pairs.is_empty() {
                             break;
                         }
-                        let mut batch_pairs = Vec::with_capacity(raw_batch_pairs.len());
-                        let mut batch_expected_revs = HashMap::with_capacity(raw_batch_pairs.len());
-                        for (orig, ctx) in raw_batch_pairs {
-                            let cur_rev = runtime.current_entry_revision(&project_id, &orig);
-                            let expected_rev = queued_revs.remove(&orig).unwrap_or(cur_rev);
-                            if cur_rev != expected_rev {
-                                in_flight.remove(&orig);
-                                continue;
+                        let (batch_pairs, batch_expected_revs, rt_gen, terms, src_l, tgt_l) = {
+                            let _io = runtime.project_io_lock.lock().await;
+                            let cur_gen = runtime.current_project_generation(&project_id);
+                            let (valid_pairs, expected_revs) = filter_queued_realtime_batch(
+                                raw_batch_pairs,
+                                cur_gen,
+                                &mut queued_revs,
+                                &mut in_flight,
+                                |orig| runtime.current_entry_revision(&project_id, orig),
+                            );
+                            if valid_pairs.is_empty() {
+                                (
+                                    valid_pairs,
+                                    expected_revs,
+                                    cur_gen,
+                                    HashMap::new(),
+                                    def_src.clone(),
+                                    def_tgt.clone(),
+                                )
+                            } else if let Ok(proj) = load_or_create_project(&project_id, &title) {
+                                let (eff_src, eff_tgt) =
+                                    resolve_project_langs(&proj, &def_src, &def_tgt);
+                                (
+                                    valid_pairs,
+                                    expected_revs,
+                                    cur_gen,
+                                    proj.term_glossary,
+                                    eff_src,
+                                    eff_tgt,
+                                )
+                            } else {
+                                (
+                                    valid_pairs,
+                                    expected_revs,
+                                    cur_gen,
+                                    HashMap::new(),
+                                    def_src.clone(),
+                                    def_tgt.clone(),
+                                )
                             }
-                            batch_expected_revs.insert(orig.clone(), expected_rev);
-                            batch_pairs.push((orig, ctx));
-                        }
+                        };
                         if batch_pairs.is_empty() {
                             continue;
                         }
                         last_flush = tokio::time::Instant::now();
-                        let rt_gen = runtime.current_project_generation(&project_id);
-                        let (terms, src_l, tgt_l) = {
-                            let _io = runtime.project_io_lock.lock().await;
-                            if let Ok(proj) = load_or_create_project(&project_id, &title) {
-                                let (eff_src, eff_tgt) = resolve_project_langs(&proj, &def_src, &def_tgt);
-                                (proj.term_glossary, eff_src, eff_tgt)
-                            } else {
-                                (HashMap::new(), def_src.clone(), def_tgt.clone())
-                            }
-                        };
 
                         let batch_items: Vec<BatchTranslateItem> = batch_pairs
                             .iter()
@@ -1987,16 +2035,24 @@ impl TranslationRuntime {
                                             &mut pending_dialogue,
                                             &mut pending_ui,
                                         );
+                                        let capture_gen =
+                                            runtime.current_project_generation(&project_id);
                                         for (orig, _) in pending_dialogue.iter().skip(dlg_before) {
                                             queued_revs.insert(
                                                 orig.clone(),
-                                                runtime.current_entry_revision(&project_id, orig),
+                                                (
+                                                    capture_gen,
+                                                    runtime.current_entry_revision(&project_id, orig),
+                                                ),
                                             );
                                         }
                                         for (orig, _) in pending_ui.iter().skip(ui_before) {
                                             queued_revs.insert(
                                                 orig.clone(),
-                                                runtime.current_entry_revision(&project_id, orig),
+                                                (
+                                                    capture_gen,
+                                                    runtime.current_entry_revision(&project_id, orig),
+                                                ),
                                             );
                                         }
                                     }
@@ -2074,6 +2130,7 @@ impl TranslationRuntime {
                     }
                 }
             }
+            runtime.prune_session_lock_if_idle(&session_id, None).await;
         });
 
         Ok(initial_status)
@@ -2531,6 +2588,31 @@ fn is_realtime_dialogue_priority(orig: &str, ctx: &str) -> bool {
         }
         _ => false,
     }
+}
+
+fn filter_queued_realtime_batch(
+    raw_batch_pairs: Vec<(String, String)>,
+    current_gen: u64,
+    queued_revs: &mut HashMap<String, (u64, u64)>,
+    in_flight: &mut HashSet<String>,
+    mut get_current_rev: impl FnMut(&str) -> u64,
+) -> (Vec<(String, String)>, HashMap<String, u64>) {
+    let mut batch_pairs = Vec::with_capacity(raw_batch_pairs.len());
+    let mut batch_expected_revs = HashMap::with_capacity(raw_batch_pairs.len());
+    for (orig, ctx) in raw_batch_pairs {
+        let cur_rev = get_current_rev(&orig);
+        let Some((expected_gen, expected_rev)) = queued_revs.remove(&orig) else {
+            in_flight.remove(&orig);
+            continue;
+        };
+        if current_gen != expected_gen || cur_rev != expected_rev {
+            in_flight.remove(&orig);
+            continue;
+        }
+        batch_expected_revs.insert(orig.clone(), expected_rev);
+        batch_pairs.push((orig, ctx));
+    }
+    (batch_pairs, batch_expected_revs)
 }
 
 fn pop_next_realtime_batch(
@@ -4259,5 +4341,78 @@ mod tests {
             assert!(st.needs_resync, "uncertain sync failure must set needs_resync=true");
             assert!(st.last_error.as_deref().unwrap_or("").contains("请重新同步词典"));
         }
+    }
+
+    #[tokio::test]
+    async fn memory_reclamation_prunes_project_entry_revisions_and_idle_session_locks_safely() {
+        let rt = TranslationRuntime::new();
+
+        // 1) bump_project_generation reclaims only target project's entry_revisions, preserving others.
+        rt.bump_entry_revisions("proj-a", ["orig1", "orig2"]);
+        rt.bump_entry_revisions("proj-b", ["other1"]);
+        assert!(rt.current_entry_revision("proj-a", "orig1") > 0);
+        assert!(rt.current_entry_revision("proj-b", "other1") > 0);
+        assert_eq!(rt.entry_revisions.lock().unwrap().len(), 3);
+
+        let gen_a = rt.bump_project_generation("proj-a");
+        assert_eq!(gen_a, 1);
+        assert_eq!(rt.current_entry_revision("proj-a", "orig1"), 0);
+        assert_eq!(rt.current_entry_revision("proj-a", "orig2"), 0);
+        assert!(
+            rt.current_entry_revision("proj-b", "other1") > 0,
+            "bumping proj-a must not clear proj-b revisions"
+        );
+        assert_eq!(rt.entry_revisions.lock().unwrap().len(), 1);
+
+        // 2) Realtime dequeue rejects stale queued item across generation bump even when rev resets to 0 (ABA).
+        let mut queued_revs: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut in_flight: HashSet<String> = HashSet::new();
+        let old_gen = 0;
+        queued_revs.insert("orig1".into(), (old_gen, 0));
+        queued_revs.insert("fresh".into(), (gen_a, 0));
+        in_flight.insert("orig1".into());
+        in_flight.insert("fresh".into());
+
+        let (valid_pairs, expected_revs) = filter_queued_realtime_batch(
+            vec![
+                ("orig1".into(), "message".into()),
+                ("fresh".into(), "message".into()),
+            ],
+            rt.current_project_generation("proj-a"),
+            &mut queued_revs,
+            &mut in_flight,
+            |orig| rt.current_entry_revision("proj-a", orig),
+        );
+        assert_eq!(valid_pairs, vec![("fresh".to_string(), "message".to_string())]);
+        assert_eq!(expected_revs.get("fresh"), Some(&0));
+        assert!(!expected_revs.contains_key("orig1"));
+        assert!(
+            !in_flight.contains("orig1"),
+            "rejected stale queued item must be removed from in_flight"
+        );
+        assert!(in_flight.contains("fresh"));
+
+        // 3) stop_session prunes session_locks when no other holder exists, and preserves lock while held.
+        let lock_idle = rt.session_lock("sess-idle").await;
+        drop(lock_idle);
+        assert!(rt.session_locks.lock().await.contains_key("sess-idle"));
+        rt.stop_session("sess-idle").await;
+        assert!(
+            !rt.session_locks.lock().await.contains_key("sess-idle"),
+            "idle session lock must be reclaimed on stop_session"
+        );
+
+        let external_holder = rt.session_lock("sess-busy").await;
+        rt.stop_session("sess-busy").await;
+        assert!(
+            rt.session_locks.lock().await.contains_key("sess-busy"),
+            "session lock with active external Arc holder must not be pruned prematurely"
+        );
+        drop(external_holder);
+        rt.prune_session_lock_if_idle("sess-busy", None).await;
+        assert!(
+            !rt.session_locks.lock().await.contains_key("sess-busy"),
+            "session lock must be reclaimed once last external holder drops"
+        );
     }
 }
