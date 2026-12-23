@@ -89,6 +89,9 @@ module OkmRgss
   @trans_xp_choice_start = 0
   @trans_xp_choice_max = 0
   @trans_xp_trailing_nl = false
+  @trans_vx_raw_lines = nil
+  @trans_vx_choice_start = 0
+  @trans_vx_choice_max = 0
   @trans_lookahead_preset = 'balanced'
   @trans_lookahead_depth = 12
   @trans_lookahead_branch_peek = 2
@@ -269,7 +272,9 @@ module OkmRgss
     false
   end
 
-  def self.apply_lookahead_config(p)
+  def self.apply_lookahead_config(p, prev_enabled = nil, prev_capture = nil)
+    was_la_active = !!(prev_enabled.nil? ? @trans_enabled : prev_enabled) && !!(prev_capture.nil? ? @trans_capture : prev_capture) && @trans_lookahead_depth > 0
+    was_pre_active = !!(prev_enabled.nil? ? @trans_enabled : prev_enabled) && !!(prev_capture.nil? ? @trans_capture : prev_capture) && @trans_preload_scene
     if p['lookaheadPreset'].is_a?(String)
       pr = p['lookaheadPreset']
       if pr == 'off' || pr == 'light' || pr == 'balanced' || pr == 'aggressive'
@@ -293,13 +298,13 @@ module OkmRgss
     prev_preload = @trans_preload_scene
     @trans_preload_scene = !!p['preloadScene'] if p.key?('preloadScene')
     if !@trans_enabled || !@trans_capture || @trans_lookahead_depth <= 0
-      unless @trans_lookahead_queue.empty?
+      if was_la_active || !@trans_lookahead_queue.empty?
         @trans_lookahead_queue = []
         @trans_lookahead_dirty = true
       end
     end
     if !@trans_enabled || !@trans_capture || !@trans_preload_scene
-      unless @trans_preload_queue.empty?
+      if was_pre_active || !@trans_preload_queue.empty?
         @trans_preload_queue = []
         @trans_preload_reset_pending = true
       end
@@ -308,6 +313,48 @@ module OkmRgss
       maybe_preload_current_map(true)
     end
   rescue Exception
+  end
+
+  def self.rgss_message_busy_non_fiber?
+    return false if defined?(Fiber)
+    if !defined?(Game_Message) && defined?($game_temp) && $game_temp
+      return true if $game_temp.respond_to?(:message_text) && !$game_temp.message_text.nil?
+      return true if $game_temp.respond_to?(:message_waiting) && $game_temp.message_waiting
+    elsif defined?($game_message) && $game_message
+      return true if $game_message.respond_to?(:busy) && $game_message.busy
+      return true if $game_message.respond_to?(:busy?) && $game_message.busy?
+    end
+    false
+  rescue Exception
+    false
+  end
+
+  def self.prune_captured_lines(lines)
+    return unless lines.is_a?(Array) && !lines.empty? && !@trans_captured.empty?
+    drop = {{}}
+    lines.each {{ |ln| drop[utf8_str(ln).gsub("\r\n", "\n").gsub("\r", "\n")] = true if ln.is_a?(String) }}
+    @trans_captured.delete_if do |it|
+      orig = it.is_a?(Hash) ? it['original'] : nil
+      if orig && drop[orig]
+        @trans_captured_set.delete(orig)
+        true
+      else
+        false
+      end
+    end
+  rescue Exception
+  end
+
+  def self.fit_lines_to_count(lines, target_count)
+    return lines if target_count <= 0 || lines.length == target_count
+    if lines.length < target_count
+      res = lines.dup
+      res << '' while res.length < target_count
+      return res
+    end
+    head = lines[0, target_count - 1] || []
+    tail = lines[(target_count - 1)..-1] || []
+    head + [tail.join(' ')]
   end
 
   def self.rgss_cmd_is_xp_text_header?(pr)
@@ -359,6 +406,42 @@ module OkmRgss
         if indent == stop_at_indent && (code == 402 || code == 403 || code == 404 || code == 411 || code == 412)
           break
         end
+      end
+      # Walking forward out of an already-taken Choice/If branch: skip untaken sibling branches.
+      if code == 402 || code == 403
+        skip_end = -1
+        sc404 = i + 1
+        while sc404 < list.length
+          c404 = list[sc404]
+          if c404 && c404.respond_to?(:code)
+            ind404 = c404.respond_to?(:indent) ? c404.indent.to_i : 0
+            break if ind404 < indent
+            if ind404 == indent && c404.code.to_i == 404
+              skip_end = sc404
+              break
+            end
+          end
+          sc404 += 1
+        end
+        i = (skip_end >= 0 ? skip_end + 1 : i + 1)
+        next
+      elsif code == 411
+        skip_end = -1
+        sc412 = i + 1
+        while sc412 < list.length
+          c412 = list[sc412]
+          if c412 && c412.respond_to?(:code)
+            ind412 = c412.respond_to?(:indent) ? c412.indent.to_i : 0
+            break if ind412 < indent
+            if ind412 == indent && c412.code.to_i == 412
+              skip_end = sc412
+              break
+            end
+          end
+          sc412 += 1
+        end
+        i = (skip_end >= 0 ? skip_end + 1 : i + 1)
+        next
       end
       if code == 101
         msg_lines = []
@@ -545,9 +628,12 @@ module OkmRgss
     return unless defined?($game_map) && $game_map && $game_map.respond_to?(:map_id)
     mid = $game_map.map_id.to_i
     return if mid <= 0
-    return if !force && @trans_last_preloaded_map_id == mid
+    prev_mid = @trans_last_preloaded_map_id
+    return if !force && prev_mid == mid
     @trans_last_preloaded_map_id = mid
-    @trans_recent_shown = []
+    if !force && !prev_mid.nil? && prev_mid != mid
+      @trans_recent_shown = []
+    end
     items = []
     seen = {{}}
     max_preload = 300
@@ -670,13 +756,14 @@ module OkmRgss
     tail_lines = c_max > 0 ? (lines[(c_start + c_max)..-1] || []) : []
     out_dlg = nil
     changed = false
-    if c_max == 0 && dlg_lines.length > 1
+    if dlg_lines.length > 1
       joined = dlg_lines.join("\n")
       jhit = lookup_only ? lookup_translation_only(joined) : @trans_dict[joined]
       if jhit && !jhit.empty?
         @trans_hits += 1 unless lookup_only
         record_recent_shown(joined, jhit)
-        out_dlg = jhit.split("\n", -1)
+        split_tr = jhit.split("\n", -1)
+        out_dlg = c_max > 0 ? fit_lines_to_count(split_tr, dlg_lines.length) : split_tr
         changed = true
       elsif !lookup_only
         # Check if per-line glossary already covers the lines; otherwise capture cohesive joined block
@@ -687,7 +774,7 @@ module OkmRgss
           while li < dlg_lines.length
             if per_line_hits[li] && !per_line_hits[li].empty?
               changed = true
-              out_dlg << per_line_hits[li]
+              out_dlg << (c_max > 0 ? per_line_hits[li].gsub("\n", ' ') : per_line_hits[li])
             else
               out_dlg << dlg_lines[li]
             end
@@ -696,7 +783,8 @@ module OkmRgss
         else
           tr_joined = translate_str(joined, 'Game_Message')
           if tr_joined && !tr_joined.empty? && tr_joined != joined
-            out_dlg = tr_joined.split("\n", -1)
+            split_tr = tr_joined.split("\n", -1)
+            out_dlg = c_max > 0 ? fit_lines_to_count(split_tr, dlg_lines.length) : split_tr
             changed = true
           else
             out_dlg = dlg_lines
@@ -731,6 +819,73 @@ module OkmRgss
     final_mt
   end
 
+  def self.build_vx_translated_lines(raw_lines, c_start, c_max, lookup_only)
+    dlg_lines = raw_lines[0, c_start] || []
+    choice_lines = c_max > 0 ? (raw_lines[c_start, c_max] || []) : []
+    tail_lines = c_max > 0 ? (raw_lines[(c_start + c_max)..-1] || []) : []
+    out_dlg = nil
+    changed = false
+    if dlg_lines.length > 1
+      joined = dlg_lines.map {{ |l| l.gsub("\r\n", "\n").gsub("\r", "\n") }}.join("\n")
+      jhit = lookup_only ? lookup_translation_only(joined) : @trans_dict[joined]
+      if jhit && !jhit.empty?
+        @trans_hits += 1 unless lookup_only
+        record_recent_shown(joined, jhit)
+        split_tr = jhit.split("\n", -1)
+        out_dlg = c_max > 0 ? fit_lines_to_count(split_tr, dlg_lines.length) : split_tr
+        changed = true
+      elsif !lookup_only
+        per_line_hits = dlg_lines.map {{ |ln| lookup_translation_only(ln) }}
+        if per_line_hits.any? {{ |h| h && !h.empty? }}
+          out_dlg = []
+          li = 0
+          while li < dlg_lines.length
+            if per_line_hits[li] && !per_line_hits[li].empty?
+              changed = true
+              out_dlg << (c_max > 0 ? per_line_hits[li].gsub("\n", ' ') : per_line_hits[li])
+            else
+              out_dlg << dlg_lines[li]
+            end
+            li += 1
+          end
+        else
+          tr_j = translate_str(joined, 'Game_Message')
+          if tr_j && !tr_j.empty? && tr_j != joined
+            split_tr = tr_j.split("\n", -1)
+            out_dlg = c_max > 0 ? fit_lines_to_count(split_tr, dlg_lines.length) : split_tr
+            changed = true
+          else
+            out_dlg = dlg_lines
+          end
+        end
+      end
+    end
+    if out_dlg.nil?
+      out_dlg = dlg_lines.map do |ln|
+        tr = lookup_only ? lookup_translation_only(ln) : translate_str(ln, 'Game_Message')
+        if tr && !tr.empty? && tr != ln
+          changed = true
+          c_max > 0 ? tr.gsub("\n", ' ') : tr
+        else
+          ln
+        end
+      end
+    end
+    out_choices = choice_lines.map do |cln|
+      tr = lookup_only ? lookup_translation_only(cln) : translate_str(cln, 'choice')
+      if tr && !tr.empty? && tr != cln
+        changed = true
+        tr.gsub("\n", ' ')
+      else
+        cln
+      end
+    end
+    return nil unless changed
+    final_lines = out_dlg + out_choices + tail_lines
+    final_lines.each {{ |sl| @trans_outputs[sl] = true if sl.is_a?(String) && !sl.empty? }}
+    final_lines
+  end
+
   def self.reset_msg_tracking
     @trans_msg_lines = []
     @trans_msg_initial_lines = []
@@ -741,6 +896,9 @@ module OkmRgss
     @trans_xp_choice_start = 0
     @trans_xp_choice_max = 0
     @trans_xp_trailing_nl = false
+    @trans_vx_raw_lines = nil
+    @trans_vx_choice_start = 0
+    @trans_vx_choice_max = 0
   end
 
   def self.lookup_translation_only(raw)
@@ -796,13 +954,38 @@ module OkmRgss
     if !defined?(Game_Message) && defined?($game_temp) && $game_temp && $game_temp.respond_to?(:message_text) && $game_temp.message_text.is_a?(String) && @trans_xp_raw_lines && !@trans_xp_raw_lines.empty?
       xp_tr = build_xp_translated_text(@trans_xp_raw_lines, @trans_xp_choice_start, @trans_xp_choice_max, @trans_xp_trailing_nl, true)
       if xp_tr && !xp_tr.empty? && xp_tr != @trans_last_rendered_msg
-        $game_temp.message_text = xp_tr
-        @trans_last_rendered_msg = xp_tr
-        w.refresh rescue nil
+        @trans_last_rendered_msg = xp_tr.dup
+        $game_temp.message_text = xp_tr.dup
+        prev_in = @in_trans
+        @in_trans = true
+        begin
+          w.refresh rescue nil
+        ensure
+          @in_trans = prev_in
+        end
       end
       return
     end
-    tr_m = resolve_message_translation
+    tr_m = if defined?(Game_Message) && !Game_Message.method_defined?(:add) && @trans_vx_raw_lines && !@trans_vx_raw_lines.empty?
+             vx_res = build_vx_translated_lines(@trans_vx_raw_lines, @trans_vx_choice_start, @trans_vx_choice_max, true)
+             if vx_res
+               disp_lines = []
+               vli = 0
+               while vli < vx_res.length
+                 if @trans_vx_choice_max > 0 && vli >= @trans_vx_choice_start && vli < (@trans_vx_choice_start + @trans_vx_choice_max)
+                   disp_lines << ('    ' + vx_res[vli])
+                 else
+                   disp_lines << vx_res[vli]
+                 end
+                 vli += 1
+               end
+               disp_lines.join("\n")
+             else
+               nil
+             end
+           else
+             resolve_message_translation
+           end
     return if tr_m.nil? || tr_m.empty?
     init_m = @trans_msg_initial_lines ? @trans_msg_initial_lines.join("\n") : ''
     return if tr_m == @trans_last_rendered_msg || (@trans_last_rendered_msg.nil? && !init_m.empty? && tr_m == init_m)
@@ -1118,8 +1301,9 @@ module OkmRgss
               begin
                 tr_xp = OkmRgss.translate_xp_message_text($game_temp.message_text, false)
                 if tr_xp && !tr_xp.empty?
-                  $game_temp.message_text = tr_xp
-                  OkmRgss.instance_variable_set(:@trans_last_rendered_msg, tr_xp)
+                  # Stock XP refresh mutates $game_temp.message_text in place via slice!; dup both copies.
+                  OkmRgss.instance_variable_set(:@trans_last_rendered_msg, tr_xp.dup)
+                  $game_temp.message_text = tr_xp.dup
                 end
               ensure
                 OkmRgss.instance_variable_set(:@in_trans, false)
@@ -1130,7 +1314,17 @@ module OkmRgss
         end
         hooked_any = true
       end
-      # RPG Maker VX (RGSS2): Game_Message lacks #add; Window_Message#start_message reads $game_message.texts & choices
+      if !defined?(Game_Message) && Window_Message.method_defined?(:terminate_message) && !Window_Message.method_defined?(:okm_orig_xp_wm_terminate)
+        Window_Message.class_eval do
+          alias_method :okm_orig_xp_wm_terminate, :terminate_message
+          def terminate_message
+            OkmRgss.reset_msg_tracking
+            okm_orig_xp_wm_terminate
+          end
+        end
+        hooked_any = true
+      end
+      # RPG Maker VX (RGSS2): Game_Message lacks #add; choices live inside $game_message.texts[choice_start, choice_max]
       if defined?(Game_Message) && !Game_Message.method_defined?(:add) && Window_Message.method_defined?(:start_message) && !Window_Message.method_defined?(:okm_orig_vx_start_message)
         Window_Message.class_eval do
           alias_method :okm_orig_vx_start_message, :start_message
@@ -1141,27 +1335,26 @@ module OkmRgss
               begin
                 if $game_message.respond_to?(:texts) && $game_message.texts.is_a?(Array) && !$game_message.texts.empty?
                   raw_lines = $game_message.texts.map {{ |t| OkmRgss.utf8_str(t) }}
-                  OkmRgss.instance_variable_set(:@trans_msg_lines, raw_lines)
-                  OkmRgss.instance_variable_set(:@trans_last_msg, raw_lines[-1] || '')
-                  joined = raw_lines.map {{ |l| l.gsub("\r\n", "\n").gsub("\r", "\n") }}.join("\n")
-                  jhit = OkmRgss.instance_variable_get(:@trans_dict)[joined]
-                  if raw_lines.length > 1 && jhit && !jhit.empty?
-                    OkmRgss.instance_variable_set(:@trans_hits, OkmRgss.instance_variable_get(:@trans_hits) + 1)
-                    OkmRgss.record_recent_shown(joined, jhit)
-                    split_tr = jhit.split("\n", -1)
-                    split_tr.each {{ |sl| OkmRgss.instance_variable_get(:@trans_outputs)[sl] = true }}
-                    $game_message.texts.replace(split_tr)
-                  elsif raw_lines.length > 1 && !raw_lines.any? {{ |ln| OkmRgss.lookup_translation_only(ln) }}
-                    tr_j = OkmRgss.translate_str(joined, 'Game_Message')
-                    if tr_j && !tr_j.empty? && tr_j != joined
-                      split_tr = tr_j.split("\n", -1)
-                      split_tr.each {{ |sl| OkmRgss.instance_variable_get(:@trans_outputs)[sl] = true }}
-                      $game_message.texts.replace(split_tr)
-                    end
-                  else
-                    $game_message.texts.replace(raw_lines.map {{ |ln| OkmRgss.translate_str(ln, 'Game_Message') }})
+                  c_max = $game_message.respond_to?(:choice_max) ? $game_message.choice_max.to_i : 0
+                  c_start = $game_message.respond_to?(:choice_start) ? $game_message.choice_start.to_i : raw_lines.length
+                  c_start = raw_lines.length if c_max <= 0 || c_start > raw_lines.length
+                  OkmRgss.instance_variable_set(:@trans_vx_raw_lines, raw_lines.dup)
+                  OkmRgss.instance_variable_set(:@trans_vx_choice_start, c_start)
+                  OkmRgss.instance_variable_set(:@trans_vx_choice_max, c_max)
+                  OkmRgss.instance_variable_set(:@trans_msg_lines, (raw_lines[0, c_start] || []).dup)
+                  OkmRgss.instance_variable_set(:@trans_last_msg, (raw_lines[c_start - 1] || raw_lines[-1] || ''))
+                  vx_tr = OkmRgss.build_vx_translated_lines(raw_lines, c_start, c_max, false)
+                  if vx_tr && !vx_tr.empty?
+                    $game_message.texts.replace(vx_tr)
                   end
-                  OkmRgss.instance_variable_set(:@trans_msg_initial_lines, $game_message.texts.map {{ |t| OkmRgss.utf8_str(t) }})
+                  init_disp = []
+                  ili = 0
+                  while ili < $game_message.texts.length
+                    s_line = OkmRgss.utf8_str($game_message.texts[ili])
+                    init_disp << ((c_max > 0 && ili >= c_start && ili < (c_start + c_max)) ? ('    ' + s_line) : s_line)
+                    ili += 1
+                  end
+                  OkmRgss.instance_variable_set(:@trans_msg_initial_lines, init_disp)
                 end
                 if $game_message.respond_to?(:choices) && $game_message.choices.is_a?(Array) && !$game_message.choices.empty?
                   $game_message.choices.replace($game_message.choices.map {{ |ch| OkmRgss.translate_str(ch, 'choice') }})
@@ -1246,6 +1439,12 @@ module OkmRgss
                 joined = raw_lines.map {{ |l| OkmRgss.utf8_str(l).gsub("\r\n", "\n").gsub("\r", "\n") }}.join("\n")
                 full_hit = OkmRgss.instance_variable_get(:@trans_dict)[joined]
                 if full_hit && !full_hit.empty?
+                  OkmRgss.prune_captured_lines(raw_lines)
+                  OkmRgss.instance_variable_get(:@trans_outputs)[full_hit] = true
+                  if OkmRgss.instance_variable_get(:@trans_last_rendered_msg) != full_hit
+                    OkmRgss.instance_variable_set(:@trans_hits, OkmRgss.instance_variable_get(:@trans_hits) + 1)
+                    OkmRgss.instance_variable_set(:@trans_last_rendered_msg, full_hit)
+                  end
                   OkmRgss.record_recent_shown(joined, full_hit)
                   return full_hit
                 end
@@ -1270,7 +1469,9 @@ module OkmRgss
         interp_cls.class_eval do
           alias_method :okm_orig_cmd_101, :command_101
           def command_101(*args)
-            OkmRgss.capture_rgss_lookahead(self, :after_current_101)
+            unless OkmRgss.rgss_message_busy_non_fiber?
+              OkmRgss.capture_rgss_lookahead(self, :after_current_101)
+            end
             okm_orig_cmd_101(*args)
           end
         end
@@ -1280,7 +1481,9 @@ module OkmRgss
         interp_cls.class_eval do
           alias_method :okm_orig_cmd_102, :command_102
           def command_102(*args)
-            OkmRgss.capture_rgss_lookahead(self, :at_current)
+            unless OkmRgss.rgss_message_busy_non_fiber?
+              OkmRgss.capture_rgss_lookahead(self, :at_current)
+            end
             okm_orig_cmd_102(*args)
           end
         end
@@ -2249,13 +2452,15 @@ module OkmRgss
       e.hp = p['hp'].to_i if e && p.key?('hp')
       return to_json({{ 'ok' => true }})
     when 'translation.configure'
+      prev_enabled = @trans_enabled
+      prev_capture = @trans_capture
       @trans_enabled = !!p['enabled'] if p.key?('enabled')
       @trans_capture = !!p['captureUntranslated'] if p.key?('captureUntranslated')
       if p.key?('maxCaptured')
         mc = p['maxCaptured'].to_i
         @trans_max_captured = mc > 100 ? mc : 2000
       end
-      apply_lookahead_config(p)
+      apply_lookahead_config(p, prev_enabled, prev_capture)
       apply_cjk_font(@trans_enabled)
       install_translation_hooks if @trans_enabled
       maybe_preload_current_map(false) if @trans_enabled
@@ -2581,7 +2786,13 @@ mod tests {
             assert!(script.contains("def self.capture_rgss_lookahead"));
             assert!(script.contains("def self.maybe_preload_current_map"));
             assert!(script.contains("def self.translate_xp_message_text"));
+            assert!(script.contains("def self.fit_lines_to_count"));
+            assert!(script.contains("def self.build_vx_translated_lines"));
+            assert!(script.contains("def self.prune_captured_lines"));
+            assert!(script.contains("def self.rgss_message_busy_non_fiber?"));
             assert!(script.contains("okm_orig_xp_wm_refresh"));
+            assert!(script.contains("okm_orig_xp_wm_terminate"));
+            assert!(script.contains("$game_temp.message_text = tr_xp.dup"));
             assert!(script.contains("okm_orig_vx_start_message"));
             assert!(script.contains("okm_orig_vx_convert_special"));
             assert!(script.contains("okm_orig_all_text"));
@@ -2600,6 +2811,34 @@ mod tests {
                 !script.contains("{{"),
                 "Unescaped Rust format brace leaked into Ruby script"
             );
+            // Verify balanced Ruby block opener/closer structure across the entire generated script.
+            let mut depth: i32 = 0;
+            for raw_line in script.lines() {
+                let code = raw_line.trim();
+                if code.is_empty() || code.starts_with('#') {
+                    continue;
+                }
+                let starts_block = code.starts_with("module ")
+                    || code.starts_with("def ")
+                    || code.starts_with("class ")
+                    || code.starts_with("if ")
+                    || code.starts_with("unless ")
+                    || code.starts_with("while ")
+                    || code.starts_with("case ")
+                    || code.starts_with("begin")
+                    || code.contains(" do |")
+                    || code.ends_with(" do")
+                    || code.contains(" = if ");
+                let ends_block = code == "end" || code.starts_with("end ");
+                if starts_block && !code.ends_with(" end") {
+                    depth += 1;
+                }
+                if ends_block {
+                    depth -= 1;
+                    assert!(depth >= 0, "Ruby block underflow near: {code}");
+                }
+            }
+            assert_eq!(depth, 0, "Unbalanced Ruby module/def/if/do/end nesting in generated script (depth={depth})");
         }
         let xp_script = build_bootstrap_script(RgssVariant::Xp, "");
         assert!(xp_script.contains("@is_rgss_xp = true"));

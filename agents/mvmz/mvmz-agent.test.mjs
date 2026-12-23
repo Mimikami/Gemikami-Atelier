@@ -181,12 +181,17 @@ async function runTest() {
     Game_Interpreter: {
       prototype: {
         command101() {
+          if (this._mockBusy) return false;
           while (this._list && this._list[this._index + 1] && this._list[this._index + 1].code === 401) {
+            this._index++;
+          }
+          if (this._mockAdvanceTo102 && this._list && this._list[this._index + 1] && this._list[this._index + 1].code === 102) {
             this._index++;
           }
           return true;
         },
         command102() {
+          if (this._mockBusy) return false;
           return true;
         },
       },
@@ -763,16 +768,118 @@ async function runTest() {
       assert.ok(preOrigs.includes("村へようこそ"));
       assert.ok(preOrigs.includes("はい"));
 
-      // 6) recentContext records translated displayed dialogue
+      // 6) recentContext records translated displayed dialogue (both single-line Game_Message.add and multi-line convertEscapeCharacters)
       sandbox.Game_Message.prototype.add("既訳メッセージ");
+      await rpc(530, "translation.setEntries", {
+        entries: { "多行A\n多行B": "多行译文AB" },
+        replace: false,
+      });
+      sandbox.Window_Base.prototype.convertEscapeCharacters("多行A\n多行B");
       const pollCtx = await rpc(53, "translation.pollCaptured", { limit: 100 });
       assert.ok(
         pollCtx.result.recentContext.some(
           (c) => c.original === "既訳メッセージ" && c.translated === "已译消息"
         )
       );
+      assert.ok(
+        pollCtx.result.recentContext.some(
+          (c) => c.original === "多行A\n多行B" && c.translated === "多行译文AB"
+        ),
+        "multi-line convertEscapeCharacters hit must populate recentContext"
+      );
 
-      console.log("mvmz-agent E2E test passed (53/53 RPCs + lookahead/preload + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
+      // 7) Regression: command101 busy returning false must NOT trigger lookahead;
+      //    command101 advancing _index onto code 102 must respect Light/Balanced branch rules;
+      //    walking from inside a taken 402/111 branch must skip untaken sibling 402/411 branches;
+      //    disabling lookahead after drain must still emit lookaheadReplace=true.
+      await rpc(54, "translation.configure", {
+        enabled: true,
+        captureUntranslated: true,
+        lookaheadPreset: "light",
+        preloadScene: false,
+      });
+      await rpc(55, "translation.pollCaptured", { limit: 100 }); // drain
+      // Verify real busy behavior through the actual wrapped command101 hook:
+      const busyInterp = Object.create(sandbox.Game_Interpreter.prototype);
+      busyInterp._list = lookaheadList;
+      busyInterp._index = 0;
+      busyInterp._mockBusy = true;
+      assert.equal(busyInterp.command101(), false);
+      const pollBusy = await rpc(552, "translation.pollCaptured", { limit: 100 });
+      assert.equal(pollBusy.result.lookaheadReplace, false, "busy command101 returning false must NOT trigger lookahead");
+      assert.equal(pollBusy.result.lookaheadItems.length, 0);
+      // Simulate real MV/MZ: command101 consumes 401 and advances _index onto following code 102
+      const cmd101Plus102List = [
+        { code: 101, indent: 0, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 0, parameters: ["質問文"] },
+        { code: 102, indent: 0, parameters: [["はい選択", "いいえ選択"], 1, 0, 2, 0] },
+        { code: 402, indent: 0, parameters: [0, "はい選択"] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["はい分岐内1"] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["はい分岐内2"] },
+        { code: 402, indent: 0, parameters: [1, "いいえ選択"] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["いいえ分岐内1"] },
+        { code: 404, indent: 0, parameters: [] },
+        { code: 101, indent: 0, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 0, parameters: ["選択肢合流後の台詞"] },
+        { code: 0, indent: 0, parameters: [] },
+      ];
+      const interpChoice = Object.create(sandbox.Game_Interpreter.prototype);
+      interpChoice._list = cmd101Plus102List;
+      interpChoice._index = 0;
+      interpChoice._mockAdvanceTo102 = true;
+      interpChoice.command101();
+      assert.equal(interpChoice._index, 2);
+      const pollOn102Light = await rpc(56, "translation.pollCaptured", { limit: 100 });
+      const on102Origs = pollOn102Light.result.lookaheadItems.map((x) => x.original);
+      assert.ok(on102Origs.includes("はい選択"));
+      assert.ok(on102Origs.includes("いいえ選択"));
+      assert.ok(!on102Origs.includes("はい分岐内1"), "command101 landing on 102 must NOT fall through 402 in Light preset");
+
+      // Walking from inside taken 402 branch (index 4 -> 5) must skip untaken sibling 402 (いいえ分岐内1) and reach 合流後
+      interpChoice._index = 5;
+      interpChoice.command101();
+      const pollInsideBranch = await rpc(57, "translation.pollCaptured", { limit: 100 });
+      const insideOrigs = pollInsideBranch.result.lookaheadItems.map((x) => x.original);
+      assert.ok(insideOrigs.includes("はい分岐内2"));
+      assert.ok(!insideOrigs.includes("いいえ分岐内1"), "must skip untaken sibling 402 branch");
+      assert.ok(insideOrigs.includes("選択肢合流後の台詞"), "must continue past 404 to post-choice dialogue");
+
+      // Walking from inside taken 111 If branch must skip untaken 411 Else branch and reach post-412
+      const ifElseList = [
+        { code: 111, indent: 0, parameters: [0, 1, 0] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["IF内1"] },
+        { code: 411, indent: 0, parameters: [] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["ELSE内スキップ対象"] },
+        { code: 412, indent: 0, parameters: [] },
+        { code: 101, indent: 0, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 0, parameters: ["IF合流後の台詞"] },
+        { code: 0, indent: 0, parameters: [] },
+      ];
+      interpChoice._list = ifElseList;
+      interpChoice._index = 2;
+      interpChoice.command101();
+      const pollInsideIf = await rpc(58, "translation.pollCaptured", { limit: 100 });
+      const insideIfOrigs = pollInsideIf.result.lookaheadItems.map((x) => x.original);
+      assert.ok(!insideIfOrigs.includes("ELSE内スキップ対象"), "must skip untaken 411 Else branch");
+      assert.ok(insideIfOrigs.includes("IF合流後の台詞"), "must continue past 412 to post-If dialogue");
+
+      // Disabling lookahead AFTER queue was already drained must still send lookaheadReplace=true to clear backend queue
+      await rpc(59, "translation.configure", {
+        enabled: true,
+        captureUntranslated: true,
+        lookaheadPreset: "off",
+        preloadScene: false,
+      });
+      const pollOffFlush = await rpc(60, "translation.pollCaptured", { limit: 100 });
+      assert.equal(pollOffFlush.result.lookaheadReplace, true, "disabling lookahead must flush backend queue even when local queue was already drained");
+      assert.equal(pollOffFlush.result.lookaheadItems.length, 0);
+
+      console.log("mvmz-agent E2E test passed (60/60 RPCs + lookahead/preload + branch isolation + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
       transport.close();
       server.close();
     })().catch((err) => {

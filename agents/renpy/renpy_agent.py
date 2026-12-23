@@ -444,7 +444,9 @@ def _is_untranslated_lookahead_candidate(raw):
     return True
 
 
-def _apply_lookahead_config(params):
+def _apply_lookahead_config(params, prev_enabled, prev_capture):
+    was_la_active = bool(prev_enabled) and bool(prev_capture) and _TRANS["lookahead_depth"] > 0
+    was_pre_active = bool(prev_enabled) and bool(prev_capture) and bool(_TRANS["preload_scene"])
     preset = params.get("lookaheadPreset")
     if isinstance(preset, (_TEXT_TYPE, bytes)):
         p = _safe_text(preset).strip()
@@ -460,11 +462,11 @@ def _apply_lookahead_config(params):
     if "preloadScene" in params:
         _TRANS["preload_scene"] = bool(params.get("preloadScene"))
     if not _TRANS["enabled"] or not _TRANS["capture"] or _TRANS["lookahead_depth"] <= 0:
-        if _TRANS["lookahead_queue"]:
+        if was_la_active or _TRANS["lookahead_queue"]:
             _TRANS["lookahead_queue"] = []
             _TRANS["lookahead_dirty"] = True
     if not _TRANS["enabled"] or not _TRANS["capture"] or not _TRANS["preload_scene"]:
-        if _TRANS["preload_queue"]:
+        if was_pre_active or _TRANS["preload_queue"]:
             _TRANS["preload_queue"] = []
             _TRANS["preload_reset_pending"] = True
         _TRANS["last_preloaded_scene"] = ""
@@ -535,6 +537,13 @@ def _walk_renpy_ast(start_node, script_obj, r, max_lines, base_dist, branch_peek
     namemap = getattr(script_obj, "namemap", None) if script_obj is not None else None
     if not isinstance(namemap, dict):
         namemap = {}
+    active_lang = None
+    try:
+        game_mod = getattr(r, "game", None) if r is not None else None
+        prefs = getattr(game_mod, "preferences", None) if game_mod is not None else None
+        active_lang = getattr(prefs, "language", None) if prefs is not None else None
+    except Exception:
+        active_lang = None
 
     def _push(raw, ctx, dist):
         if raw is None:
@@ -563,6 +572,11 @@ def _walk_renpy_ast(start_node, script_obj, r, max_lines, base_dist, branch_peek
 
         cls_name = node.__class__.__name__
         if cls_name in ("Say", "TranslateSay"):
+            node_lang = getattr(node, "language", None) if cls_name == "TranslateSay" else None
+            if node_lang is not None and node_lang != active_lang:
+                nxt = getattr(node, "next", None)
+                node = nxt if nxt is not None else (ret_stack.pop() if ret_stack else None)
+                continue
             who_str = _resolve_ast_speaker(getattr(node, "who", None), r)
             if who_str:
                 _push(who_str, "renpy.who", base_dist + lines_collected + 1)
@@ -575,8 +589,13 @@ def _walk_renpy_ast(start_node, script_obj, r, max_lines, base_dist, branch_peek
             continue
 
         if cls_name in ("Translate", "Label"):
-            blk = getattr(node, "block", None)
             nxt = getattr(node, "next", None)
+            if cls_name == "Translate":
+                tr_lang = getattr(node, "language", None)
+                if tr_lang != active_lang:
+                    node = nxt if nxt is not None else (ret_stack.pop() if ret_stack else None)
+                    continue
+            blk = getattr(node, "block", None)
             if blk:
                 if nxt is not None and getattr(blk[-1], "next", None) is None:
                     ret_stack.append(nxt)
@@ -756,10 +775,12 @@ def _maybe_preload_current_scene(force=False):
             return
         cur_file = _safe_text(getattr(cur_node, "filename", ""))
         scene_key = "%s::%s" % (cur_file, _TRANS["current_label"])
-        if not force and scene_key == _TRANS["last_preloaded_scene"]:
+        prev_scene = _TRANS["last_preloaded_scene"]
+        if not force and scene_key == prev_scene:
             return
         _TRANS["last_preloaded_scene"] = scene_key
-        _TRANS["recent_shown"] = []
+        if not force and prev_scene and prev_scene != scene_key:
+            _TRANS["recent_shown"] = []
         out = []
         out_seen = set()
         _walk_renpy_ast(
@@ -1746,8 +1767,9 @@ def _install_translation_hooks():
                         what = _translate_renpy_text_arg(what, "renpy.say")
                 finally:
                     _TRANS["in_hook"] = False
-                _capture_renpy_lookahead(start_at_current=False)
-                _maybe_preload_current_scene(force=False)
+                if _TRANS["in_do_display"] <= 0:
+                    _capture_renpy_lookahead(start_at_current=False)
+                    _maybe_preload_current_scene(force=False)
             return orig_display_say(who, what, *args, **kwargs)
         char_mod.display_say = hooked_display_say
     adv_cls = getattr(char_mod, "ADVCharacter", None) if char_mod is not None else None
@@ -2637,13 +2659,14 @@ def __okm_renpy_dispatch(method, params_json):
             res = {"removed": True}
         elif method == "translation.configure":
             prev_enabled = _TRANS["enabled"]
+            prev_capture = _TRANS["capture"]
             if "enabled" in params:
                 _TRANS["enabled"] = bool(params["enabled"])
             if "captureUntranslated" in params:
                 _TRANS["capture"] = bool(params["captureUntranslated"])
             if "maxCaptured" in params:
                 _TRANS["max_captured"] = max(100, int(params["maxCaptured"] or 2000))
-            _apply_lookahead_config(params)
+            _apply_lookahead_config(params, prev_enabled, prev_capture)
             if _TRANS["enabled"]:
                 _install_translation_hooks()
                 _maybe_preload_current_scene(force=False)

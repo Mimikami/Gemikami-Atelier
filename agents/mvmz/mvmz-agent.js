@@ -972,9 +972,14 @@
       transState.hitCount++;
       if (isDialogue) {
         transState.lastMessageRaw = raw;
-        if (ctx === "message" || ctx === "window") {
+        if (ctx === "message") {
           recordRecentShown(raw, resolved);
         }
+      } else if (
+        ctx === "window" &&
+        (raw.indexOf("\n") !== -1 || (transState.lastMessageAllRaw && raw === transState.lastMessageAllRaw))
+      ) {
+        recordRecentShown(raw, resolved);
       }
       return resolved;
     }
@@ -1016,7 +1021,9 @@
     return true;
   }
 
-  function applyLookaheadConfig(params) {
+  function applyLookaheadConfig(params, prevEnabled, prevCapture) {
+    var wasLookaheadActive = Boolean(prevEnabled) && Boolean(prevCapture) && transState.lookaheadDepth > 0;
+    var wasPreloadActive = Boolean(prevEnabled) && Boolean(prevCapture) && transState.preloadScene;
     if (typeof params.lookaheadPreset === "string") {
       var p = params.lookaheadPreset;
       if (p === "off" || p === "light" || p === "balanced" || p === "aggressive") {
@@ -1036,13 +1043,13 @@
       transState.preloadScene = Boolean(params.preloadScene);
     }
     if (!transState.enabled || !transState.captureUntranslated || transState.lookaheadDepth <= 0) {
-      if (transState.lookaheadQueue.length > 0) {
+      if (wasLookaheadActive || transState.lookaheadQueue.length > 0) {
         transState.lookaheadQueue = [];
         transState.lookaheadDirty = true;
       }
     }
     if (!transState.enabled || !transState.captureUntranslated || !transState.preloadScene) {
-      if (transState.preloadQueue.length > 0) {
+      if (wasPreloadActive || transState.preloadQueue.length > 0) {
         transState.preloadQueue = [];
         transState.preloadResetPending = true;
       }
@@ -1099,6 +1106,37 @@
         if (indent === stopAtIndent && (code === 402 || code === 403 || code === 404 || code === 411 || code === 412)) {
           break;
         }
+      }
+      // Walking forward out of an already-taken Choice/If branch: skip untaken sibling branches.
+      if (code === 402 || code === 403) {
+        var skipChoiceEnd = -1;
+        for (var sc404 = i + 1; sc404 < list.length; sc404++) {
+          var c404 = list[sc404];
+          if (!c404) continue;
+          var ind404 = c404.indent || 0;
+          if (ind404 < indent) break;
+          if (ind404 === indent && c404.code === 404) {
+            skipChoiceEnd = sc404;
+            break;
+          }
+        }
+        i = skipChoiceEnd >= 0 ? skipChoiceEnd + 1 : i + 1;
+        continue;
+      }
+      if (code === 411) {
+        var skipElseEnd = -1;
+        for (var sc412 = i + 1; sc412 < list.length; sc412++) {
+          var c412 = list[sc412];
+          if (!c412) continue;
+          var ind412 = c412.indent || 0;
+          if (ind412 < indent) break;
+          if (ind412 === indent && c412.code === 412) {
+            skipElseEnd = sc412;
+            break;
+          }
+        }
+        i = skipElseEnd >= 0 ? skipElseEnd + 1 : i + 1;
+        continue;
       }
       if (code === 101) {
         if (typeof p[4] === "string" && p[4].replace(/^\s+|\s+$/g, "")) {
@@ -1920,7 +1958,11 @@
         var origCmd101 = globalScope.Game_Interpreter.prototype.command101;
         var wrappedCmd101 = function () {
           var res = origCmd101.apply(this, arguments);
-          captureMvmzLookahead(this, false);
+          if (res !== false) {
+            var curCmd = Array.isArray(this._list) ? this._list[this._index] : null;
+            var landedOnChoices = Boolean(curCmd && curCmd.code === 102);
+            captureMvmzLookahead(this, landedOnChoices);
+          }
           return res;
         };
         wrappedCmd101.__okmWrapped = true;
@@ -1929,8 +1971,11 @@
       if (typeof globalScope.Game_Interpreter.prototype.command102 === "function" && !globalScope.Game_Interpreter.prototype.command102.__okmWrapped) {
         var origCmd102 = globalScope.Game_Interpreter.prototype.command102;
         var wrappedCmd102 = function () {
-          captureMvmzLookahead(this, true);
-          return origCmd102.apply(this, arguments);
+          var res = origCmd102.apply(this, arguments);
+          if (res !== false) {
+            captureMvmzLookahead(this, true);
+          }
+          return res;
         };
         wrappedCmd102.__okmWrapped = true;
         globalScope.Game_Interpreter.prototype.command102 = wrappedCmd102;
@@ -2998,12 +3043,14 @@
       return { ok: true };
     }
     if (method === "translation.configure") {
+      var prevEnabled = transState.enabled;
+      var prevCapture = transState.captureUntranslated;
       if (params.enabled !== undefined) transState.enabled = Boolean(params.enabled);
       if (params.captureUntranslated !== undefined) transState.captureUntranslated = Boolean(params.captureUntranslated);
       if (params.maxCaptured !== undefined) transState.maxCaptured = Math.max(100, Number(params.maxCaptured) || 2000);
       if (params.unifyFont !== undefined) transState.unifyFont = Boolean(params.unifyFont);
       if (typeof params.fontFace === "string" && params.fontFace.trim()) transState.fontFace = params.fontFace.trim();
-      applyLookaheadConfig(params);
+      applyLookaheadConfig(params, prevEnabled, prevCapture);
       if (transState.enabled) {
         installTranslationHooks();
         refreshOpenWindows(null);

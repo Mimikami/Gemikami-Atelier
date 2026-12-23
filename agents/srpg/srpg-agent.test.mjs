@@ -417,4 +417,12 @@ const restOrigs = srpgRestPre.preloadItems.map((x) => x.original);
 assert.ok(restOrigs.includes("王都の拠点"));
 assert.ok(restOrigs.includes("拠点での作戦会議"));
 
+// Regression: disabling lookahead & preload after drain must still emit lookaheadReplace & preloadReset
+callRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "off", preloadScene: false });
+const srpgOffFlush = callRpc("translation.pollCaptured", { limit: 100 });
+assert.equal(srpgOffFlush.lookaheadReplace, true, "disabling lookahead must emit lookaheadReplace after drain");
+assert.equal(srpgOffFlush.preloadReset, true, "disabling preload must emit preloadReset after drain");
+assert.equal(srpgOffFlush.lookaheadItems.length, 0);
+assert.equal(srpgOffFlush.preloadItems.length, 0);
+
 console.log("srpg-agent.test.mjs: ALL TESTS PASSED");

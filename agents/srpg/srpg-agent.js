@@ -153,7 +153,9 @@
     return true;
   }
 
-  function applyLookaheadConfig(params) {
+  function applyLookaheadConfig(params, prevEnabled, prevCapture) {
+    var wasLookaheadActive = Boolean(prevEnabled) && Boolean(prevCapture) && transState.lookaheadDepth > 0;
+    var wasPreloadActive = Boolean(prevEnabled) && Boolean(prevCapture) && transState.preloadScene;
     if (typeof params.lookaheadPreset === "string") {
       var p = params.lookaheadPreset;
       if (p === "off" || p === "light" || p === "balanced" || p === "aggressive") {
@@ -175,13 +177,13 @@
       transState.preloadScene = Boolean(params.preloadScene);
     }
     if (!transState.enabled || !transState.captureUntranslated || transState.lookaheadDepth <= 0) {
-      if (transState.lookaheadQueue.length > 0) {
+      if (wasLookaheadActive || transState.lookaheadQueue.length > 0) {
         transState.lookaheadQueue = [];
         transState.lookaheadDirty = true;
       }
     }
     if (!transState.enabled || !transState.captureUntranslated || !transState.preloadScene) {
-      if (transState.preloadQueue.length > 0) {
+      if (wasPreloadActive || transState.preloadQueue.length > 0) {
         transState.preloadQueue = [];
         transState.preloadResetPending = true;
       }
@@ -435,11 +437,14 @@
       var cid = canCall(container, "getId") ? String(container.getId()) : "";
       var cname = canCall(container, "getName") ? normalizeLines(String(container.getName())) : "";
       var sceneKey = String(sceneId) + ":" + cid + ":" + cname;
-      if (!force && sceneKey === transState.lastPreloadedSceneKey) return;
+      var prevKey = transState.lastPreloadedSceneKey;
+      if (!force && sceneKey === prevKey) return;
       transState.lastPreloadedSceneKey = sceneKey;
       transState.lastCmdList = null;
       transState.lastCmdIdx = -1;
-      transState.recentShown = [];
+      if (!force && prevKey && prevKey !== sceneKey) {
+        transState.recentShown = [];
+      }
 
       var items = [];
       var seen = {};
@@ -1095,10 +1100,12 @@
         locks = nextLocks;
         res = { removed: true };
       } else if (method === "translation.configure") {
+        var prevEnabled = transState.enabled;
+        var prevCapture = transState.captureUntranslated;
         if (params.enabled !== undefined) transState.enabled = Boolean(params.enabled);
         if (params.captureUntranslated !== undefined) transState.captureUntranslated = Boolean(params.captureUntranslated);
         if (params.maxCaptured !== undefined) transState.maxCaptured = Math.max(100, Number(params.maxCaptured) || 2000);
-        applyLookaheadConfig(params);
+        applyLookaheadConfig(params, prevEnabled, prevCapture);
         if (transState.enabled) {
           installTranslationHooks();
           maybePreloadCurrentScene(false);

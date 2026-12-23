@@ -425,11 +425,76 @@ const tAggOrigs = tAgg.lookaheadItems.map((x) => x.original);
 assert.ok(tAggOrigs.includes("A分岐3"));
 assert.ok(tAggOrigs.includes("B分岐3"));
 
-// Preload current scenario
+// Preload current scenario (must NOT wipe recentContext when toggled on mid-dialogue)
 handleRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "off", preloadScene: true });
 const tPre = handleRpc("translation.pollCaptured", { limit: 100 });
 assert.equal(tPre.preloadReset, true);
 assert.ok(tPre.preloadItems.some((x) => x.original === "A分岐3"));
 assert.ok(tPre.preloadItems.some((x) => x.original === "B分岐3"));
+assert.ok(
+  tPre.recentContext.some((c) => c.original === "現在発話" && c.translated === "当前台词"),
+  "toggling preloadScene on mid-dialogue must preserve recentContext"
+);
+
+// 8) Regression: sequential glink.start must keep ALL sibling choice branch peeks;
+//    5-option menu under Light must collect all 5 choices;
+//    walking from inside [if] must skip [elsif]/[else] to post-[endif];
+//    disabling lookahead after drain must emit lookaheadReplace=true.
+handleRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "balanced", preloadScene: false });
+handleRpc("translation.pollCaptured", { limit: 100 });
+globalThis.TYRANO.kag.ftag.current_order_index = 5; // first glink (*route_a)
+globalThis.TYRANO.kag.ftag.master_tag.glink.start({ text: "ルートAへ", target: "*route_a" });
+globalThis.TYRANO.kag.ftag.current_order_index = 6; // second glink (*route_b, right before [s]!)
+globalThis.TYRANO.kag.ftag.master_tag.glink.start({ text: "ルートBへ", target: "*route_b" });
+const tAfterLastGlink = handleRpc("translation.pollCaptured", { limit: 100 });
+const tGlinkOrigs = tAfterLastGlink.lookaheadItems.map((x) => x.original);
+assert.ok(tGlinkOrigs.includes("A分岐1"), "last glink must NOT wipe sibling route_a branch peek");
+assert.ok(tGlinkOrigs.includes("B分岐1"), "last glink must keep route_b branch peek");
+
+// 5-option glink menu under Light preset (depth=5) must collect all 5 options without overflowing maxLines
+globalThis.TYRANO.kag.ftag.array_tag = [
+  { name: "text", pm: { val: "メニュー前" } },
+  { name: "glink", pm: { text: "択1", target: "*c1" } },
+  { name: "glink", pm: { text: "択2", target: "*c2" } },
+  { name: "glink", pm: { text: "択3", target: "*c3" } },
+  { name: "glink", pm: { text: "択4", target: "*c4" } },
+  { name: "glink", pm: { text: "択5", target: "*c5" } },
+  { name: "glink", pm: { text: "択6", target: "*c6" } },
+  { name: "s", pm: {} },
+  { name: "label", pm: { label_name: "c1" } },
+  { name: "text", pm: { val: "択1分岐先" } },
+];
+globalThis.TYRANO.kag.ftag.current_order_index = 0;
+handleRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "light", preloadScene: false });
+handleRpc("translation.pollCaptured", { limit: 100 });
+globalThis.TYRANO.kag.tag.text.start({ val: "メニュー前" });
+const tSixChoices = handleRpc("translation.pollCaptured", { limit: 100 });
+const sixOrigs = tSixChoices.lookaheadItems.map((x) => x.original);
+assert.ok(sixOrigs.includes("択6"), "choice block must count as 1 unit so all 6 options are captured");
+assert.ok(!sixOrigs.includes("択1分岐先"), "Light preset must still stop at [s]");
+
+// Walking from inside [if] must skip untaken [elsif]/[else] and reach post-[endif]
+globalThis.TYRANO.kag.ftag.array_tag = [
+  { name: "if", pm: { exp: "f.a == 1" } },
+  { name: "text", pm: { val: "IF内現在行" } },
+  { name: "text", pm: { val: "IF内次行" } },
+  { name: "else", pm: {} },
+  { name: "text", pm: { val: "ELSEスキップ対象" } },
+  { name: "endif", pm: {} },
+  { name: "text", pm: { val: "ENDIF合流後" } },
+];
+globalThis.TYRANO.kag.ftag.current_order_index = 1;
+globalThis.TYRANO.kag.tag.text.start({ val: "IF内現在行" });
+const tInsideIf = handleRpc("translation.pollCaptured", { limit: 100 });
+const tIfOrigs = tInsideIf.lookaheadItems.map((x) => x.original);
+assert.ok(tIfOrigs.includes("IF内次行"));
+assert.ok(!tIfOrigs.includes("ELSEスキップ対象"), "must skip untaken [else] branch");
+assert.ok(tIfOrigs.includes("ENDIF合流後"), "must continue past [endif]");
+
+// Disabling lookahead after queue was drained must still emit lookaheadReplace=true
+handleRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "off", preloadScene: false });
+const tOffFlush = handleRpc("translation.pollCaptured", { limit: 100 });
+assert.equal(tOffFlush.lookaheadReplace, true);
+assert.equal(tOffFlush.lookaheadItems.length, 0);
 
 console.log("tyrano-agent.test.mjs: ALL TESTS PASSED");

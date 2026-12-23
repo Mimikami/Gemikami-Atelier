@@ -925,7 +925,7 @@ renpy_mod.character.display_say("Eileen", "Before loop.")
 rp_loop = call_rpc("translation.pollCaptured", {"limit": 100})
 assert [x["original"] for x in rp_loop["lookaheadItems"] if x["context"] == "renpy.say"] == ["Loop line once."]
 
-# 5) Scene preload stays within current file
+# 5) Scene preload stays within current file and preserves recentContext when toggled on mid-dialogue
 ContextObj.current = "la_start"
 call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True, "lookaheadPreset": "off", "preloadScene": True})
 rp_pre = call_rpc("translation.pollCaptured", {"limit": 100})
@@ -933,5 +933,36 @@ assert rp_pre["preloadReset"] is True
 rp_p_origs = [x["original"] for x in rp_pre["preloadItems"]]
 assert "Branch A line 3." in rp_p_origs
 assert "Chapter 2 text." not in rp_p_origs
+assert any(c["original"] == "Current spoken line." and c["translated"] == "当前台词。" for c in rp_pre["recentContext"]), \
+    "toggling preloadScene on mid-dialogue must preserve recentContext"
+
+# 6) Regression: foreign-language Translate blocks must be skipped during lookahead/preload,
+#    and disabling lookahead/preload after drain must emit lookaheadReplace/preloadReset.
+class Translate(object):
+    def __init__(self, language, block, nxt=None, filename="game/ch1.rpy", name=None):
+        self.language = language
+        self.block = block
+        self.next = nxt
+        self.filename = filename
+        self.name = name
+
+after_tr_say = Say("eileen", "English follow-up line.", name="after_tr")
+ru_say = Say("eileen", "Привет, это русский текст.", name="ru_say")
+ru_translate = Translate("russian", [ru_say], nxt=after_tr_say, name="ru_tr")
+lang_start = Say("eileen", "Current spoken line.", nxt=ru_translate, name="lang_start")
+renpy_mod.game.script.namemap["lang_start"] = lang_start
+ContextObj.current = "lang_start"
+call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True, "lookaheadPreset": "balanced", "preloadScene": False})
+call_rpc("translation.pollCaptured", {"limit": 100})
+renpy_mod.character.display_say("Eileen", "Current spoken line.")
+rp_lang = call_rpc("translation.pollCaptured", {"limit": 100})
+rp_lang_origs = [x["original"] for x in rp_lang["lookaheadItems"]]
+assert "English follow-up line." in rp_lang_origs
+assert "Привет, это русский текст." not in rp_lang_origs, "foreign-language Translate block must be skipped"
+
+call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True, "lookaheadPreset": "off", "preloadScene": False})
+rp_off = call_rpc("translation.pollCaptured", {"limit": 100})
+assert rp_off["lookaheadReplace"] is True, "disabling lookahead after drain must emit lookaheadReplace=True"
+assert rp_off["lookaheadItems"] == []
 
 print("renpy_agent.test.py: ALL TESTS PASSED")

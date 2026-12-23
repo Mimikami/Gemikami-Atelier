@@ -194,7 +194,9 @@
     return true;
   }
 
-  function applyLookaheadConfig(params) {
+  function applyLookaheadConfig(params, prevEnabled, prevCapture) {
+    var wasLookaheadActive = Boolean(prevEnabled) && Boolean(prevCapture) && transState.lookaheadDepth > 0;
+    var wasPreloadActive = Boolean(prevEnabled) && Boolean(prevCapture) && transState.preloadScene;
     if (typeof params.lookaheadPreset === "string") {
       var p = params.lookaheadPreset;
       if (p === "off" || p === "light" || p === "balanced" || p === "aggressive") {
@@ -214,13 +216,13 @@
       transState.preloadScene = Boolean(params.preloadScene);
     }
     if (!transState.enabled || !transState.captureUntranslated || transState.lookaheadDepth <= 0) {
-      if (transState.lookaheadQueue.length > 0) {
+      if (wasLookaheadActive || transState.lookaheadQueue.length > 0) {
         transState.lookaheadQueue = [];
         transState.lookaheadDirty = true;
       }
     }
     if (!transState.enabled || !transState.captureUntranslated || !transState.preloadScene) {
-      if (transState.preloadQueue.length > 0) {
+      if (wasPreloadActive || transState.preloadQueue.length > 0) {
         transState.preloadQueue = [];
         transState.preloadResetPending = true;
       }
@@ -314,6 +316,7 @@
     var linesCollected = 0;
     var inScriptBlock = false;
     var pendingChoices = [];
+    var choiceBlockCounted = false;
     var activeLinkTarget = null;
     var ifNest = 0;
     var i = startIdx;
@@ -332,6 +335,22 @@
 
       if (stopAtEndifDepth && ifNest === 0 && (tname === "elsif" || tname === "else" || tname === "endif")) {
         break;
+      }
+      // Walking forward out of an already-taken [if]/[elsif] branch: skip untaken [elsif]/[else] to matching [endif].
+      if (tname === "elsif" || tname === "else") {
+        var skipEndif = -1;
+        var skipDepth = 0;
+        for (var sk = i + 1; sk < arr.length; sk++) {
+          var skt = arr[sk];
+          if (!skt) continue;
+          if (skt.name === "if") skipDepth++;
+          else if (skt.name === "endif") {
+            if (skipDepth === 0) { skipEndif = sk; break; }
+            skipDepth--;
+          }
+        }
+        i = skipEndif >= 0 ? skipEndif + 1 : i + 1;
+        continue;
       }
       if (tname === "if") {
         // Find matching elsif/else/endif at this nesting level
@@ -390,8 +409,8 @@
       }
       if (tname === "glink") {
         if (typeof pm.text === "string") {
-          pushItem(pm.text, "tyrano.glink", baseDist + linesCollected + 1);
-          linesCollected++;
+          var glinkDist = baseDist + linesCollected + (choiceBlockCounted ? 0 : 1);
+          pushItem(pm.text, "tyrano.glink", glinkDist);
         }
         if (pm.storage || pm.target) {
           pendingChoices.push({ storage: pm.storage || "", target: pm.target || "" });
@@ -400,6 +419,10 @@
         continue;
       }
       if (tname === "s") {
+        if (pendingChoices.length > 0 && !choiceBlockCounted) {
+          linesCollected++;
+          choiceBlockCounted = true;
+        }
         if (pendingChoices.length > 0 && branchPeek > 0 && hopsLeft > 0) {
           for (var pci = 0; pci < pendingChoices.length; pci++) {
             var ch = pendingChoices[pci];
@@ -466,8 +489,12 @@
         var textCtx = activeLinkTarget ? "tyrano.link" : "tyrano.text";
         var trVal = pm.val.replace(/^\s+|\s+$/g, "");
         if (trVal && trVal.charAt(0) !== "&" && !/^\d+$/.test(trVal) && !isSingleJunkChar(trVal)) {
-          linesCollected++;
-          pushItem(pm.val, textCtx, baseDist + linesCollected);
+          if (activeLinkTarget) {
+            pushItem(pm.val, textCtx, baseDist + linesCollected + (choiceBlockCounted ? 0 : 1));
+          } else {
+            linesCollected++;
+            pushItem(pm.val, textCtx, baseDist + linesCollected);
+          }
         }
       } else if ((tname === "ptext" || tname === "button") && typeof pm.text === "string") {
         pushItem(pm.text, "tyrano." + tname, baseDist + linesCollected + 1);
@@ -479,13 +506,36 @@
     return linesCollected;
   }
 
-  function captureLookahead(tyrano) {
+  function findTyranoChoiceBlockStart(arr, idx) {
+    var start = idx;
+    var scanned = 0;
+    while (start > 0 && scanned < 24) {
+      var prev = arr[start - 1];
+      if (!prev) break;
+      var pn = prev.name;
+      if (
+        pn === "glink" || pn === "link" || pn === "endlink" || pn === "r" ||
+        pn === "locate" || pn === "position" || pn === "wait" || pn === "font" || pn === "resetfont"
+      ) {
+        start--;
+        scanned++;
+      } else {
+        break;
+      }
+    }
+    return start;
+  }
+
+  function captureLookahead(tyrano, fromChoiceTag) {
     try {
       if (!transState.enabled || !transState.captureUntranslated || transState.lookaheadDepth <= 0) return;
       if (!tyrano || !tyrano.kag || !tyrano.kag.ftag) return;
       var ftag = tyrano.kag.ftag;
       if (!Array.isArray(ftag.array_tag) || typeof ftag.current_order_index !== "number") return;
       var scName = (tyrano.kag.stat && tyrano.kag.stat.current_scenario) || "__cur__";
+      var startIdx = fromChoiceTag
+        ? findTyranoChoiceBlockStart(ftag.array_tag, ftag.current_order_index)
+        : ftag.current_order_index + 1;
       var out = [];
       var outSeen = Object.create(null);
       var visited = Object.create(null);
@@ -494,7 +544,7 @@
         tyrano,
         ftag.array_tag,
         scName,
-        ftag.current_order_index + 1,
+        startIdx,
         transState.lookaheadDepth,
         0,
         transState.lookaheadBranchPeek,
@@ -522,9 +572,12 @@
         : (tyrano.kag.cache_scenario && scName && tyrano.kag.cache_scenario[scName] && tyrano.kag.cache_scenario[scName].array_s) || null;
       if (!Array.isArray(arr) || arr.length === 0) return;
       var scKey = scName + "#" + arr.length;
-      if (!force && transState.lastPreloadedScenarioKey === scKey) return;
+      var prevKey = transState.lastPreloadedScenarioKey;
+      if (!force && prevKey === scKey) return;
       transState.lastPreloadedScenarioKey = scKey;
-      transState.recentShown = [];
+      if (!force && prevKey && prevKey !== scKey) {
+        transState.recentShown = [];
+      }
       var items = [];
       var seen = Object.create(null);
       var MAX_PRELOAD = 300;
@@ -829,7 +882,7 @@
         try { pm[propName] = translateStr(pm[propName], ctxName); } finally { transState.inHook = false; }
       }
       if (allowLookahead && transState.enabled && transState.captureUntranslated) {
-        captureLookahead(getTyranoRoot());
+        captureLookahead(getTyranoRoot(), ctxName === "tyrano.glink");
       }
       return origStart.apply(this, arguments);
     };
@@ -1419,10 +1472,12 @@
       return { removed: true };
     }
     if (method === "translation.configure") {
+      var prevEnabled = transState.enabled;
+      var prevCapture = transState.captureUntranslated;
       if (params.enabled !== undefined) transState.enabled = Boolean(params.enabled);
       if (params.captureUntranslated !== undefined) transState.captureUntranslated = Boolean(params.captureUntranslated);
       if (params.maxCaptured !== undefined) transState.maxCaptured = Math.max(100, Number(params.maxCaptured) || 2000);
-      applyLookaheadConfig(params);
+      applyLookaheadConfig(params, prevEnabled, prevCapture);
       if (transState.enabled) {
         installTranslationHooks();
         maybePreloadCurrentScenario(getTyranoRoot(), false);
