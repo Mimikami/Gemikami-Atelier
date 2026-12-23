@@ -14,6 +14,70 @@ pub struct BatchTranslateItem {
     pub context: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviousContextLine {
+    pub original: String,
+    pub translated: String,
+}
+
+/// Returns `true` when the active provider/model or prompt preset is a dedicated,
+/// prompt-sensitive translation model (such as SakuraLLM, GalTransl, Sugoi, HY-MT,
+/// ALMA, NLLB, etc.) where injecting extra read-only previous context lines can
+/// degrade or break output formatting.
+pub fn should_skip_previous_context(provider: &AiProviderConfig, prompt_preset: &str) -> bool {
+    if prompt_preset.trim().eq_ignore_ascii_case("sakura") {
+        return true;
+    }
+    if provider
+        .preset_id
+        .as_deref()
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("sakura"))
+    {
+        return true;
+    }
+    let model_low = provider.model.trim().to_ascii_lowercase();
+    let name_low = provider.name.trim().to_ascii_lowercase();
+    for field in [&model_low, &name_low] {
+        if field.is_empty() {
+            continue;
+        }
+        if field.contains("sakura")
+            || field.contains("galtransl")
+            || field.contains("sugoi")
+            || field.contains("hy-mt")
+            || field.contains("hunyuan-mt")
+            || field.contains("towerinstruct")
+            || field.contains("nllb")
+            || field.contains("m2m100")
+            || field.contains("madlad")
+            || field.contains("opus-mt")
+            || field == "alma"
+            || field.starts_with("alma-")
+            || field.starts_with("alma_")
+            || field.contains("/alma-")
+            || field.contains("/alma_")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn truncate_context_snippet(s: &str, max_chars: usize) -> String {
+    let flat = s
+        .replace('\r', " ")
+        .replace('\n', " / ")
+        .trim()
+        .to_string();
+    let mut chars = flat.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BatchTranslateOutput {
     pub translations: HashMap<usize, String>,
@@ -1055,6 +1119,24 @@ pub fn build_batch_prompts(
     items: &[BatchTranslateItem],
     term_glossary: &HashMap<String, String>,
 ) -> (String, String) {
+    build_batch_prompts_with_context(
+        system_template,
+        source_lang,
+        target_lang,
+        items,
+        term_glossary,
+        &[],
+    )
+}
+
+pub fn build_batch_prompts_with_context(
+    system_template: &str,
+    source_lang: &str,
+    target_lang: &str,
+    items: &[BatchTranslateItem],
+    term_glossary: &HashMap<String, String>,
+    previous_context: &[PreviousContextLine],
+) -> (String, String) {
     let effective_src = resolve_effective_source_lang(source_lang, items);
     let mut matched_terms: BTreeMap<&str, &str> = BTreeMap::new();
     for (term, trans) in term_glossary {
@@ -1094,6 +1176,24 @@ pub fn build_batch_prompts(
         sys.push_str("\n\n术语对照表（命中以下专有名词时必须严格采用指定译名）：\n");
         for (k, v) in matched_terms {
             sys.push_str(&format!("- {k} => {v}\n"));
+        }
+    }
+
+    let valid_ctx: Vec<&PreviousContextLine> = previous_context
+        .iter()
+        .filter(|c| !c.original.trim().is_empty() && !c.translated.trim().is_empty())
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if !valid_ctx.is_empty() {
+        sys.push_str("\n\n前文参考（只读上下文，仅用于保持人称代词、称呼与语气连贯，切勿输出或重新翻译以下参考句）：\n");
+        for line in valid_ctx {
+            let orig_s = truncate_context_snippet(&line.original, 140);
+            let tr_s = truncate_context_snippet(&line.translated, 140);
+            sys.push_str(&format!("- {orig_s} => {tr_s}\n"));
         }
     }
 
@@ -1572,6 +1672,7 @@ async fn translate_chunk_with_temp(
     target_lang: &str,
     items: &[BatchTranslateItem],
     term_glossary: &HashMap<String, String>,
+    previous_context: &[PreviousContextLine],
     temp_override: Option<f32>,
 ) -> (Result<HashMap<usize, String>, CoreError>, HashMap<usize, String>, bool) {
     let (res, partial, truncated) = translate_chunk_with_temp_and_backoffs(
@@ -1582,6 +1683,7 @@ async fn translate_chunk_with_temp(
         target_lang,
         items,
         term_glossary,
+        previous_context,
         temp_override,
         &[600, 1500],
     )
@@ -1602,6 +1704,7 @@ async fn translate_chunk_with_temp_and_backoffs(
     target_lang: &str,
     items: &[BatchTranslateItem],
     term_glossary: &HashMap<String, String>,
+    previous_context: &[PreviousContextLine],
     temp_override: Option<f32>,
     backoffs_ms: &[u64],
 ) -> (Result<HashMap<usize, String>, ChunkError>, HashMap<usize, String>, bool) {
@@ -1609,12 +1712,13 @@ async fn translate_chunk_with_temp_and_backoffs(
     if let Some(t) = temp_override {
         cfg.temperature = t;
     }
-    let (sys, user) = build_batch_prompts(
+    let (sys, user) = build_batch_prompts_with_context(
         system_template,
         source_lang,
         target_lang,
         items,
         term_glossary,
+        previous_context,
     );
     let expected_indices: Vec<usize> = items.iter().map(|it| it.index).collect();
     let mut last_err: Option<ChunkError> = None;
@@ -1715,6 +1819,7 @@ async fn translate_chunk_with_temp_and_backoffs(
     )
 }
 
+#[cfg(test)]
 fn translate_batch_recursive_with_backoffs<'a>(
     provider: &'a AiProviderConfig,
     api_key: &'a str,
@@ -1723,6 +1828,32 @@ fn translate_batch_recursive_with_backoffs<'a>(
     target_lang: &'a str,
     items: &'a [BatchTranslateItem],
     term_glossary: &'a HashMap<String, String>,
+    backoffs_ms: &'a [u64],
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<HashMap<usize, String>, CoreError>> + Send + 'a>,
+> {
+    translate_batch_recursive_with_context_and_backoffs(
+        provider,
+        api_key,
+        system_template,
+        source_lang,
+        target_lang,
+        items,
+        term_glossary,
+        &[],
+        backoffs_ms,
+    )
+}
+
+fn translate_batch_recursive_with_context_and_backoffs<'a>(
+    provider: &'a AiProviderConfig,
+    api_key: &'a str,
+    system_template: &'a str,
+    source_lang: &'a str,
+    target_lang: &'a str,
+    items: &'a [BatchTranslateItem],
+    term_glossary: &'a HashMap<String, String>,
+    previous_context: &'a [PreviousContextLine],
     backoffs_ms: &'a [u64],
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<HashMap<usize, String>, CoreError>> + Send + 'a>,
@@ -1741,6 +1872,7 @@ fn translate_batch_recursive_with_backoffs<'a>(
             target_lang,
             items,
             term_glossary,
+            previous_context,
             None,
             backoffs_ms,
         )
@@ -1779,7 +1911,7 @@ fn translate_batch_recursive_with_backoffs<'a>(
                     let (left, right) = remaining.split_at(mid);
                     let mut last_split_err: Option<CoreError> = None;
 
-                    match translate_batch_recursive_with_backoffs(
+                    match translate_batch_recursive_with_context_and_backoffs(
                         provider,
                         api_key,
                         system_template,
@@ -1787,6 +1919,7 @@ fn translate_batch_recursive_with_backoffs<'a>(
                         target_lang,
                         left,
                         term_glossary,
+                        previous_context,
                         backoffs_ms,
                     )
                     .await
@@ -1795,7 +1928,7 @@ fn translate_batch_recursive_with_backoffs<'a>(
                         Err(e @ CoreError::AiFatal(_)) => return Err(e),
                         Err(e) => last_split_err = Some(e),
                     }
-                    match translate_batch_recursive_with_backoffs(
+                    match translate_batch_recursive_with_context_and_backoffs(
                         provider,
                         api_key,
                         system_template,
@@ -1803,6 +1936,7 @@ fn translate_batch_recursive_with_backoffs<'a>(
                         target_lang,
                         right,
                         term_glossary,
+                        previous_context,
                         backoffs_ms,
                     )
                     .await
@@ -1828,6 +1962,7 @@ fn translate_batch_recursive_with_backoffs<'a>(
                     target_lang,
                     &remaining,
                     term_glossary,
+                    previous_context,
                     Some(bumped),
                     backoffs_ms,
                 )
@@ -1860,10 +1995,11 @@ fn translate_batch_recursive<'a>(
     target_lang: &'a str,
     items: &'a [BatchTranslateItem],
     term_glossary: &'a HashMap<String, String>,
+    previous_context: &'a [PreviousContextLine],
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<HashMap<usize, String>, CoreError>> + Send + 'a>,
 > {
-    translate_batch_recursive_with_backoffs(
+    translate_batch_recursive_with_context_and_backoffs(
         provider,
         api_key,
         system_template,
@@ -1871,6 +2007,7 @@ fn translate_batch_recursive<'a>(
         target_lang,
         items,
         term_glossary,
+        previous_context,
         &[600, 1500],
     )
 }
@@ -1884,6 +2021,32 @@ pub async fn translate_batch(
     items: &[BatchTranslateItem],
     term_glossary: &HashMap<String, String>,
 ) -> Result<BatchTranslateOutput, CoreError> {
+    translate_batch_with_context(
+        provider,
+        api_key,
+        system_template,
+        source_lang,
+        target_lang,
+        items,
+        term_glossary,
+        &[],
+        "",
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_batch_with_context(
+    provider: &AiProviderConfig,
+    api_key: &str,
+    system_template: &str,
+    source_lang: &str,
+    target_lang: &str,
+    items: &[BatchTranslateItem],
+    term_glossary: &HashMap<String, String>,
+    previous_context: &[PreviousContextLine],
+    prompt_preset: &str,
+) -> Result<BatchTranslateOutput, CoreError> {
     if items.is_empty() {
         return Ok(BatchTranslateOutput::default());
     }
@@ -1893,6 +2056,13 @@ pub async fn translate_batch(
         ));
     }
 
+    let effective_context: &[PreviousContextLine] =
+        if should_skip_previous_context(provider, prompt_preset) {
+            &[]
+        } else {
+            previous_context
+        };
+
     let mut translations = translate_batch_recursive(
         provider,
         api_key,
@@ -1901,6 +2071,7 @@ pub async fn translate_batch(
         target_lang,
         items,
         term_glossary,
+        effective_context,
     )
     .await?;
 
@@ -1936,6 +2107,7 @@ pub async fn translate_batch(
             target_lang,
             &retry_items,
             term_glossary,
+            effective_context,
             Some(retry_temp),
         )
         .await;
@@ -2564,5 +2736,124 @@ mod tests {
         assert_eq!(res.get(&2).map(String::as_str), Some("译文2"));
         assert_eq!(res.get(&3).map(String::as_str), Some("译文3"));
         assert!(hits.load(Ordering::SeqCst) >= 3);
+    }
+
+    #[test]
+    fn previous_context_prompt_and_sakura_skip_rules() {
+        let mut sakura_preset = sample_provider(AiProtocol::OpenAiCompatible, "http://127.0.0.1:8080/v1", "local-model");
+        sakura_preset.preset_id = Some("sakura".into());
+        assert!(should_skip_previous_context(&sakura_preset, "rpg"));
+
+        let sakura_model = sample_provider(AiProtocol::OpenAiCompatible, "http://127.0.0.1:8080/v1", "sakura-14b-qwen2.5-v1.0");
+        assert!(should_skip_previous_context(&sakura_model, "rpg"));
+
+        let hymt_model = sample_provider(AiProtocol::OpenAiCompatible, "http://127.0.0.1:8080/v1", "HY-MT1.5-7B");
+        assert!(should_skip_previous_context(&hymt_model, "rpg"));
+
+        let general_llm = sample_provider(AiProtocol::OpenAiCompatible, "https://api.deepseek.com/v1", "deepseek-chat");
+        assert!(!should_skip_previous_context(&general_llm, "rpg"));
+        assert!(should_skip_previous_context(&general_llm, "sakura"));
+
+        let items = vec![BatchTranslateItem {
+            index: 0,
+            original: "行こうか。".into(),
+            context: "message".into(),
+        }];
+        let prev = vec![
+            PreviousContextLine { original: "line1".into(), translated: "第一句".into() },
+            PreviousContextLine { original: "line2".into(), translated: "第二句".into() },
+            PreviousContextLine { original: "line3".into(), translated: "第三句".into() },
+            PreviousContextLine { original: "line4".into(), translated: "第四句".into() },
+        ];
+        let (sys, user) = build_batch_prompts_with_context(
+            "翻译RPG",
+            "ja",
+            "zh-CN",
+            &items,
+            &HashMap::new(),
+            &prev,
+        );
+        assert!(sys.contains("前文参考"));
+        assert!(!sys.contains("第一句"), "must cap previous context to last 3 lines");
+        assert!(sys.contains("第二句"));
+        assert!(sys.contains("第三句"));
+        assert!(sys.contains("第四句"));
+        let parsed_user: Value = serde_json::from_str(&user).unwrap();
+        assert_eq!(parsed_user.as_object().unwrap().len(), 1);
+        assert_eq!(parsed_user["0"], "行こうか。");
+    }
+
+    #[tokio::test]
+    async fn translate_batch_with_context_omits_context_for_sakura_and_includes_for_general_llm() {
+        let captured_sys = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_clone = std::sync::Arc::clone(&captured_sys);
+        let (base_url, _hits) = spawn_mock_ai_server(move |_attempt, raw_req| {
+            let body = raw_req
+                .split_once("\r\n\r\n")
+                .map(|(_, b)| b)
+                .unwrap_or(raw_req);
+            if let Ok(v) = serde_json::from_str::<Value>(body) {
+                if let Some(s) = v["messages"][0]["content"].as_str() {
+                    captured_clone.lock().unwrap().push(s.to_string());
+                }
+            }
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "content": "{\"0\":\"走吧。\"}" }
+                    }]
+                })
+                .to_string(),
+            )
+        })
+        .await;
+
+        let items = vec![BatchTranslateItem {
+            index: 0,
+            original: "行こうか。".into(),
+            context: "message".into(),
+        }];
+        let prev = vec![PreviousContextLine {
+            original: "準備はいい？".into(),
+            translated: "准备好了吗？".into(),
+        }];
+
+        let general = sample_provider(AiProtocol::OpenAiCompatible, &base_url, "deepseek-chat");
+        let _ = translate_batch_with_context(
+            &general,
+            "sk-test",
+            "sys",
+            "ja",
+            "zh-CN",
+            &items,
+            &HashMap::new(),
+            &prev,
+            "rpg",
+        )
+        .await
+        .unwrap();
+
+        let mut sakura = sample_provider(AiProtocol::OpenAiCompatible, &base_url, "sakura-14b-qwen2.5-v1.0");
+        sakura.preset_id = Some("sakura".into());
+        let _ = translate_batch_with_context(
+            &sakura,
+            "",
+            "sys",
+            "ja",
+            "zh-CN",
+            &items,
+            &HashMap::new(),
+            &prev,
+            "rpg",
+        )
+        .await
+        .unwrap();
+
+        let recorded = captured_sys.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].contains("准备好了吗？"), "general LLM must receive previous context");
+        assert!(!recorded[1].contains("准备好了吗？"), "SakuraLLM must skip previous context");
     }
 }

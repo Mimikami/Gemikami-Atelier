@@ -1,6 +1,7 @@
 use crate::dpapi::{mask_api_key, protect_string, unprotect_string};
 use crate::storage::default_data_dir;
 use crate::CoreError;
+use okm_protocol::LookaheadPreset;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -137,6 +138,10 @@ pub struct AiProviderStore {
     pub custom_system_prompt: String,
     #[serde(default = "default_true")]
     pub preserve_character_names: bool,
+    #[serde(default = "default_lookahead_preset")]
+    pub lookahead_preset: LookaheadPreset,
+    #[serde(default)]
+    pub preload_scene_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +154,8 @@ pub struct AiProviderSettingsPublic {
     pub prompt_preset: String,
     pub custom_system_prompt: String,
     pub preserve_character_names: bool,
+    pub lookahead_preset: LookaheadPreset,
+    pub preload_scene_enabled: bool,
 }
 
 fn default_temperature() -> f32 {
@@ -185,6 +192,10 @@ fn default_prompt_preset() -> String {
     "rpg".to_string()
 }
 
+fn default_lookahead_preset() -> LookaheadPreset {
+    LookaheadPreset::Balanced
+}
+
 impl Default for AiProviderStore {
     fn default() -> Self {
         Self {
@@ -195,6 +206,8 @@ impl Default for AiProviderStore {
             prompt_preset: default_prompt_preset(),
             custom_system_prompt: String::new(),
             preserve_character_names: true,
+            lookahead_preset: default_lookahead_preset(),
+            preload_scene_enabled: false,
         }
     }
 }
@@ -402,6 +415,8 @@ impl AiProviderStore {
             prompt_preset: self.prompt_preset.clone(),
             custom_system_prompt: self.custom_system_prompt.clone(),
             preserve_character_names: self.preserve_character_names,
+            lookahead_preset: self.lookahead_preset,
+            preload_scene_enabled: self.preload_scene_enabled,
         }
     }
 
@@ -705,5 +720,24 @@ mod tests {
             store.resolve_provider(None).map(|p| p.id.as_str()),
             Some(cloud.id.as_str())
         );
+    }
+
+    #[test]
+    fn lookahead_settings_default_and_backwards_compat() {
+        let legacy_json = r#"{"defaultSourceLang":"ja","defaultTargetLang":"zh-CN","promptPreset":"rpg"}"#;
+        let parsed: AiProviderStore = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.lookahead_preset, LookaheadPreset::Balanced);
+        assert!(!parsed.preload_scene_enabled);
+        let pub_view = parsed.to_public();
+        assert_eq!(pub_view.lookahead_preset, LookaheadPreset::Balanced);
+        assert!(!pub_view.preload_scene_enabled);
+
+        let mut custom = parsed;
+        custom.lookahead_preset = LookaheadPreset::Aggressive;
+        custom.preload_scene_enabled = true;
+        let serialized = serde_json::to_string(&custom).unwrap();
+        let reloaded: AiProviderStore = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reloaded.lookahead_preset, LookaheadPreset::Aggressive);
+        assert!(reloaded.preload_scene_enabled);
     }
 }

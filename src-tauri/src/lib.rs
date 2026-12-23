@@ -271,21 +271,35 @@ fn add_game_to_library(state: State<'_, AppState>, exe_path: String) -> Result<G
 }
 
 #[tauri::command]
-fn update_game_config(
+async fn update_game_config(
     state: State<'_, AppState>,
     game_id: String,
     config: GameConfig,
 ) -> Result<GameEntry, String> {
     ensure_library_writable(&state)?;
-    let mut guard = state.library.lock().map_err(|e| e.to_string())?;
-    let mut next = guard.clone();
-    let mut entry = next
-        .update_config(&game_id, config)
-        .map_err(|e| e.to_string())?;
-    next.save_atomic(&state.library_path)
-        .map_err(|e| e.to_string())?;
-    *guard = next;
+    let mut entry = {
+        let mut guard = state.library.lock().map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
+        let updated = next
+            .update_config(&game_id, config)
+            .map_err(|e| e.to_string())?;
+        next.save_atomic(&state.library_path)
+            .map_err(|e| e.to_string())?;
+        *guard = next;
+        updated
+    };
     entry.exe_exists = Path::new(&entry.exe_path).is_file();
+    state
+        .translation
+        .sync_lookahead_to_active_sessions(
+            &state.sessions,
+            Some(&game_id),
+            Some((
+                entry.config.lookahead_preset_override,
+                entry.config.preload_scene_override,
+            )),
+        )
+        .await;
     Ok(entry)
 }
 
@@ -946,6 +960,8 @@ async fn attach_process(
                 pid: Some(pid),
                 glossary_path: g.config.glossary_path.clone(),
                 translation_launch_mode: Some(eff_trans_mode),
+                lookahead_preset_override: g.config.lookahead_preset_override,
+                preload_scene_override: g.config.preload_scene_override,
             }
         } else {
             SessionMeta {
@@ -955,6 +971,8 @@ async fn attach_process(
                 pid: Some(pid),
                 glossary_path: None,
                 translation_launch_mode: Some(okm_protocol::TranslationLaunchMode::Original),
+                lookahead_preset_override: None,
+                preload_scene_override: None,
             }
         }
     };
@@ -1275,21 +1293,30 @@ fn set_active_ai_provider(
 }
 
 #[tauri::command]
-fn save_ai_global_prefs(
+async fn save_ai_global_prefs(
     state: State<'_, AppState>,
     default_source_lang: String,
     default_target_lang: String,
     prompt_preset: String,
     custom_system_prompt: String,
     preserve_character_names: Option<bool>,
+    lookahead_preset: Option<okm_protocol::LookaheadPreset>,
+    preload_scene_enabled: Option<bool>,
 ) -> Result<okm_core::ai_providers::AiProviderSettingsPublic, String> {
-    state.translation.save_ai_global_prefs(
+    let saved = state.translation.save_ai_global_prefs_with_lookahead(
         default_source_lang,
         default_target_lang,
         prompt_preset,
         custom_system_prompt,
         preserve_character_names,
-    )
+        lookahead_preset,
+        preload_scene_enabled,
+    )?;
+    state
+        .translation
+        .sync_lookahead_to_active_sessions(&state.sessions, None, None)
+        .await;
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -1347,6 +1374,7 @@ async fn delete_translation_project(
     state.translation.cancel_batch(&project_id).await;
     let _io = state.translation.project_io_lock.lock().await;
     state.translation.bump_project_generation(&project_id);
+    state.translation.clear_deleted_originals(&project_id);
     okm_core::translation::delete_project(&project_id).map_err(|e| e.to_string())
 }
 
@@ -1368,6 +1396,7 @@ async fn clear_translation_project_entries(
     state.translation.cancel_batch(&project_id).await;
     let _io = state.translation.project_io_lock.lock().await;
     state.translation.bump_project_generation(&project_id);
+    state.translation.clear_deleted_originals(&project_id);
     let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
         .map_err(|e| e.to_string())?;
     let before = proj.entries.len();
@@ -1740,6 +1769,9 @@ async fn extract_game_text(
     if !mutated.is_empty() {
         state
             .translation
+            .unmark_deleted_originals(&project_id, mutated.iter().map(String::as_str));
+        state
+            .translation
             .bump_entry_revisions(&project_id, mutated.iter().map(String::as_str));
     }
     if added > 0 || pruned > 0 {
@@ -1823,6 +1855,9 @@ async fn upsert_translation_entry(
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
     state
         .translation
+        .unmark_deleted_originals(&project_id, [updated.original.as_str()]);
+    state
+        .translation
         .bump_entry_revisions(&project_id, [updated.original.as_str()]);
     state
         .translation
@@ -1848,6 +1883,9 @@ async fn delete_translation_entries(
     if removed > 0 {
         proj.updated_at = okm_core::translation::now_unix_secs();
         okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+        state
+            .translation
+            .mark_deleted_originals(&project_id, del_set.iter().map(String::as_str));
         state
             .translation
             .bump_entry_revisions(&project_id, del_set.iter().map(String::as_str));
@@ -1967,6 +2005,9 @@ async fn import_translation_file(
     if !mutated.is_empty() {
         state
             .translation
+            .unmark_deleted_originals(&project_id, mutated.iter().map(String::as_str));
+        state
+            .translation
             .bump_entry_revisions(&project_id, mutated.iter().map(String::as_str));
     }
     if rep.added > 0 || rep.updated > 0 || pruned > 0 {
@@ -2008,6 +2049,9 @@ async fn import_translation_raw(
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
     let mutated = collect_mutated_entry_originals(&before_entries, &proj.entries);
     if !mutated.is_empty() {
+        state
+            .translation
+            .unmark_deleted_originals(&project_id, mutated.iter().map(String::as_str));
         state
             .translation
             .bump_entry_revisions(&project_id, mutated.iter().map(String::as_str));
@@ -2097,19 +2141,23 @@ async fn set_session_translation(
     {
         return Err("WOLF RPG / KiriKiri 引擎的实时翻译功能当前已屏蔽".into());
     }
-    let extra_glossary_path = state
+    let (extra_glossary_path, lookahead_override, preload_override) = state
         .library
         .lock()
         .ok()
         .and_then(|lib| {
-            lib.games
-                .iter()
-                .find(|g| g.id == project_id)
-                .and_then(|g| g.config.glossary_path.clone())
-        });
+            lib.games.iter().find(|g| g.id == project_id).map(|g| {
+                (
+                    g.config.glossary_path.clone(),
+                    g.config.lookahead_preset_override,
+                    g.config.preload_scene_override,
+                )
+            })
+        })
+        .unwrap_or((None, None, None));
     state
         .translation
-        .set_session_translation(
+        .set_session_translation_with_lookahead(
             app,
             Arc::clone(&state.sessions),
             session_id,
@@ -2118,6 +2166,8 @@ async fn set_session_translation(
             mode,
             provider_id,
             extra_glossary_path,
+            lookahead_override,
+            preload_override,
         )
         .await
 }
@@ -2204,19 +2254,30 @@ pub fn run() {
                                 let sess_c = Arc::clone(&sessions_arc);
                                 tauri::async_runtime::spawn(async move {
                                     let meta = sess_c.get_session_meta(&sid_clone).await;
-                                    let (proj_id, proj_title, gloss_path, launch_mode) = match meta {
+                                    let (
+                                        proj_id,
+                                        proj_title,
+                                        gloss_path,
+                                        launch_mode,
+                                        lookahead_ov,
+                                        preload_ov,
+                                    ) = match meta {
                                         Some(m) => (
                                             m.game_id.unwrap_or_else(|| title_clone.clone()),
                                             m.game_title.unwrap_or_else(|| title_clone.clone()),
                                             m.glossary_path,
                                             m.translation_launch_mode
                                                 .unwrap_or(okm_protocol::TranslationLaunchMode::Original),
+                                            m.lookahead_preset_override,
+                                            m.preload_scene_override,
                                         ),
                                         None => (
                                             title_clone.clone(),
                                             title_clone,
                                             None,
                                             okm_protocol::TranslationLaunchMode::Original,
+                                            None,
+                                            None,
                                         ),
                                     };
                                     match launch_mode {
@@ -2231,7 +2292,7 @@ pub fn run() {
                                         }
                                         okm_protocol::TranslationLaunchMode::Local => {
                                             if let Ok(st) = rt_c
-                                                .set_session_translation(
+                                                .set_session_translation_with_lookahead(
                                                     app_c,
                                                     sess_c,
                                                     sid_clone.clone(),
@@ -2240,6 +2301,8 @@ pub fn run() {
                                                     translation_runtime::RealtimeMode::LocalOnly,
                                                     None,
                                                     gloss_path,
+                                                    lookahead_ov,
+                                                    preload_ov,
                                                 )
                                                 .await
                                             {
@@ -2255,7 +2318,7 @@ pub fn run() {
                                         }
                                         okm_protocol::TranslationLaunchMode::LocalPlusAi => {
                                             match rt_c
-                                                .set_session_translation(
+                                                .set_session_translation_with_lookahead(
                                                     app_c.clone(),
                                                     Arc::clone(&sess_c),
                                                     sid_clone.clone(),
@@ -2264,6 +2327,8 @@ pub fn run() {
                                                     translation_runtime::RealtimeMode::LocalPlusAi,
                                                     None,
                                                     gloss_path.clone(),
+                                                    lookahead_ov,
+                                                    preload_ov,
                                                 )
                                                 .await
                                             {
@@ -2286,7 +2351,7 @@ pub fn run() {
                                                         ),
                                                     );
                                                     let _ = rt_c
-                                                        .set_session_translation(
+                                                        .set_session_translation_with_lookahead(
                                                             app_c,
                                                             sess_c,
                                                             sid_clone,
@@ -2295,6 +2360,8 @@ pub fn run() {
                                                             translation_runtime::RealtimeMode::LocalOnly,
                                                             None,
                                                             gloss_path,
+                                                            lookahead_ov,
+                                                            preload_ov,
                                                         )
                                                         .await;
                                                 }

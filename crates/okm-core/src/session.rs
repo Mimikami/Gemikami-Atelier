@@ -52,6 +52,10 @@ pub struct SessionMeta {
     pub glossary_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translation_launch_mode: Option<okm_protocol::TranslationLaunchMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookahead_preset_override: Option<okm_protocol::LookaheadPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preload_scene_override: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

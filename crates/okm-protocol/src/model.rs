@@ -152,6 +152,44 @@ pub enum TranslationLaunchMode {
     LocalPlusAi,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LookaheadPreset {
+    Off,
+    Light,
+    #[default]
+    Balanced,
+    Aggressive,
+}
+
+impl LookaheadPreset {
+    pub const fn depth(self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Light => 5,
+            Self::Balanced => 12,
+            Self::Aggressive => 25,
+        }
+    }
+
+    pub const fn branch_peek(self) -> usize {
+        match self {
+            Self::Off | Self::Light => 0,
+            Self::Balanced => 2,
+            Self::Aggressive => 3,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Light => "light",
+            Self::Balanced => "balanced",
+            Self::Aggressive => "aggressive",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchMode {

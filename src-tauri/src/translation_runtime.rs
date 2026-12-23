@@ -1,6 +1,7 @@
 use okm_core::ai_client::{
     check_control_token_mismatch, fetch_provider_models, test_provider_connection, translate_batch,
-    BatchTranslateItem, BatchTranslateOutput, ProviderTestResult,
+    translate_batch_with_context, BatchTranslateItem, BatchTranslateOutput, PreviousContextLine,
+    ProviderTestResult,
 };
 use okm_core::ai_providers::{
     default_ai_providers_path, AiProviderConfig, AiProviderSettingsPublic, AiProviderStore,
@@ -15,9 +16,10 @@ use okm_core::translation::{
     save_project_atomic_in, to_dictionary_map, TranslationBackflowMatcher, TranslationEntry,
     TranslationProject, TranslationStatus,
 };
+use okm_protocol::LookaheadPreset;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -106,6 +108,54 @@ struct RealtimeSessionHandle {
     status: RealtimeTranslationStatus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookaheadRuntimeConfig {
+    pub preset: LookaheadPreset,
+    pub preload_scene: bool,
+}
+
+impl Default for LookaheadRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            preset: LookaheadPreset::Balanced,
+            preload_scene: false,
+        }
+    }
+}
+
+impl LookaheadRuntimeConfig {
+    pub const fn off() -> Self {
+        Self {
+            preset: LookaheadPreset::Off,
+            preload_scene: false,
+        }
+    }
+
+    pub const fn effective_for_mode(self, mode: RealtimeMode) -> Self {
+        match mode {
+            RealtimeMode::LocalPlusAi => self,
+            RealtimeMode::Off | RealtimeMode::LocalOnly => Self::off(),
+        }
+    }
+
+    pub fn configure_payload(
+        self,
+        enabled: bool,
+        capture_untranslated: bool,
+        max_captured: usize,
+    ) -> Value {
+        json!({
+            "enabled": enabled,
+            "captureUntranslated": capture_untranslated,
+            "maxCaptured": max_captured,
+            "lookaheadPreset": self.preset.as_str(),
+            "lookaheadDepth": self.preset.depth(),
+            "lookaheadBranchPeek": self.preset.branch_peek(),
+            "preloadScene": self.preload_scene,
+        })
+    }
+}
+
 pub struct TranslationRuntime {
     ai_path: PathBuf,
     ai_store: Arc<Mutex<AiProviderStore>>,
@@ -116,10 +166,12 @@ pub struct TranslationRuntime {
     next_entry_revision: AtomicU64,
     batch_jobs: Arc<AsyncMutex<HashMap<String, BatchJobHandle>>>,
     realtime_sessions: Arc<AsyncMutex<HashMap<String, RealtimeSessionHandle>>>,
+    session_lookahead_overrides: Arc<AsyncMutex<HashMap<String, (Option<LookaheadPreset>, Option<bool>)>>>,
     session_locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     external_glossary: Arc<Mutex<HashMap<String, String>>>,
     project_generations: Arc<Mutex<HashMap<String, u64>>>,
     entry_revisions: Arc<Mutex<HashMap<(String, String), u64>>>,
+    deleted_originals: Arc<Mutex<HashMap<String, HashSet<String>>>>,
 }
 
 impl TranslationRuntime {
@@ -157,10 +209,12 @@ impl TranslationRuntime {
             next_entry_revision: AtomicU64::new(1),
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
             realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            session_lookahead_overrides: Arc::new(AsyncMutex::new(HashMap::new())),
             session_locks: Arc::new(AsyncMutex::new(HashMap::new())),
             external_glossary: Arc::new(Mutex::new(HashMap::new())),
             project_generations: Arc::new(Mutex::new(HashMap::new())),
             entry_revisions: Arc::new(Mutex::new(HashMap::new())),
+            deleted_originals: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -267,6 +321,50 @@ impl TranslationRuntime {
                 g.insert((project_id.to_string(), orig.to_string()), next);
             }
         }
+    }
+
+    pub fn mark_deleted_originals<'a>(
+        &self,
+        project_id: &str,
+        originals: impl IntoIterator<Item = &'a str>,
+    ) {
+        if let Ok(mut g) = self.deleted_originals.lock() {
+            let set = g.entry(project_id.to_string()).or_default();
+            for orig in originals {
+                set.insert(orig.to_string());
+            }
+        }
+    }
+
+    pub fn unmark_deleted_originals<'a>(
+        &self,
+        project_id: &str,
+        originals: impl IntoIterator<Item = &'a str>,
+    ) {
+        if let Ok(mut g) = self.deleted_originals.lock() {
+            if let Some(set) = g.get_mut(project_id) {
+                for orig in originals {
+                    set.remove(orig);
+                }
+                if set.is_empty() {
+                    g.remove(project_id);
+                }
+            }
+        }
+    }
+
+    pub fn clear_deleted_originals(&self, project_id: &str) {
+        if let Ok(mut g) = self.deleted_originals.lock() {
+            g.remove(project_id);
+        }
+    }
+
+    fn snapshot_deleted_originals(&self, project_id: &str) -> HashSet<String> {
+        self.deleted_originals
+            .lock()
+            .ok()
+            .and_then(|g| g.get(project_id).cloned())
+            .unwrap_or_default()
     }
 
     pub fn set_external_glossary(&self, map: HashMap<String, String>) {
@@ -443,6 +541,7 @@ impl TranslationRuntime {
         Ok(guard.to_public())
     }
 
+    #[cfg(test)]
     pub fn save_ai_global_prefs(
         &self,
         default_source_lang: String,
@@ -450,6 +549,28 @@ impl TranslationRuntime {
         prompt_preset: String,
         custom_system_prompt: String,
         preserve_character_names: Option<bool>,
+    ) -> Result<AiProviderSettingsPublic, String> {
+        self.save_ai_global_prefs_with_lookahead(
+            default_source_lang,
+            default_target_lang,
+            prompt_preset,
+            custom_system_prompt,
+            preserve_character_names,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_ai_global_prefs_with_lookahead(
+        &self,
+        default_source_lang: String,
+        default_target_lang: String,
+        prompt_preset: String,
+        custom_system_prompt: String,
+        preserve_character_names: Option<bool>,
+        lookahead_preset: Option<LookaheadPreset>,
+        preload_scene_enabled: Option<bool>,
     ) -> Result<AiProviderSettingsPublic, String> {
         self.ensure_ai_config_writable()?;
         let mut guard = self.ai_store.lock().map_err(|e| e.to_string())?;
@@ -467,6 +588,12 @@ impl TranslationRuntime {
         if let Some(preserve) = preserve_character_names {
             next.preserve_character_names = preserve;
         }
+        if let Some(preset) = lookahead_preset {
+            next.lookahead_preset = preset;
+        }
+        if let Some(preload) = preload_scene_enabled {
+            next.preload_scene_enabled = preload;
+        }
         next.save_atomic(&self.ai_path).map_err(|e| e.to_string())?;
         *guard = next;
         Ok(guard.to_public())
@@ -477,6 +604,78 @@ impl TranslationRuntime {
             .lock()
             .map(|g| (g.default_source_lang.clone(), g.default_target_lang.clone()))
             .unwrap_or_else(|_| ("auto".to_string(), "zh-CN".to_string()))
+    }
+
+    pub fn get_prompt_preset(&self) -> String {
+        self.ai_store
+            .lock()
+            .map(|g| g.prompt_preset.clone())
+            .unwrap_or_else(|_| "rpg".to_string())
+    }
+
+    pub fn get_lookahead_defaults(&self) -> LookaheadRuntimeConfig {
+        self.ai_store
+            .lock()
+            .map(|g| LookaheadRuntimeConfig {
+                preset: g.lookahead_preset,
+                preload_scene: g.preload_scene_enabled,
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn resolve_effective_lookahead(
+        &self,
+        preset_override: Option<LookaheadPreset>,
+        preload_override: Option<bool>,
+    ) -> LookaheadRuntimeConfig {
+        let defaults = self.get_lookahead_defaults();
+        LookaheadRuntimeConfig {
+            preset: preset_override.unwrap_or(defaults.preset),
+            preload_scene: preload_override.unwrap_or(defaults.preload_scene),
+        }
+    }
+
+    pub async fn sync_lookahead_to_active_sessions(
+        &self,
+        sessions: &SessionManager,
+        target_project_id: Option<&str>,
+        updated_override: Option<(Option<LookaheadPreset>, Option<bool>)>,
+    ) {
+        let targets: Vec<(String, RealtimeMode, Option<LookaheadPreset>, Option<bool>)> = {
+            let guard = self.realtime_sessions.lock().await;
+            let mut ov_guard = self.session_lookahead_overrides.lock().await;
+            let mut out = Vec::new();
+            for (sid, handle) in guard.iter() {
+                if handle.status.mode == RealtimeMode::Off {
+                    continue;
+                }
+                if let Some(pid) = target_project_id {
+                    if handle.status.project_id != pid {
+                        continue;
+                    }
+                    if let Some(ov) = updated_override {
+                        ov_guard.insert(sid.clone(), ov);
+                    }
+                }
+                let (p_ov, s_ov) = ov_guard.get(sid).copied().unwrap_or((None, None));
+                out.push((sid.clone(), handle.status.mode, p_ov, s_ov));
+            }
+            out
+        };
+
+        for (sid, mode, p_ov, s_ov) in targets {
+            let eff = self
+                .resolve_effective_lookahead(p_ov, s_ov)
+                .effective_for_mode(mode);
+            let _ = sessions
+                .call(
+                    &sid,
+                    "translation.configure",
+                    eff.configure_payload(true, true, 2000),
+                    Duration::from_secs(5),
+                )
+                .await;
+        }
     }
 
     pub fn resolve_provider_and_key(
@@ -1388,6 +1587,10 @@ impl TranslationRuntime {
         let sess_lock = self.session_lock(session_id).await;
         let _sess_guard = sess_lock.lock().await;
         let removed = self.realtime_sessions.lock().await.remove(session_id);
+        self.session_lookahead_overrides
+            .lock()
+            .await
+            .remove(session_id);
         if let Some(h) = removed {
             h.cancel.store(true, Ordering::Relaxed);
         }
@@ -1400,6 +1603,23 @@ impl TranslationRuntime {
         session_id: &str,
         next_dict: &HashMap<String, String>,
         prev_rollback: PrevDictRollback<'_>,
+    ) -> Result<usize, (String, bool)> {
+        Self::push_and_configure_with_options(
+            sessions,
+            session_id,
+            next_dict,
+            prev_rollback,
+            LookaheadRuntimeConfig::off(),
+        )
+        .await
+    }
+
+    async fn push_and_configure_with_options(
+        sessions: &SessionManager,
+        session_id: &str,
+        next_dict: &HashMap<String, String>,
+        prev_rollback: PrevDictRollback<'_>,
+        lookahead_cfg: LookaheadRuntimeConfig,
     ) -> Result<usize, (String, bool)> {
         let dict_size = match Self::push_dictionary_to_session_detailed(sessions, session_id, next_dict).await {
             Ok(n) => n,
@@ -1449,7 +1669,7 @@ impl TranslationRuntime {
             .call(
                 session_id,
                 "translation.configure",
-                json!({ "enabled": true, "captureUntranslated": true, "maxCaptured": 2000 }),
+                lookahead_cfg.configure_payload(true, true, 2000),
                 Duration::from_secs(5),
             )
             .await
@@ -1486,7 +1706,7 @@ impl TranslationRuntime {
                         .call(
                             session_id,
                             "translation.configure",
-                            json!({ "enabled": false, "captureUntranslated": false }),
+                            LookaheadRuntimeConfig::off().configure_payload(false, false, 2000),
                             Duration::from_secs(5),
                         )
                         .await;
@@ -1543,6 +1763,7 @@ impl TranslationRuntime {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_session_translation(
         self: &Arc<Self>,
         app_handle: AppHandle,
@@ -1553,6 +1774,35 @@ impl TranslationRuntime {
         mode: RealtimeMode,
         provider_id: Option<String>,
         extra_glossary_path: Option<String>,
+    ) -> Result<RealtimeTranslationStatus, String> {
+        self.set_session_translation_with_lookahead(
+            app_handle,
+            sessions,
+            session_id,
+            project_id,
+            title,
+            mode,
+            provider_id,
+            extra_glossary_path,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_session_translation_with_lookahead(
+        self: &Arc<Self>,
+        app_handle: AppHandle,
+        sessions: Arc<SessionManager>,
+        session_id: String,
+        project_id: String,
+        title: String,
+        mode: RealtimeMode,
+        provider_id: Option<String>,
+        extra_glossary_path: Option<String>,
+        lookahead_preset_override: Option<LookaheadPreset>,
+        preload_scene_override: Option<bool>,
     ) -> Result<RealtimeTranslationStatus, String> {
         let provider_id = provider_id
             .map(|s| s.trim().to_string())
@@ -1578,7 +1828,7 @@ impl TranslationRuntime {
                 .call(
                     &session_id,
                     "translation.configure",
-                    json!({ "enabled": false, "captureUntranslated": false }),
+                    LookaheadRuntimeConfig::off().configure_payload(false, false, 2000),
                     Duration::from_secs(5),
                 )
                 .await;
@@ -1597,6 +1847,10 @@ impl TranslationRuntime {
             if let Some(prev) = self.realtime_sessions.lock().await.remove(&session_id) {
                 prev.cancel.store(true, Ordering::Relaxed);
             }
+            self.session_lookahead_overrides
+                .lock()
+                .await
+                .remove(&session_id);
             self.prune_session_lock_if_idle(&session_id, Some(&sess_lock))
                 .await;
             let st = RealtimeTranslationStatus {
@@ -1663,11 +1917,16 @@ impl TranslationRuntime {
             None => PrevDictRollback::NotNeeded,
         };
 
-        let dict_size = match Self::push_and_configure_with_rollback_inner(
+        let effective_lookahead = self
+            .resolve_effective_lookahead(lookahead_preset_override, preload_scene_override)
+            .effective_for_mode(mode);
+
+        let dict_size = match Self::push_and_configure_with_options(
             &sessions,
             &session_id,
             &next_dict,
             prev_rollback,
+            effective_lookahead,
         )
         .await
         {
@@ -1728,17 +1987,21 @@ impl TranslationRuntime {
                 prev.cancel.store(true, Ordering::Relaxed);
             }
         }
+        self.session_lookahead_overrides.lock().await.insert(
+            session_id.clone(),
+            (lookahead_preset_override, preload_scene_override),
+        );
         drop(_sess_guard);
         let _ = app_handle.emit("okm:realtime-translation", initial_status.clone());
 
         let runtime = Arc::clone(self);
         tokio::spawn(async move {
-            let mut in_flight: HashSet<String> = HashSet::new();
-            let mut queued_revs: HashMap<String, (u64, u64)> = HashMap::new();
-            let mut pending_dialogue: Vec<(String, String)> = Vec::new();
-            let mut pending_ui: Vec<(String, String)> = Vec::new();
+            let mut queues = RealtimeTranslationQueues::default();
+            let mut recent_dialogue_ctx: VecDeque<PreviousContextLine> = VecDeque::with_capacity(3);
+            let mut active_bg_batches = 0usize;
             let mut join_set: tokio::task::JoinSet<(
-                Vec<(String, String)>,
+                RealtimeBatchKind,
+                Vec<QueuedRealtimeItem>,
                 u64,
                 String,
                 HashMap<String, u64>,
@@ -1761,10 +2024,17 @@ impl TranslationRuntime {
                     .await;
                 if mode == RealtimeMode::LocalPlusAi && !ai_paused && !resync_paused {
                     while join_set.len() < max_concurrent {
-                        let should_dispatch = !pending_dialogue.is_empty()
-                            || (!pending_ui.is_empty()
-                                && (pending_ui.len() >= REALTIME_MAX_UI_ITEMS
-                                    || last_flush.elapsed() >= Duration::from_millis(150)));
+                        let bg_limit = max_concurrent.saturating_sub(1).max(1);
+                        let ui_ready = !queues.pending_ui.is_empty()
+                            && (queues.pending_ui.len() >= REALTIME_MAX_UI_ITEMS
+                                || last_flush.elapsed() >= Duration::from_millis(150));
+                        let bg_slot_available = active_bg_batches < bg_limit;
+                        let should_dispatch = !queues.pending_dialogue.is_empty()
+                            || ui_ready
+                            || !queues.pending_lookahead_near.is_empty()
+                            || (bg_slot_available
+                                && (!queues.pending_lookahead_far.is_empty()
+                                    || !queues.pending_preload.is_empty()));
                         if !should_dispatch {
                             break;
                         }
@@ -1774,10 +2044,8 @@ impl TranslationRuntime {
                                 Err(err_str) => {
                                     ai_paused = true;
                                     join_set.abort_all();
-                                    pending_dialogue.clear();
-                                    pending_ui.clear();
-                                    in_flight.clear();
-                                    queued_revs.clear();
+                                    active_bg_batches = 0;
+                                    queues.clear_all();
                                     let display_err = if let Some(ref pname) = bound_provider_name {
                                         format!(
                                             "指定的 AI 提供商「{pname}」已失效或被删除，已暂停 AI 补翻（本地译文继续生效），请重新选择提供商"
@@ -1799,29 +2067,30 @@ impl TranslationRuntime {
                                 }
                             };
                         max_concurrent = p_cfg.concurrency.clamp(1, 3);
-                        let raw_batch_pairs = pop_next_realtime_batch(
-                            &mut pending_dialogue,
-                            &mut pending_ui,
-                            REALTIME_MAX_DIALOGUE_ITEMS,
-                            REALTIME_MAX_UI_ITEMS,
-                            REALTIME_MAX_BATCH_CHARS,
-                        );
-                        if raw_batch_pairs.is_empty() {
+                        let bg_limit_now = max_concurrent.saturating_sub(1).max(1);
+                        let far_max_items = p_cfg.batch_size.clamp(6, 12);
+                        let preload_max_items = p_cfg.batch_size.clamp(8, 15);
+                        let Some((batch_kind, raw_batch_items)) = queues.pop_next_batch(
+                            ui_ready,
+                            active_bg_batches < bg_limit_now,
+                            far_max_items,
+                            preload_max_items,
+                        ) else {
                             break;
-                        }
-                        let (batch_pairs, batch_expected_revs, rt_gen, terms, src_l, tgt_l) = {
+                        };
+                        let (batch_items_queued, batch_expected_revs, rt_gen, terms, src_l, tgt_l) = {
                             let _io = runtime.project_io_lock.lock().await;
                             let cur_gen = runtime.current_project_generation(&project_id);
-                            let (valid_pairs, expected_revs) = filter_queued_realtime_batch(
-                                raw_batch_pairs,
+                            let deleted_set = runtime.snapshot_deleted_originals(&project_id);
+                            let (valid_items, expected_revs) = queues.validate_for_dispatch(
+                                raw_batch_items,
                                 cur_gen,
-                                &mut queued_revs,
-                                &mut in_flight,
+                                &deleted_set,
                                 |orig| runtime.current_entry_revision(&project_id, orig),
                             );
-                            if valid_pairs.is_empty() {
+                            if valid_items.is_empty() {
                                 (
-                                    valid_pairs,
+                                    valid_items,
                                     expected_revs,
                                     cur_gen,
                                     HashMap::new(),
@@ -1832,7 +2101,7 @@ impl TranslationRuntime {
                                 let (eff_src, eff_tgt) =
                                     resolve_project_langs(&proj, &def_src, &def_tgt);
                                 (
-                                    valid_pairs,
+                                    valid_items,
                                     expected_revs,
                                     cur_gen,
                                     proj.term_glossary,
@@ -1841,7 +2110,7 @@ impl TranslationRuntime {
                                 )
                             } else {
                                 (
-                                    valid_pairs,
+                                    valid_items,
                                     expected_revs,
                                     cur_gen,
                                     HashMap::new(),
@@ -1850,25 +2119,34 @@ impl TranslationRuntime {
                                 )
                             }
                         };
-                        if batch_pairs.is_empty() {
+                        if batch_items_queued.is_empty() {
                             continue;
                         }
                         last_flush = tokio::time::Instant::now();
+                        if batch_kind.is_background() {
+                            active_bg_batches += 1;
+                        }
 
-                        let batch_items: Vec<BatchTranslateItem> = batch_pairs
+                        let batch_items: Vec<BatchTranslateItem> = batch_items_queued
                             .iter()
                             .enumerate()
-                            .map(|(i, (o, c))| BatchTranslateItem {
+                            .map(|(i, item)| BatchTranslateItem {
                                 index: i,
-                                original: o.clone(),
-                                context: c.clone(),
+                                original: item.original.clone(),
+                                context: item.context.clone(),
                             })
                             .collect();
+                        let prev_ctx: Vec<PreviousContextLine> = if batch_kind.uses_previous_context() {
+                            recent_dialogue_ctx.iter().cloned().collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let prompt_preset = runtime.get_prompt_preset();
 
                         join_set.spawn(async move {
                             let started = std::time::Instant::now();
                             let expected_tgt = tgt_l.clone();
-                            let res = translate_batch(
+                            let res = translate_batch_with_context(
                                 &p_cfg,
                                 &p_key,
                                 &sys_prompt,
@@ -1876,9 +2154,19 @@ impl TranslationRuntime {
                                 &tgt_l,
                                 &batch_items,
                                 &terms,
+                                &prev_ctx,
+                                &prompt_preset,
                             )
                             .await;
-                            (batch_pairs, rt_gen, expected_tgt, batch_expected_revs, started, res)
+                            (
+                                batch_kind,
+                                batch_items_queued,
+                                rt_gen,
+                                expected_tgt,
+                                batch_expected_revs,
+                                started,
+                                res,
+                            )
                         });
                     }
                 }
@@ -1888,15 +2176,19 @@ impl TranslationRuntime {
                     Some(joined) = join_set.join_next(), if !join_set.is_empty() => {
                         let mut ai_done_now = 0usize;
                         let mut ai_err_now: Option<String> = None;
-                        if let Ok((batch_pairs, rt_gen, expected_tgt, batch_expected_revs, started, res)) = joined {
+                        if let Ok((batch_kind, batch_items_queued, rt_gen, expected_tgt, batch_expected_revs, started, res)) = joined {
+                            if batch_kind.is_background() {
+                                active_bg_batches = active_bg_batches.saturating_sub(1);
+                            }
                             let elapsed = started.elapsed();
                             if elapsed >= Duration::from_secs(10) {
                                 okm_core::logging::append_default_log(
                                     "warn",
                                     "ai-trans",
                                     &format!(
-                                        "Realtime batch ({} items) took {:.1}s for {session_id}",
-                                        batch_pairs.len(),
+                                        "Realtime {:?} batch ({} items) took {:.1}s for {session_id}",
+                                        batch_kind,
+                                        batch_items_queued.len(),
                                         elapsed.as_secs_f32()
                                     ),
                                 );
@@ -1908,44 +2200,65 @@ impl TranslationRuntime {
                                     if cancel_flag.load(Ordering::Relaxed)
                                         || !runtime.is_realtime_run_active(&session_id, run_id).await
                                     {
-                                        for (orig, _) in &batch_pairs {
-                                            in_flight.remove(orig);
-                                        }
+                                        queues.finish_dispatched(&batch_items_queued);
                                         break;
                                     }
                                     let mut delta = Map::new();
                                     {
                                         let _io = runtime.project_io_lock.lock().await;
+                                        queues.finish_dispatched(&batch_items_queued);
                                         if runtime.current_project_generation(&project_id) != rt_gen {
-                                            for (orig, _) in &batch_pairs {
-                                                in_flight.remove(orig);
-                                            }
                                             continue;
                                         }
-                                        for (orig, _) in &batch_pairs {
-                                            in_flight.remove(orig);
-                                        }
                                         let (cur_def_src, cur_def_tgt) = runtime.get_default_langs();
-                                        let cur_revs: HashMap<String, u64> = batch_pairs
+                                        let deleted_set = runtime.snapshot_deleted_originals(&project_id);
+                                        let cur_revs: HashMap<String, u64> = batch_items_queued
                                             .iter()
-                                            .map(|(orig, _)| {
+                                            .map(|it| {
                                                 (
-                                                    orig.clone(),
-                                                    runtime.current_entry_revision(&project_id, orig),
+                                                    it.original.clone(),
+                                                    runtime.current_entry_revision(&project_id, &it.original),
                                                 )
                                             })
                                             .collect();
-                                        match apply_realtime_batch_guarded_with_revs_in(
+                                        match apply_realtime_batch_items_guarded_in(
                                             &okm_core::storage::default_data_dir(),
                                             &project_id,
                                             &title,
-                                            &batch_pairs,
+                                            &batch_items_queued,
                                             &out,
                                             Some((&expected_tgt, &cur_def_src, &cur_def_tgt)),
                                             Some((&batch_expected_revs, &cur_revs)),
+                                            Some(&deleted_set),
                                         ) {
-                                            Ok((saved_done, saved_delta, total_entries)) => {
+                                            Ok((saved_added, saved_updated, saved_delta, total_entries)) => {
+                                                let saved_done = saved_added + saved_updated;
                                                 if saved_done > 0 {
+                                                    if matches!(
+                                                        batch_kind,
+                                                        RealtimeBatchKind::LiveDialogue
+                                                            | RealtimeBatchKind::LookaheadNear
+                                                    ) {
+                                                        for item in &batch_items_queued {
+                                                            if let Some(tr) = saved_delta
+                                                                .get(&item.original)
+                                                                .and_then(|v| v.as_str())
+                                                            {
+                                                                if is_realtime_dialogue_priority(
+                                                                    &item.original,
+                                                                    &item.context,
+                                                                ) && !okm_core::ai_client::is_standalone_speaker_context(
+                                                                    &item.context,
+                                                                ) {
+                                                                    push_recent_dialogue_context(
+                                                                        &mut recent_dialogue_ctx,
+                                                                        &item.original,
+                                                                        tr,
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                    }
                                                     delta = saved_delta;
                                                     ai_done_now = saved_done;
                                                     runtime.bump_entry_revisions(
@@ -1955,8 +2268,8 @@ impl TranslationRuntime {
                                                     runtime.emit_project_updated(
                                                         &app_handle,
                                                         &project_id,
-                                                        0,
-                                                        ai_done_now,
+                                                        saved_added,
+                                                        saved_updated,
                                                         total_entries,
                                                     );
                                                 }
@@ -2021,24 +2334,21 @@ impl TranslationRuntime {
                                     }
                                 }
                                 Err(e) => {
-                                    for (orig, _) in &batch_pairs {
-                                        in_flight.remove(orig);
-                                    }
+                                    queues.finish_dispatched(&batch_items_queued);
                                     if matches!(e, okm_core::CoreError::AiFatal(_)) {
                                         ai_paused = true;
                                         join_set.abort_all();
-                                        pending_dialogue.clear();
-                                        pending_ui.clear();
-                                        in_flight.clear();
-                                        queued_revs.clear();
+                                        active_bg_batches = 0;
+                                        queues.clear_all();
                                     }
                                     let err_str = e.to_string();
                                     okm_core::logging::append_default_log(
                                         "warn",
                                         "ai-trans",
                                         &format!(
-                                            "Realtime AI batch failed ({} items) for {session_id}: {err_str}",
-                                            batch_pairs.len()
+                                            "Realtime {:?} AI batch failed ({} items) for {session_id}: {err_str}",
+                                            batch_kind,
+                                            batch_items_queued.len()
                                         ),
                                     );
                                     ai_err_now = Some(err_str);
@@ -2146,8 +2456,51 @@ impl TranslationRuntime {
                             }
                         }
 
+                        let lookahead_replace = val["lookaheadReplace"].as_bool().unwrap_or(false);
+                        let mut lookahead_items: Vec<(String, String, usize)> = Vec::new();
+                        if let Some(arr) = val["lookaheadItems"].as_array() {
+                            for it in arr {
+                                if let Some(orig) = it["original"].as_str() {
+                                    let ctx = it["context"].as_str().unwrap_or("lookahead").to_string();
+                                    let dist = it["distance"].as_u64().unwrap_or(1).max(1) as usize;
+                                    lookahead_items.push((orig.to_string(), ctx, dist));
+                                }
+                            }
+                        }
+
+                        let preload_reset = val["preloadReset"].as_bool().unwrap_or(false);
+                        let mut preload_items: Vec<(String, String)> = Vec::new();
+                        if let Some(arr) = val["preloadItems"].as_array() {
+                            for it in arr {
+                                if let Some(orig) = it["original"].as_str() {
+                                    let ctx = it["context"].as_str().unwrap_or("preload").to_string();
+                                    preload_items.push((orig.to_string(), ctx));
+                                }
+                            }
+                        }
+
+                        if preload_reset {
+                            recent_dialogue_ctx.clear();
+                        }
+                        if let Some(arr) = val["recentContext"].as_array() {
+                            for it in arr {
+                                if let (Some(orig), Some(tr)) = (
+                                    it["original"].as_str(),
+                                    it["translated"].as_str(),
+                                ) {
+                                    push_recent_dialogue_context(&mut recent_dialogue_ctx, orig, tr);
+                                }
+                            }
+                        }
+
+                        let has_work = !newly_captured.is_empty()
+                            || lookahead_replace
+                            || !lookahead_items.is_empty()
+                            || preload_reset
+                            || !preload_items.is_empty();
+
                         let mut capture_save_err: Option<String> = None;
-                        if !newly_captured.is_empty() {
+                        if has_work {
                             let sess_lock = runtime.session_lock(&session_id).await;
                             let _sess_guard = sess_lock.lock().await;
                             if cancel_flag.load(Ordering::Relaxed)
@@ -2173,66 +2526,97 @@ impl TranslationRuntime {
                                             &proj,
                                             &default_tgt_lang,
                                         );
-                                        newly_captured.retain(|(orig, _ctx)| {
-                                            !matcher.matches_for_project(orig, proj_is_jp)
-                                                && !(target_is_zh
-                                                    && is_already_target_chinese(orig, proj_is_jp))
-                                        });
-                                        let added = merge_extracted_items(&mut proj, &newly_captured);
                                         let mut capture_saved = true;
-                                        if added > 0 {
-                                            match save_project_atomic(&proj) {
-                                                Ok(_) => {
-                                                    runtime.emit_project_updated(
-                                                        &app_handle,
-                                                        &proj.project_id,
-                                                        added,
-                                                        0,
-                                                        proj.entries.len(),
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    capture_saved = false;
-                                                    let msg = format!("保存新捕获原文失败: {e}");
-                                                    okm_core::logging::append_default_log(
-                                                        "warn",
-                                                        "ai-trans",
-                                                        &format!("Realtime capture save failed for {project_id}: {msg}"),
-                                                    );
-                                                    capture_save_err = Some(msg);
+                                        if !newly_captured.is_empty() {
+                                            newly_captured.retain(|(orig, _ctx)| {
+                                                !matcher.matches_for_project(orig, proj_is_jp)
+                                                    && !(target_is_zh
+                                                        && is_already_target_chinese(orig, proj_is_jp))
+                                            });
+                                            let added = merge_extracted_items(&mut proj, &newly_captured);
+                                            if added > 0 {
+                                                match save_project_atomic(&proj) {
+                                                    Ok(_) => {
+                                                        runtime.emit_project_updated(
+                                                            &app_handle,
+                                                            &proj.project_id,
+                                                            added,
+                                                            0,
+                                                            proj.entries.len(),
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        capture_saved = false;
+                                                        let msg = format!("保存新捕获原文失败: {e}");
+                                                        okm_core::logging::append_default_log(
+                                                            "warn",
+                                                            "ai-trans",
+                                                            &format!("Realtime capture save failed for {project_id}: {msg}"),
+                                                        );
+                                                        capture_save_err = Some(msg);
+                                                    }
                                                 }
                                             }
                                         }
-                                        let dlg_before = pending_dialogue.len();
-                                        let ui_before = pending_ui.len();
-                                        instant_hits = classify_realtime_captured(
-                                            &proj,
-                                            &newly_captured,
-                                            mode,
-                                            ai_paused || !capture_saved,
-                                            &mut in_flight,
-                                            &mut pending_dialogue,
-                                            &mut pending_ui,
-                                        );
+
                                         let capture_gen =
                                             runtime.current_project_generation(&project_id);
-                                        for (orig, _) in pending_dialogue.iter().skip(dlg_before) {
-                                            queued_revs.insert(
-                                                orig.clone(),
-                                                (
-                                                    capture_gen,
-                                                    runtime.current_entry_revision(&project_id, orig),
-                                                ),
+                                        let deleted_set =
+                                            runtime.snapshot_deleted_originals(&project_id);
+                                        if !newly_captured.is_empty() {
+                                            let live_hits = queues.enqueue_live_captured(
+                                                &proj,
+                                                &newly_captured,
+                                                mode,
+                                                ai_paused || !capture_saved,
+                                                capture_gen,
+                                                |orig| runtime.current_entry_revision(&project_id, orig),
                                             );
+                                            for (k, v) in live_hits {
+                                                instant_hits.insert(k, v);
+                                            }
                                         }
-                                        for (orig, _) in pending_ui.iter().skip(ui_before) {
-                                            queued_revs.insert(
-                                                orig.clone(),
-                                                (
-                                                    capture_gen,
-                                                    runtime.current_entry_revision(&project_id, orig),
-                                                ),
+
+                                        if lookahead_replace || !lookahead_items.is_empty() {
+                                            lookahead_items.retain(|(orig, _ctx, _d)| {
+                                                !matcher.matches_for_project(orig, proj_is_jp)
+                                                    && !(target_is_zh
+                                                        && is_already_target_chinese(orig, proj_is_jp))
+                                            });
+                                            let la_hits = queues.enqueue_lookahead_items(
+                                                &proj,
+                                                &lookahead_items,
+                                                lookahead_replace,
+                                                mode,
+                                                ai_paused,
+                                                capture_gen,
+                                                &deleted_set,
+                                                |orig| runtime.current_entry_revision(&project_id, orig),
                                             );
+                                            for (k, v) in la_hits {
+                                                instant_hits.entry(k).or_insert(v);
+                                            }
+                                        }
+
+                                        if preload_reset || !preload_items.is_empty() {
+                                            preload_items.retain(|(orig, _ctx)| {
+                                                !matcher.matches_for_project(orig, proj_is_jp)
+                                                    && !(target_is_zh
+                                                        && is_already_target_chinese(orig, proj_is_jp))
+                                            });
+                                            let pre_hits = queues.enqueue_preload_items(
+                                                &proj,
+                                                &preload_items,
+                                                preload_reset,
+                                                mode,
+                                                ai_paused,
+                                                capture_gen,
+                                                &deleted_set,
+                                                |orig| runtime.current_entry_revision(&project_id, orig),
+                                            );
+                                            for (k, v) in pre_hits {
+                                                instant_hits.entry(k).or_insert(v);
+                                            }
                                         }
                                     }
                                     Err(e) => {
@@ -2351,6 +2735,479 @@ struct PollMetricsUpdate {
 const REALTIME_MAX_DIALOGUE_ITEMS: usize = 4;
 const REALTIME_MAX_UI_ITEMS: usize = 10;
 const REALTIME_MAX_BATCH_CHARS: usize = 600;
+const LOOKAHEAD_NEAR_DISTANCE: usize = 3;
+const LOOKAHEAD_NEAR_MAX_ITEMS: usize = 3;
+const LOOKAHEAD_FAR_MAX_BATCH_CHARS: usize = 1800;
+const PRELOAD_MAX_BATCH_CHARS: usize = 2200;
+const MAX_RECENT_DIALOGUE_CONTEXT: usize = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RealtimeBatchKind {
+    LiveDialogue,
+    LiveUi,
+    LookaheadNear,
+    LookaheadFar,
+    Preload,
+}
+
+impl RealtimeBatchKind {
+    fn uses_previous_context(self) -> bool {
+        !matches!(self, Self::LiveUi)
+    }
+
+    fn is_background(self) -> bool {
+        matches!(self, Self::LookaheadFar | Self::Preload)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QueuedRealtimeItem {
+    original: String,
+    context: String,
+    allow_insert_on_save: bool,
+}
+
+fn push_recent_dialogue_context(
+    ring: &mut VecDeque<PreviousContextLine>,
+    original: &str,
+    translated: &str,
+) {
+    let orig_t = original.trim();
+    let tr_t = translated.trim();
+    if orig_t.is_empty() || tr_t.is_empty() {
+        return;
+    }
+    if let Some(last) = ring.back_mut() {
+        if last.original == original {
+            last.translated = translated.to_string();
+            return;
+        }
+    }
+    if ring.len() >= MAX_RECENT_DIALOGUE_CONTEXT {
+        ring.pop_front();
+    }
+    ring.push_back(PreviousContextLine {
+        original: original.to_string(),
+        translated: translated.to_string(),
+    });
+}
+
+#[derive(Debug, Default)]
+struct RealtimeTranslationQueues {
+    dispatched_in_flight: HashSet<String>,
+    queued_revs: HashMap<String, (u64, u64)>,
+    pending_dialogue: Vec<QueuedRealtimeItem>,
+    pending_ui: Vec<QueuedRealtimeItem>,
+    pending_lookahead_near: Vec<QueuedRealtimeItem>,
+    pending_lookahead_far: Vec<QueuedRealtimeItem>,
+    pending_preload: Vec<QueuedRealtimeItem>,
+}
+
+impl RealtimeTranslationQueues {
+    fn clear_all(&mut self) {
+        self.dispatched_in_flight.clear();
+        self.queued_revs.clear();
+        self.pending_dialogue.clear();
+        self.pending_ui.clear();
+        self.pending_lookahead_near.clear();
+        self.pending_lookahead_far.clear();
+        self.pending_preload.clear();
+    }
+
+    fn clear_unsent_lookahead(&mut self) {
+        for item in self.pending_lookahead_near.drain(..) {
+            self.queued_revs.remove(&item.original);
+        }
+        for item in self.pending_lookahead_far.drain(..) {
+            self.queued_revs.remove(&item.original);
+        }
+    }
+
+    fn clear_unsent_preload(&mut self) {
+        for item in self.pending_preload.drain(..) {
+            self.queued_revs.remove(&item.original);
+        }
+    }
+
+    fn finish_dispatched(&mut self, batch: &[QueuedRealtimeItem]) {
+        for item in batch {
+            self.dispatched_in_flight.remove(&item.original);
+        }
+    }
+
+    fn remove_from_vec(vec: &mut Vec<QueuedRealtimeItem>, original: &str) -> bool {
+        if let Some(pos) = vec.iter().position(|it| it.original == original) {
+            vec.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn has_in_live(&self, original: &str) -> bool {
+        self.pending_dialogue.iter().any(|it| it.original == original)
+            || self.pending_ui.iter().any(|it| it.original == original)
+    }
+
+    fn has_in_any_pending(&self, original: &str) -> bool {
+        self.has_in_live(original)
+            || self.pending_lookahead_near.iter().any(|it| it.original == original)
+            || self.pending_lookahead_far.iter().any(|it| it.original == original)
+            || self.pending_preload.iter().any(|it| it.original == original)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_live_captured(
+        &mut self,
+        proj: &TranslationProject,
+        newly_captured: &[(String, String)],
+        mode: RealtimeMode,
+        ai_paused: bool,
+        capture_gen: u64,
+        mut get_current_rev: impl FnMut(&str) -> u64,
+    ) -> Map<String, Value> {
+        let mut instant_hits = Map::new();
+        let locked_set: HashSet<&str> = proj
+            .entries
+            .iter()
+            .filter(|e| e.locked)
+            .map(|e| e.original.as_str())
+            .collect();
+        let translated_map: HashMap<&str, &str> = proj
+            .entries
+            .iter()
+            .filter(|e| !e.translated.trim().is_empty())
+            .map(|e| (e.original.as_str(), e.translated.as_str()))
+            .collect();
+        let multiline_sublines: HashSet<&str> = newly_captured
+            .iter()
+            .filter(|(orig, _)| orig.contains('\n'))
+            .flat_map(|(orig, _)| orig.lines())
+            .collect();
+
+        for (orig, ctx) in newly_captured {
+            if !is_translatable_text(orig) {
+                continue;
+            }
+            if let Some(&existing_tr) = translated_map.get(orig.as_str()) {
+                instant_hits.insert(orig.clone(), Value::String(existing_tr.to_string()));
+            } else if locked_set.contains(orig.as_str()) {
+                continue;
+            } else if okm_core::ai_client::is_standalone_speaker_context(ctx)
+                && proj
+                    .term_glossary
+                    .get(orig)
+                    .is_some_and(|g| !g.trim().is_empty())
+            {
+                if let Some(gloss_tr) = proj.term_glossary.get(orig) {
+                    instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
+                }
+            } else if mode == RealtimeMode::LocalPlusAi && !ai_paused {
+                if !orig.contains('\n') && multiline_sublines.contains(orig.as_str()) {
+                    continue;
+                }
+                if self.dispatched_in_flight.contains(orig) {
+                    continue;
+                }
+                // Promote out of any lower-priority lookahead/preload queue immediately.
+                Self::remove_from_vec(&mut self.pending_lookahead_near, orig);
+                Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
+                Self::remove_from_vec(&mut self.pending_preload, orig);
+                if self.has_in_live(orig) {
+                    continue;
+                }
+                let item = QueuedRealtimeItem {
+                    original: orig.clone(),
+                    context: ctx.clone(),
+                    allow_insert_on_save: false,
+                };
+                self.queued_revs
+                    .insert(orig.clone(), (capture_gen, get_current_rev(orig)));
+                if is_realtime_dialogue_priority(orig, ctx) {
+                    self.pending_dialogue.push(item);
+                } else {
+                    self.pending_ui.push(item);
+                }
+            }
+        }
+        instant_hits
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_lookahead_items(
+        &mut self,
+        proj: &TranslationProject,
+        items: &[(String, String, usize)],
+        replace_unsent: bool,
+        mode: RealtimeMode,
+        ai_paused: bool,
+        capture_gen: u64,
+        deleted_originals: &HashSet<String>,
+        mut get_current_rev: impl FnMut(&str) -> u64,
+    ) -> Map<String, Value> {
+        if replace_unsent {
+            self.clear_unsent_lookahead();
+        }
+        let mut instant_hits = Map::new();
+        let existing_set: HashSet<&str> = proj.entries.iter().map(|e| e.original.as_str()).collect();
+        let locked_set: HashSet<&str> = proj
+            .entries
+            .iter()
+            .filter(|e| e.locked)
+            .map(|e| e.original.as_str())
+            .collect();
+        let translated_map: HashMap<&str, &str> = proj
+            .entries
+            .iter()
+            .filter(|e| !e.translated.trim().is_empty())
+            .map(|e| (e.original.as_str(), e.translated.as_str()))
+            .collect();
+
+        for (orig, ctx, distance) in items {
+            if !is_translatable_text(orig) {
+                continue;
+            }
+            if let Some(&existing_tr) = translated_map.get(orig.as_str()) {
+                instant_hits.insert(orig.clone(), Value::String(existing_tr.to_string()));
+                continue;
+            }
+            if locked_set.contains(orig.as_str()) || deleted_originals.contains(orig) {
+                continue;
+            }
+            if okm_core::ai_client::is_standalone_speaker_context(ctx)
+                && proj
+                    .term_glossary
+                    .get(orig)
+                    .is_some_and(|g| !g.trim().is_empty())
+            {
+                if let Some(gloss_tr) = proj.term_glossary.get(orig) {
+                    instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
+                }
+                continue;
+            }
+            if mode != RealtimeMode::LocalPlusAi || ai_paused {
+                continue;
+            }
+            if self.dispatched_in_flight.contains(orig) || self.has_in_live(orig) {
+                continue;
+            }
+            let is_near = *distance <= LOOKAHEAD_NEAR_DISTANCE;
+            if is_near {
+                if self.pending_lookahead_near.iter().any(|it| it.original == *orig) {
+                    continue;
+                }
+                Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
+                Self::remove_from_vec(&mut self.pending_preload, orig);
+            } else {
+                if self.pending_lookahead_near.iter().any(|it| it.original == *orig)
+                    || self.pending_lookahead_far.iter().any(|it| it.original == *orig)
+                {
+                    continue;
+                }
+                Self::remove_from_vec(&mut self.pending_preload, orig);
+            }
+            let item = QueuedRealtimeItem {
+                original: orig.clone(),
+                context: ctx.clone(),
+                allow_insert_on_save: !existing_set.contains(orig.as_str()),
+            };
+            self.queued_revs
+                .insert(orig.clone(), (capture_gen, get_current_rev(orig)));
+            if is_near {
+                self.pending_lookahead_near.push(item);
+            } else {
+                self.pending_lookahead_far.push(item);
+            }
+        }
+        instant_hits
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_preload_items(
+        &mut self,
+        proj: &TranslationProject,
+        items: &[(String, String)],
+        reset_unsent: bool,
+        mode: RealtimeMode,
+        ai_paused: bool,
+        capture_gen: u64,
+        deleted_originals: &HashSet<String>,
+        mut get_current_rev: impl FnMut(&str) -> u64,
+    ) -> Map<String, Value> {
+        if reset_unsent {
+            self.clear_unsent_preload();
+        }
+        let mut instant_hits = Map::new();
+        let existing_set: HashSet<&str> = proj.entries.iter().map(|e| e.original.as_str()).collect();
+        let locked_set: HashSet<&str> = proj
+            .entries
+            .iter()
+            .filter(|e| e.locked)
+            .map(|e| e.original.as_str())
+            .collect();
+        let translated_map: HashMap<&str, &str> = proj
+            .entries
+            .iter()
+            .filter(|e| !e.translated.trim().is_empty())
+            .map(|e| (e.original.as_str(), e.translated.as_str()))
+            .collect();
+
+        for (orig, ctx) in items {
+            if !is_translatable_text(orig) {
+                continue;
+            }
+            if let Some(&existing_tr) = translated_map.get(orig.as_str()) {
+                instant_hits.insert(orig.clone(), Value::String(existing_tr.to_string()));
+                continue;
+            }
+            if locked_set.contains(orig.as_str()) || deleted_originals.contains(orig) {
+                continue;
+            }
+            if okm_core::ai_client::is_standalone_speaker_context(ctx)
+                && proj
+                    .term_glossary
+                    .get(orig)
+                    .is_some_and(|g| !g.trim().is_empty())
+            {
+                if let Some(gloss_tr) = proj.term_glossary.get(orig) {
+                    instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
+                }
+                continue;
+            }
+            if mode != RealtimeMode::LocalPlusAi || ai_paused {
+                continue;
+            }
+            if self.dispatched_in_flight.contains(orig) || self.has_in_any_pending(orig) {
+                continue;
+            }
+            let item = QueuedRealtimeItem {
+                original: orig.clone(),
+                context: ctx.clone(),
+                allow_insert_on_save: !existing_set.contains(orig.as_str()),
+            };
+            self.queued_revs
+                .insert(orig.clone(), (capture_gen, get_current_rev(orig)));
+            self.pending_preload.push(item);
+        }
+        instant_hits
+    }
+
+    fn drain_fifo(
+        queue: &mut Vec<QueuedRealtimeItem>,
+        max_items: usize,
+        max_chars: usize,
+    ) -> Vec<QueuedRealtimeItem> {
+        let mut count = 0usize;
+        let mut chars = 0usize;
+        for item in queue.iter() {
+            let len = item.original.chars().count();
+            if count > 0 && (count >= max_items || chars + len > max_chars) {
+                break;
+            }
+            count += 1;
+            chars += len;
+        }
+        queue.drain(..count).collect()
+    }
+
+    fn pop_next_batch(
+        &mut self,
+        ui_ready: bool,
+        bg_slot_available: bool,
+        far_max_items: usize,
+        preload_max_items: usize,
+    ) -> Option<(RealtimeBatchKind, Vec<QueuedRealtimeItem>)> {
+        if !self.pending_dialogue.is_empty() {
+            let mut count = 0usize;
+            let mut chars = 0usize;
+            for item in self.pending_dialogue.iter().rev() {
+                let len = item.original.chars().count();
+                if count > 0
+                    && (count >= REALTIME_MAX_DIALOGUE_ITEMS || chars + len > REALTIME_MAX_BATCH_CHARS)
+                {
+                    break;
+                }
+                count += 1;
+                chars += len;
+            }
+            let start = self.pending_dialogue.len() - count;
+            return Some((
+                RealtimeBatchKind::LiveDialogue,
+                self.pending_dialogue.drain(start..).collect(),
+            ));
+        }
+        if ui_ready && !self.pending_ui.is_empty() {
+            return Some((
+                RealtimeBatchKind::LiveUi,
+                Self::drain_fifo(
+                    &mut self.pending_ui,
+                    REALTIME_MAX_UI_ITEMS,
+                    REALTIME_MAX_BATCH_CHARS,
+                ),
+            ));
+        }
+        if !self.pending_lookahead_near.is_empty() {
+            return Some((
+                RealtimeBatchKind::LookaheadNear,
+                Self::drain_fifo(
+                    &mut self.pending_lookahead_near,
+                    LOOKAHEAD_NEAR_MAX_ITEMS,
+                    REALTIME_MAX_BATCH_CHARS,
+                ),
+            ));
+        }
+        if bg_slot_available && !self.pending_lookahead_far.is_empty() {
+            return Some((
+                RealtimeBatchKind::LookaheadFar,
+                Self::drain_fifo(
+                    &mut self.pending_lookahead_far,
+                    far_max_items.max(1),
+                    LOOKAHEAD_FAR_MAX_BATCH_CHARS,
+                ),
+            ));
+        }
+        if bg_slot_available && !self.pending_preload.is_empty() {
+            return Some((
+                RealtimeBatchKind::Preload,
+                Self::drain_fifo(
+                    &mut self.pending_preload,
+                    preload_max_items.max(1),
+                    PRELOAD_MAX_BATCH_CHARS,
+                ),
+            ));
+        }
+        None
+    }
+
+    fn validate_for_dispatch(
+        &mut self,
+        raw_items: Vec<QueuedRealtimeItem>,
+        current_gen: u64,
+        deleted_originals: &HashSet<String>,
+        mut get_current_rev: impl FnMut(&str) -> u64,
+    ) -> (Vec<QueuedRealtimeItem>, HashMap<String, u64>) {
+        let mut valid = Vec::with_capacity(raw_items.len());
+        let mut expected_revs = HashMap::with_capacity(raw_items.len());
+        for item in raw_items {
+            let cur_rev = get_current_rev(&item.original);
+            let Some((expected_gen, expected_rev)) = self.queued_revs.remove(&item.original) else {
+                continue;
+            };
+            if current_gen != expected_gen || cur_rev != expected_rev {
+                continue;
+            }
+            if item.allow_insert_on_save && deleted_originals.contains(&item.original) {
+                continue;
+            }
+            if !self.dispatched_in_flight.insert(item.original.clone()) {
+                continue;
+            }
+            expected_revs.insert(item.original.clone(), expected_rev);
+            valid.push(item);
+        }
+        (valid, expected_revs)
+    }
+}
 
 pub fn resolve_project_langs(
     proj: &TranslationProject,
@@ -2560,6 +3417,7 @@ fn apply_batch_chunk_guarded_with_revs_in(
     Ok((staged_ok, fail_count, skipped_count, staged_delta, proj.entries.len()))
 }
 
+#[cfg(test)]
 fn classify_realtime_captured(
     proj: &TranslationProject,
     newly_captured: &[(String, String)],
@@ -2653,6 +3511,7 @@ fn apply_realtime_batch_guarded_in(
     )
 }
 
+#[cfg(test)]
 fn apply_realtime_batch_guarded_with_revs_in(
     base_dir: &std::path::Path,
     project_id: &str,
@@ -2662,16 +3521,48 @@ fn apply_realtime_batch_guarded_with_revs_in(
     expected_target_lang: Option<(&str, &str, &str)>,
     entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
 ) -> Result<(usize, Map<String, Value>, usize), String> {
+    let items: Vec<QueuedRealtimeItem> = batch_pairs
+        .iter()
+        .map(|(o, c)| QueuedRealtimeItem {
+            original: o.clone(),
+            context: c.clone(),
+            allow_insert_on_save: false,
+        })
+        .collect();
+    let (added, updated, delta, total) = apply_realtime_batch_items_guarded_in(
+        base_dir,
+        project_id,
+        title,
+        &items,
+        out,
+        expected_target_lang,
+        entry_revs,
+        None,
+    )?;
+    Ok((added + updated, delta, total))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_realtime_batch_items_guarded_in(
+    base_dir: &std::path::Path,
+    project_id: &str,
+    title: &str,
+    batch_items: &[QueuedRealtimeItem],
+    out: &BatchTranslateOutput,
+    expected_target_lang: Option<(&str, &str, &str)>,
+    entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
+    deleted_originals: Option<&HashSet<String>>,
+) -> Result<(usize, usize, Map<String, Value>, usize), String> {
     let mut proj = load_or_create_project_in(base_dir, project_id, title)
         .map_err(|e| format!("读取翻译项目失败: {e}"))?;
     if let Some((exp_tgt, def_src, def_tgt)) = expected_target_lang {
         let (_, cur_tgt) = resolve_project_langs(&proj, def_src, def_tgt);
         if cur_tgt != exp_tgt {
-            return Ok((0, Map::new(), proj.entries.len()));
+            return Ok((0, 0, Map::new(), proj.entries.len()));
         }
     }
     let now = now_unix_secs();
-    let index_map: HashMap<String, usize> = proj
+    let mut index_map: HashMap<String, usize> = proj
         .entries
         .iter()
         .enumerate()
@@ -2691,11 +3582,19 @@ fn apply_realtime_batch_guarded_with_revs_in(
         .collect();
 
     let mut staged_delta = Map::new();
-    let mut staged_done = 0usize;
-    for (idx, (orig, _ctx)) in batch_pairs.iter().enumerate() {
+    let mut staged_added = 0usize;
+    let mut staged_updated = 0usize;
+    for (idx, item) in batch_items.iter().enumerate() {
+        let orig = &item.original;
         let Some(tr) = out.translations.get(&idx) else {
             continue;
         };
+        if tr.trim().is_empty() {
+            continue;
+        }
+        if deleted_originals.is_some_and(|ds| ds.contains(orig)) {
+            continue;
+        }
         let rev_ok = match entry_revs {
             Some((expected, current)) => {
                 expected.get(orig).copied().unwrap_or(0)
@@ -2703,9 +3602,10 @@ fn apply_realtime_batch_guarded_with_revs_in(
             }
             None => true,
         };
-        let accepted = if !rev_ok {
-            false
-        } else if let Some(&ei) = index_map.get(orig) {
+        if !rev_ok {
+            continue;
+        }
+        let accepted = if let Some(&ei) = index_map.get(orig) {
             if proj.entries[ei].locked
                 || !proj.entries[ei].translated.trim().is_empty()
                 || proj.entries[ei].status != TranslationStatus::Untranslated
@@ -2716,8 +3616,25 @@ fn apply_realtime_batch_guarded_with_revs_in(
                 proj.entries[ei].status = TranslationStatus::Machine;
                 proj.entries[ei].warning = out.warnings.get(&idx).cloned();
                 proj.entries[ei].updated_at = now;
+                staged_updated += 1;
                 true
             }
+        } else if item.allow_insert_on_save {
+            // Successfully translated lookahead/preload entry that did not exist in the project
+            // at queue time: persist directly as Machine without ever writing Untranslated noise.
+            let new_idx = proj.entries.len();
+            proj.entries.push(TranslationEntry {
+                original: orig.clone(),
+                translated: tr.clone(),
+                context: item.context.clone(),
+                status: TranslationStatus::Machine,
+                locked: false,
+                warning: out.warnings.get(&idx).cloned(),
+                updated_at: now,
+            });
+            index_map.insert(orig.clone(), new_idx);
+            staged_added += 1;
+            true
         } else {
             // Entry was deleted while the queued realtime AI request was in flight; never resurrect.
             false
@@ -2735,21 +3652,21 @@ fn apply_realtime_batch_guarded_with_revs_in(
                         && !tl.trim().is_empty()
                         && !locked_set.contains(ol)
                         && !protected_nonempty_set.contains(ol)
+                        && !deleted_originals.is_some_and(|ds| ds.contains(ol))
                     {
                         staged_delta.insert(ol.to_string(), Value::String(tl.to_string()));
                     }
                 }
             }
         }
-        staged_done += 1;
     }
 
-    if staged_done > 0 {
+    if staged_added + staged_updated > 0 {
         proj.updated_at = now;
         save_project_atomic_in(base_dir, &proj)
             .map_err(|e| format!("保存实时翻译失败: {e}"))?;
     }
-    Ok((staged_done, staged_delta, proj.entries.len()))
+    Ok((staged_added, staged_updated, staged_delta, proj.entries.len()))
 }
 
 fn is_realtime_dialogue_priority(orig: &str, ctx: &str) -> bool {
@@ -2762,6 +3679,7 @@ fn is_realtime_dialogue_priority(orig: &str, ctx: &str) -> bool {
         | "speaker"
         | "tyrano.text"
         | "tyrano.glink"
+        | "tyrano.link"
         | "tyrano.speaker"
         | "Game_Message"
         | "renpy.say"
@@ -2769,6 +3687,7 @@ fn is_realtime_dialogue_priority(orig: &str, ctx: &str) -> bool {
         | "renpy.menu"
         | "kag.ch"
         | "srpg.message"
+        | "srpg.choice"
         | "wolf.message"
         | "wolf.choice"
         | "wolf.speaker"
@@ -2790,6 +3709,7 @@ fn is_realtime_dialogue_priority(orig: &str, ctx: &str) -> bool {
     }
 }
 
+#[cfg(test)]
 fn filter_queued_realtime_batch(
     raw_batch_pairs: Vec<(String, String)>,
     current_gen: u64,
@@ -2815,6 +3735,7 @@ fn filter_queued_realtime_batch(
     (batch_pairs, batch_expected_revs)
 }
 
+#[cfg(test)]
 fn pop_next_realtime_batch(
     dialogue_q: &mut Vec<(String, String)>,
     ui_q: &mut Vec<(String, String)>,
@@ -3124,10 +4045,12 @@ mod tests {
             next_entry_revision: AtomicU64::new(1),
             batch_jobs: Arc::new(AsyncMutex::new(HashMap::new())),
             realtime_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
+            session_lookahead_overrides: Arc::new(AsyncMutex::new(HashMap::new())),
             session_locks: Arc::new(AsyncMutex::new(HashMap::new())),
             external_glossary: Arc::new(Mutex::new(HashMap::new())),
             project_generations: Arc::new(Mutex::new(HashMap::new())),
             entry_revisions: Arc::new(Mutex::new(HashMap::new())),
+            deleted_originals: Arc::new(Mutex::new(HashMap::new())),
         };
         let err = rt.resolve_provider_and_key(Some("deleted_local")).unwrap_err();
         assert!(err.contains("deleted_local"));
@@ -4852,5 +5775,335 @@ mod tests {
                 "inactive sync_session_dict_with_app must prune idle session_lock"
             );
         }
+    }
+
+    #[test]
+    fn lookahead_persistence_respects_locked_deleted_and_never_writes_untranslated() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_rt_la_persist_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid = "proj-la-persist";
+        let mut proj = load_or_create_project_in(&base, pid, "Lookahead Persist").unwrap();
+        proj.entries.push(TranslationEntry {
+            original: "LockedLine".into(),
+            translated: String::new(),
+            context: "message".into(),
+            status: TranslationStatus::Untranslated,
+            locked: true,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "ExistingUntranslated".into(),
+            translated: String::new(),
+            context: "message".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        save_project_atomic_in(&base, &proj).unwrap();
+
+        let mut queues = RealtimeTranslationQueues::default();
+        let mut deleted = HashSet::new();
+        deleted.insert("ManuallyDeletedLine".to_string());
+
+        // Enqueue lookahead items (must NOT touch project JSON!)
+        let _hits = queues.enqueue_lookahead_items(
+            &proj,
+            &[
+                ("LockedLine".into(), "message".into(), 1),
+                ("ManuallyDeletedLine".into(), "message".into(), 1),
+                ("BrandNewLookahead".into(), "message".into(), 1),
+                ("CancelledLookahead".into(), "message".into(), 2),
+                ("ExistingUntranslated".into(), "message".into(), 2),
+            ],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+        );
+        // Locked & manually deleted must never even be queued
+        assert_eq!(queues.pending_lookahead_near.len(), 3);
+        let on_disk_before = load_or_create_project_in(&base, pid, "Lookahead Persist").unwrap();
+        assert_eq!(
+            on_disk_before.entries.len(),
+            2,
+            "queued lookahead items must NOT be written into project JSON"
+        );
+
+        // Simulate user deleting ExistingUntranslated BEFORE AI returns
+        let mut proj_after_del = load_or_create_project_in(&base, pid, "Lookahead Persist").unwrap();
+        proj_after_del
+            .entries
+            .retain(|e| e.original != "ExistingUntranslated");
+        save_project_atomic_in(&base, &proj_after_del).unwrap();
+
+        let (kind, raw_batch) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        assert_eq!(kind, RealtimeBatchKind::LookaheadNear);
+        let (valid, expected_revs) = queues.validate_for_dispatch(raw_batch, 0, &deleted, |_| 0);
+        assert_eq!(valid.len(), 3);
+
+        // Only BrandNewLookahead gets a translation; CancelledLookahead is omitted from AI output;
+        // ExistingUntranslated existed at queue time (allow_insert_on_save=false) and was deleted.
+        let mut out = BatchTranslateOutput::default();
+        out.translations.insert(0, "全新预翻译译文".into());
+        out.translations.insert(2, "不应复活的译文".into());
+
+        let cur_revs: HashMap<String, u64> = valid
+            .iter()
+            .map(|it| (it.original.clone(), 0))
+            .collect();
+        let (added, updated, delta, total) = apply_realtime_batch_items_guarded_in(
+            &base,
+            pid,
+            "Lookahead Persist",
+            &valid,
+            &out,
+            None,
+            Some((&expected_revs, &cur_revs)),
+            Some(&deleted),
+        )
+        .unwrap();
+        assert_eq!(added, 1);
+        assert_eq!(updated, 0);
+        assert_eq!(total, 2); // LockedLine + BrandNewLookahead
+        assert_eq!(
+            delta.get("BrandNewLookahead").and_then(|v| v.as_str()),
+            Some("全新预翻译译文")
+        );
+        assert!(!delta.contains_key("CancelledLookahead"));
+        assert!(!delta.contains_key("ExistingUntranslated"));
+
+        let reloaded = load_or_create_project_in(&base, pid, "Lookahead Persist").unwrap();
+        assert!(reloaded.entries.iter().any(|e| {
+            e.original == "BrandNewLookahead"
+                && e.translated == "全新预翻译译文"
+                && e.status == TranslationStatus::Machine
+        }));
+        assert!(!reloaded
+            .entries
+            .iter()
+            .any(|e| e.original == "CancelledLookahead" || e.original == "ExistingUntranslated"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tiered_lookahead_queues_prioritize_live_promote_and_cancel_stale_branches() {
+        let proj = TranslationProject::new("proj-tiers", "Tiers");
+        let deleted = HashSet::new();
+        let mut queues = RealtimeTranslationQueues::default();
+
+        queues.enqueue_preload_items(
+            &proj,
+            &[
+                ("MapLine1".into(), "message".into()),
+                ("MapLine2".into(), "message".into()),
+                ("PromotedToLive".into(), "message".into()),
+            ],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+        );
+        queues.enqueue_lookahead_items(
+            &proj,
+            &[
+                ("Near1".into(), "message".into(), 1),
+                ("Near2".into(), "message".into(), 2),
+                ("Near3".into(), "message".into(), 3),
+                ("Near4".into(), "message".into(), 3),
+                ("Far1".into(), "message".into(), 4),
+                ("Far2".into(), "message".into(), 8),
+                ("MapLine1".into(), "message".into(), 2), // promoted from preload -> near
+            ],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+        );
+        assert_eq!(queues.pending_preload.len(), 2); // MapLine1 promoted out
+
+        // Live dialogue capture promotes PromotedToLive out of preload and beats everything
+        queues.enqueue_live_captured(
+            &proj,
+            &[("PromotedToLive".into(), "message".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+        );
+        assert_eq!(queues.pending_preload.len(), 1);
+
+        let (k1, b1) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        assert_eq!(k1, RealtimeBatchKind::LiveDialogue);
+        assert_eq!(b1[0].original, "PromotedToLive");
+        assert!(!b1[0].allow_insert_on_save);
+
+        // Next must be LookaheadNear capped at 3 items FIFO
+        let (k2, b2) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        assert_eq!(k2, RealtimeBatchKind::LookaheadNear);
+        assert_eq!(b2.len(), 3);
+        assert_eq!(b2[0].original, "Near1");
+        assert_eq!(b2[1].original, "Near2");
+        assert_eq!(b2[2].original, "Near3");
+
+        // Replacing lookahead window drops unsent Near4, MapLine1, Far1, Far2 cleanly
+        queues.enqueue_lookahead_items(
+            &proj,
+            &[("BranchBLine1".into(), "message".into(), 1)],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+        );
+        assert_eq!(queues.pending_lookahead_near.len(), 1);
+        assert_eq!(queues.pending_lookahead_far.len(), 0);
+        assert_eq!(queues.pending_lookahead_near[0].original, "BranchBLine1");
+
+        // When bg_slot_available=false, preload is held back
+        let (k3, b3) = queues.pop_next_batch(false, false, 10, 12).unwrap();
+        assert_eq!(k3, RealtimeBatchKind::LookaheadNear);
+        assert_eq!(b3[0].original, "BranchBLine1");
+        assert!(queues.pop_next_batch(false, false, 10, 12).is_none());
+        let (k4, b4) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        assert_eq!(k4, RealtimeBatchKind::Preload);
+        assert_eq!(b4[0].original, "MapLine2");
+    }
+
+    #[tokio::test]
+    async fn lookahead_live_config_sync_and_deleted_tombstone_lifecycle() {
+        let dir = std::env::temp_dir().join(format!(
+            "okm_rt_la_sync_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rt = TranslationRuntime::new_with_path(dir.join("ai_providers.json"));
+
+        // Deleted originals tombstone lifecycle
+        rt.mark_deleted_originals("p1", ["DelA", "DelB"]);
+        assert!(rt.snapshot_deleted_originals("p1").contains("DelA"));
+        rt.unmark_deleted_originals("p1", ["DelA"]);
+        assert!(!rt.snapshot_deleted_originals("p1").contains("DelA"));
+        assert!(rt.snapshot_deleted_originals("p1").contains("DelB"));
+        rt.clear_deleted_originals("p1");
+        assert!(rt.snapshot_deleted_originals("p1").is_empty());
+
+        // Global defaults vs per-game override + LocalOnly forces lookahead off
+        assert_eq!(
+            rt.resolve_effective_lookahead(None, None),
+            LookaheadRuntimeConfig {
+                preset: LookaheadPreset::Balanced,
+                preload_scene: false,
+            }
+        );
+        rt.save_ai_global_prefs_with_lookahead(
+            "ja".into(),
+            "zh-CN".into(),
+            "rpg".into(),
+            String::new(),
+            Some(true),
+            Some(LookaheadPreset::Aggressive),
+            Some(true),
+        )
+        .unwrap();
+        assert_eq!(
+            rt.resolve_effective_lookahead(None, None),
+            LookaheadRuntimeConfig {
+                preset: LookaheadPreset::Aggressive,
+                preload_scene: true,
+            }
+        );
+        assert_eq!(
+            rt.resolve_effective_lookahead(Some(LookaheadPreset::Light), Some(false)),
+            LookaheadRuntimeConfig {
+                preset: LookaheadPreset::Light,
+                preload_scene: false,
+            }
+        );
+        assert_eq!(
+            rt.resolve_effective_lookahead(Some(LookaheadPreset::Aggressive), Some(true))
+                .effective_for_mode(RealtimeMode::LocalOnly),
+            LookaheadRuntimeConfig::off()
+        );
+
+        // Live sync pushes translation.configure with resolved effective settings
+        let sessions = SessionManager::new();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let sid = sessions.register_channels("test", out_tx, in_rx).await;
+
+        rt.realtime_sessions.lock().await.insert(
+            sid.clone(),
+            RealtimeSessionHandle {
+                run_id: 1,
+                cancel: Arc::new(AtomicBool::new(false)),
+                title: "P1".into(),
+                extra_glossary_path: None,
+                status: RealtimeTranslationStatus {
+                    session_id: sid.clone(),
+                    project_id: "p1".into(),
+                    mode: RealtimeMode::LocalPlusAi,
+                    provider_id: None,
+                    provider_name: None,
+                    ai_paused: false,
+                    needs_resync: false,
+                    dict_size: 0,
+                    hit_count: 0,
+                    miss_count: 0,
+                    captured_count: 0,
+                    ai_translated_count: 0,
+                    last_error: None,
+                },
+            },
+        );
+
+        let captured_params = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let cap_cl = Arc::clone(&captured_params);
+        let responder = tokio::spawn(async move {
+            while let Some(raw) = out_rx.recv().await {
+                if let Ok(req) = serde_json::from_slice::<okm_protocol::JsonRpcRequest>(&raw) {
+                    if req.method == "translation.configure" {
+                        cap_cl.lock().unwrap().push(req.params);
+                    }
+                    let resp = okm_protocol::JsonRpcResponse::ok(req.id, json!({ "ok": true }));
+                    let _ = in_tx.send(serde_json::to_vec(&resp).unwrap()).await;
+                }
+            }
+        });
+
+        rt.sync_lookahead_to_active_sessions(
+            &sessions,
+            Some("p1"),
+            Some((Some(LookaheadPreset::Light), Some(false))),
+        )
+        .await;
+        sessions.disconnect_session(&sid).await;
+        responder.abort();
+        let _ = responder.await;
+
+        let calls = captured_params.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["lookaheadPreset"], "light");
+        assert_eq!(calls[0]["lookaheadDepth"], 5);
+        assert_eq!(calls[0]["lookaheadBranchPeek"], 0);
+        assert_eq!(calls[0]["preloadScene"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

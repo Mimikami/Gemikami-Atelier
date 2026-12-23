@@ -2,7 +2,7 @@ use crate::pe::sha256_str;
 use crate::CoreError;
 use okm_protocol::{
     DetectionReport, DetectionWarning, EngineId, GlossaryDisplayMode, LaunchMode, LocaleMode,
-    PackerKind, PeArch, TranslationLaunchMode,
+    LookaheadPreset, PackerKind, PeArch, TranslationLaunchMode,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,10 @@ pub struct GameConfig {
     pub locale_emulator_path: Option<String>,
     #[serde(default)]
     pub translation_launch_mode: TranslationLaunchMode,
+    #[serde(default)]
+    pub lookahead_preset_override: Option<LookaheadPreset>,
+    #[serde(default)]
+    pub preload_scene_override: Option<bool>,
 }
 
 impl Default for GameConfig {
@@ -36,6 +40,8 @@ impl Default for GameConfig {
             locale_mode: LocaleMode::Auto,
             locale_emulator_path: None,
             translation_launch_mode: TranslationLaunchMode::Original,
+            lookahead_preset_override: None,
+            preload_scene_override: None,
         }
     }
 }
@@ -379,5 +385,21 @@ mod tests {
         assert_eq!(reloaded.games.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_config_lookahead_overrides_roundtrip_and_default_compat() {
+        let legacy = r#"{"launchMode":"oep","engineOverride":null,"glossaryPath":null,"glossaryMode":"bilingual","extraArgs":[],"wolfRuntimeVersion":null}"#;
+        let cfg: GameConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg.lookahead_preset_override, None);
+        assert_eq!(cfg.preload_scene_override, None);
+
+        let mut next = cfg;
+        next.lookahead_preset_override = Some(LookaheadPreset::Light);
+        next.preload_scene_override = Some(true);
+        let serialized = serde_json::to_string(&next).unwrap();
+        let reloaded: GameConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(reloaded.lookahead_preset_override, Some(LookaheadPreset::Light));
+        assert_eq!(reloaded.preload_scene_override, Some(true));
     }
 }

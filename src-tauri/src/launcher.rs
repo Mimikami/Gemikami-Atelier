@@ -428,6 +428,8 @@ pub async fn launch_game_entry(
         pid: None,
         glossary_path: game.config.glossary_path.clone(),
         translation_launch_mode: Some(eff_trans_mode),
+        lookahead_preset_override: game.config.lookahead_preset_override,
+        preload_scene_override: game.config.preload_scene_override,
     };
 
     let assets = AssetPaths::resolve();
