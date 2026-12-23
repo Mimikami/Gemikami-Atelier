@@ -9,6 +9,7 @@ import {
   type GameConfig,
   type GameEntry,
   type LaunchMode,
+  type LookaheadPreset,
   type ProxyStatus,
   type TranslationLaunchMode,
 } from "../api/tauri";
@@ -37,12 +38,17 @@ const draft = ref<GameConfig>({
   localeMode: props.game.config.localeMode ?? "auto",
   localeEmulatorPath: props.game.config.localeEmulatorPath ?? null,
   translationLaunchMode: props.game.config.translationLaunchMode ?? "original",
+  lookaheadPresetOverride: props.game.config.lookaheadPresetOverride ?? null,
+  preloadSceneOverride: props.game.config.preloadSceneOverride ?? null,
 });
 const proxyStatus = ref<ProxyStatus | null>(null);
 const saving = ref(false);
 
 const launchModes: LaunchMode[] = ["oep", "proxy", "wait_external"];
+const lookaheadPresets: LookaheadPreset[] = ["off", "light", "balanced", "aggressive"];
 const supportedEngines = computed(() => store.engines.filter((e) => e.phase <= 2));
+const globalLookaheadPreset = computed<LookaheadPreset>(() => store.aiSettings?.lookaheadPreset ?? "balanced");
+const globalPreloadScene = computed<boolean>(() => store.aiSettings?.preloadSceneEnabled ?? false);
 
 async function refreshProxy() {
   proxyStatus.value = await inspectProxyStatus(props.game.workDir);
@@ -60,6 +66,8 @@ watch(
       localeMode: g.config.localeMode ?? "auto",
       localeEmulatorPath: g.config.localeEmulatorPath ?? null,
       translationLaunchMode: g.config.translationLaunchMode ?? "original",
+      lookaheadPresetOverride: g.config.lookaheadPresetOverride ?? null,
+      preloadSceneOverride: g.config.preloadSceneOverride ?? null,
     };
     void refreshProxy();
   }
@@ -67,6 +75,9 @@ watch(
 
 onMounted(() => {
   void refreshProxy();
+  if (!store.aiSettings) {
+    void store.refreshTranslationMeta();
+  }
 });
 
 async function handleUninstallProxy() {
@@ -186,23 +197,65 @@ async function handleSave() {
           </select>
         </div>
 
-        <!-- Pre-Launch Translation Mode -->
-        <div v-if="isTranslationSupportedEngine(draft.engineOverride || game.detectedEngine)">
-          <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
-            {{ t("library.translationLaunchLabel") }}
-          </label>
-          <select
-            v-model="draft.translationLaunchMode"
-            class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-indigo-500"
-          >
-            <option
-              v-for="tmode in (['original', 'local', 'local-plus-ai'] as TranslationLaunchMode[])"
-              :key="tmode"
-              :value="tmode"
+        <!-- Pre-Launch Translation Mode & Pre-Translation Overrides -->
+        <div
+          v-if="isTranslationSupportedEngine(draft.engineOverride || game.detectedEngine)"
+          class="space-y-4"
+        >
+          <div>
+            <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
+              {{ t("library.translationLaunchLabel") }}
+            </label>
+            <select
+              v-model="draft.translationLaunchMode"
+              class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-indigo-500"
             >
-              {{ t(`library.translationModes.${tmode}`) }} — {{ t(`library.translationLaunchDesc.${tmode}`) }}
-            </option>
-          </select>
+              <option
+                v-for="tmode in (['original', 'local', 'local-plus-ai'] as TranslationLaunchMode[])"
+                :key="tmode"
+                :value="tmode"
+              >
+                {{ t(`library.translationModes.${tmode}`) }} — {{ t(`library.translationLaunchDesc.${tmode}`) }}
+              </option>
+            </select>
+          </div>
+
+          <div>
+            <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
+              {{ t("library.lookaheadOverrideLabel") }}
+            </label>
+            <select
+              v-model="draft.lookaheadPresetOverride"
+              class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-indigo-500"
+            >
+              <option :value="null">
+                {{ t("library.followGlobalDefault", { value: t(`aiProviders.lookaheadPresets.${globalLookaheadPreset}`) }) }}
+              </option>
+              <option v-for="lp in lookaheadPresets" :key="lp" :value="lp">
+                {{ t(`aiProviders.lookaheadPresets.${lp}`) }}
+              </option>
+            </select>
+          </div>
+
+          <div>
+            <label class="mb-1.5 block text-xs font-semibold uppercase tracking-wider text-slate-400">
+              {{ t("library.preloadSceneOverrideLabel") }}
+            </label>
+            <select
+              v-model="draft.preloadSceneOverride"
+              class="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 outline-none focus:border-indigo-500"
+            >
+              <option :value="null">
+                {{
+                  t("library.followGlobalDefault", {
+                    value: globalPreloadScene ? t("library.preloadOptionOn") : t("library.preloadOptionOff"),
+                  })
+                }}
+              </option>
+              <option :value="true">{{ t("library.preloadOptionOn") }}</option>
+              <option :value="false">{{ t("library.preloadOptionOff") }}</option>
+            </select>
+          </div>
         </div>
 
         <!-- Japanese Locale Compatibility -->

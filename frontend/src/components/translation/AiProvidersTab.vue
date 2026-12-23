@@ -23,6 +23,7 @@ import {
   type AiProtocol,
   type AiProviderPreset,
   type AiProviderPublic,
+  type LookaheadPreset,
   type ProviderTestResult,
 } from "../../api/tauri";
 
@@ -66,7 +67,11 @@ const globalPrefs = reactive({
   promptPreset: "rpg",
   customSystemPrompt: "",
   preserveCharacterNames: true,
+  lookaheadPreset: "balanced" as LookaheadPreset,
+  preloadSceneEnabled: false,
 });
+
+const lookaheadPresets: LookaheadPreset[] = ["off", "light", "balanced", "aggressive"];
 
 const editingProvider = computed<AiProviderPublic | null>(
   () => store.aiSettings?.providers.find((p) => p.id === selectedId.value) ?? null
@@ -79,6 +84,8 @@ function syncGlobalPrefsFromStore() {
   globalPrefs.promptPreset = store.aiSettings.promptPreset;
   globalPrefs.customSystemPrompt = store.aiSettings.customSystemPrompt;
   globalPrefs.preserveCharacterNames = store.aiSettings.preserveCharacterNames ?? true;
+  globalPrefs.lookaheadPreset = store.aiSettings.lookaheadPreset ?? "balanced";
+  globalPrefs.preloadSceneEnabled = store.aiSettings.preloadSceneEnabled ?? false;
 }
 
 const filteredModels = computed(() => {
@@ -288,7 +295,9 @@ async function handleSaveGlobalPrefs() {
       globalPrefs.defaultTargetLang,
       globalPrefs.promptPreset,
       globalPrefs.customSystemPrompt,
-      globalPrefs.preserveCharacterNames
+      globalPrefs.preserveCharacterNames,
+      globalPrefs.lookaheadPreset,
+      globalPrefs.preloadSceneEnabled
     );
     feedbackMsg.value = t("aiProviders.prefsSaved");
   } catch (err) {
@@ -714,6 +723,34 @@ const activePromptHint = computed(() => {
           <span class="block text-[11px] text-slate-400 mt-0.5">{{ t("aiProviders.preserveCharacterNamesHint") }}</span>
         </span>
       </label>
+
+      <!-- Pre-Translation / Lookahead Defaults -->
+      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 space-y-1.5">
+          <label class="block text-xs font-medium text-white">{{ t("aiProviders.lookaheadPresetLabel") }}</label>
+          <select
+            v-model="globalPrefs.lookaheadPreset"
+            class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white outline-none focus:border-indigo-500"
+          >
+            <option v-for="lp in lookaheadPresets" :key="lp" :value="lp">
+              {{ t(`aiProviders.lookaheadPresets.${lp}`) }}
+            </option>
+          </select>
+          <p class="text-[11px] text-slate-400">{{ t("aiProviders.lookaheadPresetHint") }}</p>
+        </div>
+
+        <label class="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-slate-950/60 p-3 text-xs text-slate-200 cursor-pointer select-none">
+          <input
+            v-model="globalPrefs.preloadSceneEnabled"
+            type="checkbox"
+            class="mt-0.5 h-3.5 w-3.5 rounded border-slate-600 bg-slate-900 text-indigo-500 focus:ring-indigo-500"
+          />
+          <span>
+            <span class="font-medium text-white">{{ t("aiProviders.preloadSceneLabel") }}</span>
+            <span class="block text-[11px] text-slate-400 mt-0.5">{{ t("aiProviders.preloadSceneHint") }}</span>
+          </span>
+        </label>
+      </div>
     </div>
   </div>
 </template>

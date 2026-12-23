@@ -26,6 +26,7 @@ export interface DetectionWarning {
 }
 
 export type TranslationLaunchMode = "original" | "local" | "local-plus-ai";
+export type LookaheadPreset = "off" | "light" | "balanced" | "aggressive";
 
 export interface GameConfig {
   launchMode: LaunchMode;
@@ -37,6 +38,8 @@ export interface GameConfig {
   localeMode?: LocaleMode;
   localeEmulatorPath?: string | null;
   translationLaunchMode?: TranslationLaunchMode;
+  lookaheadPresetOverride?: LookaheadPreset | null;
+  preloadSceneOverride?: boolean | null;
 }
 
 export interface GameEntry {
@@ -123,6 +126,8 @@ export interface SessionMeta {
   pid?: number | null;
   glossaryPath?: string | null;
   translationLaunchMode?: TranslationLaunchMode | null;
+  lookaheadPresetOverride?: LookaheadPreset | null;
+  preloadSceneOverride?: boolean | null;
 }
 
 export interface SessionSummary {
@@ -596,6 +601,8 @@ export interface AiProviderSettingsPublic {
   promptPreset: string;
   customSystemPrompt: string;
   preserveCharacterNames: boolean;
+  lookaheadPreset: LookaheadPreset;
+  preloadSceneEnabled: boolean;
 }
 
 export interface ProviderTestResult {
@@ -711,6 +718,8 @@ export async function getAiProviderSettings(): Promise<AiProviderSettingsPublic>
       promptPreset: "rpg",
       customSystemPrompt: "",
       preserveCharacterNames: true,
+      lookaheadPreset: "balanced",
+      preloadSceneEnabled: false,
     };
   }
   return invoke<AiProviderSettingsPublic>("get_ai_provider_settings");
@@ -733,7 +742,9 @@ export async function saveAiGlobalPrefs(
   defaultTargetLang: string,
   promptPreset: string,
   customSystemPrompt: string,
-  preserveCharacterNames?: boolean
+  preserveCharacterNames?: boolean,
+  lookaheadPreset?: LookaheadPreset,
+  preloadSceneEnabled?: boolean
 ): Promise<AiProviderSettingsPublic> {
   return invoke<AiProviderSettingsPublic>("save_ai_global_prefs", {
     defaultSourceLang,
@@ -741,6 +752,8 @@ export async function saveAiGlobalPrefs(
     promptPreset,
     customSystemPrompt,
     preserveCharacterNames,
+    lookaheadPreset,
+    preloadSceneEnabled,
   });
 }
 
