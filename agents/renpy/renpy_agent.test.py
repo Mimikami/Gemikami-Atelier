@@ -787,4 +787,151 @@ assert "Old Line" not in renpy_agent._TRANS["dict"]
 assert renpy_agent._TRANS["dict"]["New Line 1"] == "新行1"
 assert renpy_agent._TRANS["dict"]["New Line 2"] == "新行2"
 
+# Rolling lookahead & scene preload tests for Ren'Py AST
+class Say(object):
+    def __init__(self, who, what, nxt=None, filename="game/ch1.rpy", name=None):
+        self.who = who
+        self.what = what
+        self.next = nxt
+        self.filename = filename
+        self.name = name
+
+class Menu(object):
+    def __init__(self, items, nxt=None, filename="game/ch1.rpy", name=None):
+        self.items = items
+        self.next = nxt
+        self.filename = filename
+        self.name = name
+
+class Jump(object):
+    def __init__(self, target, expression=False, filename="game/ch1.rpy", name=None):
+        self.target = target
+        self.expression = expression
+        self.next = None
+        self.filename = filename
+        self.name = name
+
+class Call(object):
+    def __init__(self, label, nxt=None, expression=False, filename="game/ch1.rpy", name=None):
+        self.label = label
+        self.next = nxt
+        self.expression = expression
+        self.filename = filename
+        self.name = name
+
+class Return(object):
+    def __init__(self, filename="game/ch1.rpy", name=None):
+        self.next = None
+        self.filename = filename
+        self.name = name
+
+class If(object):
+    def __init__(self, entries, nxt=None, filename="game/ch1.rpy", name=None):
+        self.entries = entries
+        self.next = nxt
+        self.filename = filename
+        self.name = name
+
+class Python(object):
+    def __init__(self, nxt=None, filename="game/ch1.rpy", name=None):
+        self.next = nxt
+        self.filename = filename
+        self.name = name
+
+# Character in store for speaker resolution
+renpy_mod.store.eileen = ADVCharacter()
+renpy_mod.store.eileen.name = "Eileen"
+
+# Build AST: say0 -> pure_if -> call(sub_lbl) -> jump(after_lbl) -> menu([ChoiceA, ChoiceB])
+sub_ret = Return(name="sub_ret")
+sub_say = Say("eileen", "Subroutine line.", nxt=sub_ret, name="sub_say")
+
+a3 = Say("eileen", "Branch A line 3.", name="a3")
+a2 = Say("eileen", "Branch A line 2.", nxt=a3, name="a2")
+a1 = Say("eileen", "Branch A line 1.", nxt=a2, name="a1")
+
+b3 = Say("eileen", "Branch B line 3.", name="b3")
+b2 = Say("eileen", "Branch B line 2.", nxt=b3, name="b2")
+b1 = Say("eileen", "Branch B line 1.", nxt=b2, name="b1")
+
+menu_node = Menu([
+    ("Choose A", "True", [a1]),
+    ("Choose B", "True", [b1]),
+], name="menu1")
+after_say = Say("eileen", "After jump line.", nxt=menu_node, name="after_say")
+unreachable_say = Say("eileen", "Unreachable line.", name="unreach")
+jump_node = Jump("after_lbl", name="jmp1")
+call_node = Call("sub_lbl", nxt=jump_node, name="call1")
+pure_if = If([("flag", [Python(name="py1")])], nxt=call_node, name="pure_if")
+say0 = Say("eileen", "Current spoken line.", nxt=pure_if, name="la_start")
+
+# Infinite loop AST to verify cycle guard
+loop_jmp = Jump("loop_lbl", name="loop_jmp")
+loop_say = Say("eileen", "Loop line once.", nxt=loop_jmp, name="loop_say")
+loop_start = Say("eileen", "Before loop.", nxt=loop_say, name="loop_start")
+
+# Different file node to verify scene preload respects filename boundary
+other_file_say = Say("eileen", "Chapter 2 text.", filename="game/ch2.rpy", name="ch2_say")
+a3.next = other_file_say
+
+renpy_mod.game.script.namemap.update({
+    "la_start": say0,
+    "sub_lbl": sub_say,
+    "after_lbl": after_say,
+    "unreach": unreachable_say,
+    "loop_start": loop_start,
+    "loop_lbl": loop_say,
+})
+ContextObj.current = "la_start"
+
+call_rpc("translation.setEntries", {"entries": {"Current spoken line.": "当前台词。"}, "replace": True})
+
+# 1) Light preset: follows pure If, static Call/Return, static Jump, translates choices, stops at branches
+call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True, "lookaheadPreset": "light", "preloadScene": False})
+call_rpc("translation.pollCaptured", {"limit": 100})
+renpy_mod.character.display_say("Eileen", "Current spoken line.")
+rp_light = call_rpc("translation.pollCaptured", {"limit": 100})
+assert rp_light["lookaheadReplace"] is True
+rp_l_origs = [x["original"] for x in rp_light["lookaheadItems"]]
+assert "Subroutine line." in rp_l_origs
+assert "After jump line." in rp_l_origs
+assert "Unreachable line." not in rp_l_origs
+assert "Choose A" in rp_l_origs and "Choose B" in rp_l_origs
+assert "Branch A line 1." not in rp_l_origs
+assert "Branch B line 1." not in rp_l_origs
+assert all(x["original"] != "Subroutine line." for x in rp_light["items"])
+assert any(c["original"] == "Current spoken line." and c["translated"] == "当前台词。" for c in rp_light["recentContext"])
+
+# 2) Balanced preset: peeks 2 lines into each branch
+call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True, "lookaheadPreset": "balanced", "preloadScene": False})
+renpy_mod.character.display_say("Eileen", "Current spoken line.")
+rp_bal = call_rpc("translation.pollCaptured", {"limit": 100})
+rp_b_origs = [x["original"] for x in rp_bal["lookaheadItems"]]
+assert "Branch A line 1." in rp_b_origs and "Branch A line 2." in rp_b_origs
+assert "Branch A line 3." not in rp_b_origs
+assert "Branch B line 1." in rp_b_origs and "Branch B line 2." in rp_b_origs
+assert "Branch B line 3." not in rp_b_origs
+
+# 3) Aggressive preset: peeks 3 lines into each branch
+call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True, "lookaheadPreset": "aggressive", "preloadScene": False})
+renpy_mod.character.display_say("Eileen", "Current spoken line.")
+rp_agg = call_rpc("translation.pollCaptured", {"limit": 100})
+rp_a_origs = [x["original"] for x in rp_agg["lookaheadItems"]]
+assert "Branch A line 3." in rp_a_origs and "Branch B line 3." in rp_a_origs
+
+# 4) Cycle guard on infinite Jump loop
+ContextObj.current = "loop_start"
+renpy_mod.character.display_say("Eileen", "Before loop.")
+rp_loop = call_rpc("translation.pollCaptured", {"limit": 100})
+assert [x["original"] for x in rp_loop["lookaheadItems"] if x["context"] == "renpy.say"] == ["Loop line once."]
+
+# 5) Scene preload stays within current file
+ContextObj.current = "la_start"
+call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True, "lookaheadPreset": "off", "preloadScene": True})
+rp_pre = call_rpc("translation.pollCaptured", {"limit": 100})
+assert rp_pre["preloadReset"] is True
+rp_p_origs = [x["original"] for x in rp_pre["preloadItems"]]
+assert "Branch A line 3." in rp_p_origs
+assert "Chapter 2 text." not in rp_p_origs
+
 print("renpy_agent.test.py: ALL TESTS PASSED")

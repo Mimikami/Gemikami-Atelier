@@ -175,6 +175,16 @@
     missCount: 0,
     hooksInstalled: false,
     inHook: false,
+    lookaheadPreset: "balanced",
+    lookaheadDepth: 12,
+    lookaheadBranchPeek: 2,
+    preloadScene: false,
+    lookaheadQueue: [],
+    lookaheadDirty: false,
+    preloadQueue: [],
+    preloadResetPending: false,
+    lastPreloadedMapId: null,
+    recentShown: [],
   };
   var hooksInstalled = {
     updateMain: false,
@@ -962,6 +972,9 @@
       transState.hitCount++;
       if (isDialogue) {
         transState.lastMessageRaw = raw;
+        if (ctx === "message" || ctx === "window") {
+          recordRecentShown(raw, resolved);
+        }
       }
       return resolved;
     }
@@ -975,6 +988,415 @@
       transState.captured.push({ original: raw, context: ctx || "runtime" });
     }
     return raw;
+  }
+
+  function recordRecentShown(orig, translated) {
+    if (typeof orig !== "string" || typeof translated !== "string") return;
+    var ot = orig.replace(/^\s+|\s+$/g, "");
+    var tt = translated.replace(/^\s+|\s+$/g, "");
+    if (!ot || !tt || ot === tt) return;
+    if (transState.recentShown.length > 0 && transState.recentShown[transState.recentShown.length - 1].original === orig) {
+      transState.recentShown[transState.recentShown.length - 1].translated = translated;
+      return;
+    }
+    transState.recentShown.push({ original: orig, translated: translated });
+    if (transState.recentShown.length > 3) transState.recentShown.shift();
+  }
+
+  function isUntranslatedLookaheadCandidate(raw) {
+    if (typeof raw !== "string") return false;
+    var trimmed = raw.replace(/^\s+|\s+$/g, "");
+    if (!trimmed || /^\d+$/.test(trimmed) || transState.outputs[raw]) return false;
+    if (trimmed.length === 1 && /^[\x21-\x7e]$/.test(trimmed)) return false;
+    var norm = raw.indexOf("\r") !== -1 ? raw.replace(/\r\n/g, "\n") : raw;
+    if (typeof transState.dict[raw] === "string" && transState.dict[raw] !== "") return false;
+    if (norm !== raw && typeof transState.dict[norm] === "string" && transState.dict[norm] !== "") return false;
+    if (trimmed !== raw && typeof transState.dict[trimmed] === "string" && transState.dict[trimmed] !== "") return false;
+    if (tryNumTemplate(raw) !== null) return false;
+    return true;
+  }
+
+  function applyLookaheadConfig(params) {
+    if (typeof params.lookaheadPreset === "string") {
+      var p = params.lookaheadPreset;
+      if (p === "off" || p === "light" || p === "balanced" || p === "aggressive") {
+        transState.lookaheadPreset = p;
+        transState.lookaheadDepth = p === "off" ? 0 : (p === "light" ? 5 : (p === "aggressive" ? 25 : 12));
+        transState.lookaheadBranchPeek = p === "balanced" ? 2 : (p === "aggressive" ? 3 : 0);
+      }
+    }
+    if (params.lookaheadDepth !== undefined) {
+      transState.lookaheadDepth = Math.max(0, Math.min(50, Number(params.lookaheadDepth) || 0));
+    }
+    if (params.lookaheadBranchPeek !== undefined) {
+      transState.lookaheadBranchPeek = Math.max(0, Math.min(10, Number(params.lookaheadBranchPeek) || 0));
+    }
+    var prevPreload = transState.preloadScene;
+    if (params.preloadScene !== undefined) {
+      transState.preloadScene = Boolean(params.preloadScene);
+    }
+    if (!transState.enabled || !transState.captureUntranslated || transState.lookaheadDepth <= 0) {
+      if (transState.lookaheadQueue.length > 0) {
+        transState.lookaheadQueue = [];
+        transState.lookaheadDirty = true;
+      }
+    }
+    if (!transState.enabled || !transState.captureUntranslated || !transState.preloadScene) {
+      if (transState.preloadQueue.length > 0) {
+        transState.preloadQueue = [];
+        transState.preloadResetPending = true;
+      }
+      transState.lastPreloadedMapId = null;
+    } else if (!prevPreload && transState.preloadScene) {
+      maybePreloadCurrentMap(true);
+    }
+  }
+
+  function copyVisitedMap(src) {
+    var out = Object.create(null);
+    if (!src) return out;
+    var ks = Object.keys(src);
+    for (var i = 0; i < ks.length; i++) out[ks[i]] = true;
+    return out;
+  }
+
+  function listHasNarrativeOrFlow(list, fromIdx, toIdx) {
+    for (var k = fromIdx; k < toIdx && k < list.length; k++) {
+      var c = list[k];
+      if (!c) continue;
+      var code = c.code;
+      if (
+        code === 101 || code === 401 || code === 102 || code === 105 || code === 405 ||
+        code === 115 || code === 117 || code === 119 || code === 201 || code === 353 || code === 354
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function walkMvmzEventList(list, startIdx, listKey, maxLines, baseDist, branchPeek, hopsLeft, visited, steps, out, outSeen, stopAtIndent) {
+    if (!Array.isArray(list) || maxLines <= 0) return 0;
+    function pushItem(raw, ctx, dist) {
+      if (!isUntranslatedLookaheadCandidate(raw) || outSeen[raw]) return;
+      outSeen[raw] = true;
+      out.push({ original: raw, context: ctx, distance: dist });
+    }
+    var linesCollected = 0;
+    var i = startIdx;
+    while (i >= 0 && i < list.length && linesCollected < maxLines) {
+      if (++steps.count > 600) break;
+      var vKey = listKey + ":" + i;
+      if (visited[vKey]) break;
+      visited[vKey] = true;
+      var cmd = list[i];
+      if (!cmd) { i++; continue; }
+      var code = cmd.code;
+      var indent = cmd.indent || 0;
+      var p = Array.isArray(cmd.parameters) ? cmd.parameters : [];
+      if (stopAtIndent >= 0) {
+        if (indent < stopAtIndent) break;
+        if (indent === stopAtIndent && (code === 402 || code === 403 || code === 404 || code === 411 || code === 412)) {
+          break;
+        }
+      }
+      if (code === 101) {
+        if (typeof p[4] === "string" && p[4].replace(/^\s+|\s+$/g, "")) {
+          pushItem(p[4], "speaker", baseDist + linesCollected + 1);
+        }
+        var j1 = i + 1;
+        var msgLines = [];
+        while (j1 < list.length && list[j1] && list[j1].code === 401) {
+          var p401 = Array.isArray(list[j1].parameters) ? list[j1].parameters : [];
+          if (typeof p401[0] === "string") msgLines.push(p401[0]);
+          j1++;
+        }
+        if (msgLines.length > 0) {
+          linesCollected++;
+          pushItem(msgLines.join("\n"), "message", baseDist + linesCollected);
+        }
+        i = j1;
+        continue;
+      }
+      if (code === 401) {
+        var j2 = i;
+        var orphanLines = [];
+        while (j2 < list.length && list[j2] && list[j2].code === 401) {
+          var po = Array.isArray(list[j2].parameters) ? list[j2].parameters : [];
+          if (typeof po[0] === "string") orphanLines.push(po[0]);
+          j2++;
+        }
+        if (orphanLines.length > 0) {
+          linesCollected++;
+          pushItem(orphanLines.join("\n"), "message", baseDist + linesCollected);
+        }
+        i = j2;
+        continue;
+      }
+      if (code === 105 || code === 405) {
+        var j3 = code === 105 ? i + 1 : i;
+        var scrollLines = [];
+        while (j3 < list.length && list[j3] && list[j3].code === 405) {
+          var ps = Array.isArray(list[j3].parameters) ? list[j3].parameters : [];
+          if (typeof ps[0] === "string") scrollLines.push(ps[0]);
+          j3++;
+        }
+        if (scrollLines.length > 0) {
+          linesCollected++;
+          pushItem(scrollLines.join("\n"), "message", baseDist + linesCollected);
+        }
+        i = j3 > i ? j3 : i + 1;
+        continue;
+      }
+      if (code === 102) {
+        var choices = Array.isArray(p[0]) ? p[0] : [];
+        var choiceDist = baseDist + linesCollected + 1;
+        for (var ci = 0; ci < choices.length; ci++) {
+          if (typeof choices[ci] === "string") pushItem(choices[ci], "choice", choiceDist);
+        }
+        if (choices.length > 0) linesCollected++;
+        if (branchPeek > 0 && hopsLeft > 0) {
+          var branchStarts = [];
+          for (var scan = i + 1; scan < list.length; scan++) {
+            var sc = list[scan];
+            if (!sc) continue;
+            var scInd = sc.indent || 0;
+            if (scInd < indent) break;
+            if (scInd === indent) {
+              if (sc.code === 402 || sc.code === 403) branchStarts.push(scan + 1);
+              else if (sc.code === 404) break;
+            }
+          }
+          for (var bi = 0; bi < branchStarts.length; bi++) {
+            walkMvmzEventList(
+              list,
+              branchStarts[bi],
+              listKey,
+              branchPeek,
+              baseDist + linesCollected,
+              0,
+              hopsLeft - 1,
+              copyVisitedMap(visited),
+              steps,
+              out,
+              outSeen,
+              indent
+            );
+          }
+        }
+        break;
+      }
+      if (code === 111) {
+        var elseIdx = -1;
+        var endIdx = -1;
+        for (var scanIf = i + 1; scanIf < list.length; scanIf++) {
+          var sif = list[scanIf];
+          if (!sif) continue;
+          var sifInd = sif.indent || 0;
+          if (sifInd < indent) break;
+          if (sifInd === indent) {
+            if (sif.code === 411 && elseIdx === -1) elseIdx = scanIf;
+            else if (sif.code === 412) { endIdx = scanIf; break; }
+          }
+        }
+        var blockEnd = endIdx >= 0 ? endIdx : list.length;
+        if (!listHasNarrativeOrFlow(list, i + 1, blockEnd)) {
+          i = endIdx >= 0 ? endIdx + 1 : i + 1;
+          continue;
+        }
+        if (branchPeek > 0 && hopsLeft > 0) {
+          walkMvmzEventList(
+            list,
+            i + 1,
+            listKey,
+            branchPeek,
+            baseDist + linesCollected,
+            0,
+            hopsLeft - 1,
+            copyVisitedMap(visited),
+            steps,
+            out,
+            outSeen,
+            indent
+          );
+          if (elseIdx >= 0) {
+            walkMvmzEventList(
+              list,
+              elseIdx + 1,
+              listKey,
+              branchPeek,
+              baseDist + linesCollected,
+              0,
+              hopsLeft - 1,
+              copyVisitedMap(visited),
+              steps,
+              out,
+              outSeen,
+              indent
+            );
+          } else if (endIdx >= 0) {
+            walkMvmzEventList(
+              list,
+              endIdx + 1,
+              listKey,
+              branchPeek,
+              baseDist + linesCollected,
+              0,
+              hopsLeft - 1,
+              copyVisitedMap(visited),
+              steps,
+              out,
+              outSeen,
+              stopAtIndent
+            );
+          }
+        }
+        break;
+      }
+      if (code === 117) {
+        var ceId = Number(p[0] || 0);
+        var ce = Array.isArray(globalScope.$dataCommonEvents) ? globalScope.$dataCommonEvents[ceId] : null;
+        if (ce && Array.isArray(ce.list) && hopsLeft > 0) {
+          linesCollected += walkMvmzEventList(
+            ce.list,
+            0,
+            "ce:" + ceId,
+            maxLines - linesCollected,
+            baseDist + linesCollected,
+            branchPeek,
+            hopsLeft - 1,
+            visited,
+            steps,
+            out,
+            outSeen,
+            -1
+          );
+        }
+        i++;
+        continue;
+      }
+      if (code === 119) {
+        var lblName = typeof p[0] === "string" ? p[0] : "";
+        var lblTarget = -1;
+        if (lblName && hopsLeft > 0) {
+          for (var li = 0; li < list.length; li++) {
+            var lc = list[li];
+            if (lc && lc.code === 118 && Array.isArray(lc.parameters) && lc.parameters[0] === lblName) {
+              lblTarget = li;
+              break;
+            }
+          }
+        }
+        if (lblTarget >= 0) {
+          hopsLeft--;
+          i = lblTarget + 1;
+          continue;
+        }
+        break;
+      }
+      if (code === 115 || code === 201 || code === 353 || code === 354) {
+        break;
+      }
+      if (code === 0 && indent === 0) {
+        break;
+      }
+      i++;
+    }
+    return linesCollected;
+  }
+
+  function captureMvmzLookahead(interpreter, startAtCurrent) {
+    try {
+      if (!transState.enabled || !transState.captureUntranslated || transState.lookaheadDepth <= 0) return;
+      if (!interpreter || !Array.isArray(interpreter._list) || typeof interpreter._index !== "number") return;
+      var startIdx = startAtCurrent ? interpreter._index : interpreter._index + 1;
+      var out = [];
+      var outSeen = Object.create(null);
+      var visited = Object.create(null);
+      var steps = { count: 0 };
+      var listKey = "ev:" + (interpreter._mapId || 0) + ":" + (interpreter._eventId || 0) + ":" + (interpreter._depth || 0);
+      walkMvmzEventList(
+        interpreter._list,
+        startIdx,
+        listKey,
+        transState.lookaheadDepth,
+        0,
+        transState.lookaheadBranchPeek,
+        8,
+        visited,
+        steps,
+        out,
+        outSeen,
+        -1
+      );
+      transState.lookaheadQueue = out;
+      transState.lookaheadDirty = true;
+    } catch (_) {}
+  }
+
+  function maybePreloadCurrentMap(force) {
+    try {
+      if (!transState.enabled || !transState.captureUntranslated || !transState.preloadScene) return;
+      var curMap = globalScope.$dataMap;
+      if (!curMap) return;
+      var mapId = safeMapId();
+      var mapKey = mapId > 0 ? "map:" + mapId : "map:" + String(curMap.displayName || "cur");
+      if (!force && transState.lastPreloadedMapId === mapKey) return;
+      transState.lastPreloadedMapId = mapKey;
+      var items = [];
+      var seen = Object.create(null);
+      var MAX_PRELOAD = 300;
+      function pushPre(raw, ctx) {
+        if (items.length >= MAX_PRELOAD || !isUntranslatedLookaheadCandidate(raw) || seen[raw]) return;
+        seen[raw] = true;
+        items.push({ original: raw, context: ctx });
+      }
+      if (typeof curMap.displayName === "string" && curMap.displayName) {
+        pushPre(curMap.displayName, "MapCurrent.displayName");
+      }
+      if (Array.isArray(curMap.events)) {
+        for (var ei = 1; ei < curMap.events.length && items.length < MAX_PRELOAD; ei++) {
+          var ev = curMap.events[ei];
+          if (!ev || !Array.isArray(ev.pages)) continue;
+          for (var pi = 0; pi < ev.pages.length && items.length < MAX_PRELOAD; pi++) {
+            var cmds = ev.pages[pi] && ev.pages[pi].list;
+            if (!Array.isArray(cmds)) continue;
+            for (var ci = 0; ci < cmds.length && items.length < MAX_PRELOAD; ci++) {
+              var cmd = cmds[ci];
+              if (!cmd) continue;
+              var pr = Array.isArray(cmd.parameters) ? cmd.parameters : [];
+              if (cmd.code === 101) {
+                if (typeof pr[4] === "string" && pr[4]) pushPre(pr[4], "speaker");
+              } else if (cmd.code === 401) {
+                var lines = [];
+                while (ci < cmds.length && cmds[ci] && cmds[ci].code === 401) {
+                  var lp = Array.isArray(cmds[ci].parameters) ? cmds[ci].parameters : [];
+                  if (typeof lp[0] === "string") lines.push(lp[0]);
+                  ci++;
+                }
+                if (lines.length > 0) pushPre(lines.join("\n"), "message");
+                ci--;
+              } else if (cmd.code === 102 && Array.isArray(pr[0])) {
+                for (var chi = 0; chi < pr[0].length; chi++) {
+                  if (typeof pr[0][chi] === "string") pushPre(pr[0][chi], "choice");
+                }
+              } else if (cmd.code === 405) {
+                var slines = [];
+                while (ci < cmds.length && cmds[ci] && cmds[ci].code === 405) {
+                  var sp = Array.isArray(cmds[ci].parameters) ? cmds[ci].parameters : [];
+                  if (typeof sp[0] === "string") slines.push(sp[0]);
+                  ci++;
+                }
+                if (slines.length > 0) pushPre(slines.join("\n"), "message");
+                ci--;
+              }
+            }
+          }
+        }
+      }
+      transState.preloadQueue = items;
+      transState.preloadResetPending = true;
+    } catch (_) {}
   }
 
   function resolveMessageText() {
@@ -1491,6 +1913,40 @@
           }
           return origSpeaker.call(this, speakerName);
         };
+      }
+    }
+    if (globalScope.Game_Interpreter && globalScope.Game_Interpreter.prototype) {
+      if (typeof globalScope.Game_Interpreter.prototype.command101 === "function" && !globalScope.Game_Interpreter.prototype.command101.__okmWrapped) {
+        var origCmd101 = globalScope.Game_Interpreter.prototype.command101;
+        var wrappedCmd101 = function () {
+          var res = origCmd101.apply(this, arguments);
+          captureMvmzLookahead(this, false);
+          return res;
+        };
+        wrappedCmd101.__okmWrapped = true;
+        globalScope.Game_Interpreter.prototype.command101 = wrappedCmd101;
+      }
+      if (typeof globalScope.Game_Interpreter.prototype.command102 === "function" && !globalScope.Game_Interpreter.prototype.command102.__okmWrapped) {
+        var origCmd102 = globalScope.Game_Interpreter.prototype.command102;
+        var wrappedCmd102 = function () {
+          captureMvmzLookahead(this, true);
+          return origCmd102.apply(this, arguments);
+        };
+        wrappedCmd102.__okmWrapped = true;
+        globalScope.Game_Interpreter.prototype.command102 = wrappedCmd102;
+      }
+    }
+    if (globalScope.Game_Map && globalScope.Game_Map.prototype) {
+      if (typeof globalScope.Game_Map.prototype.setup === "function" && !globalScope.Game_Map.prototype.setup.__okmWrapped) {
+        var origMapSetup = globalScope.Game_Map.prototype.setup;
+        var wrappedMapSetup = function () {
+          var res = origMapSetup.apply(this, arguments);
+          transState.recentShown = [];
+          maybePreloadCurrentMap(false);
+          return res;
+        };
+        wrappedMapSetup.__okmWrapped = true;
+        globalScope.Game_Map.prototype.setup = wrappedMapSetup;
       }
     }
     if (globalScope.PIXI && globalScope.PIXI.Text && globalScope.PIXI.Text.prototype && typeof Object.getOwnPropertyDescriptor === "function") {
@@ -2547,9 +3003,11 @@
       if (params.maxCaptured !== undefined) transState.maxCaptured = Math.max(100, Number(params.maxCaptured) || 2000);
       if (params.unifyFont !== undefined) transState.unifyFont = Boolean(params.unifyFont);
       if (typeof params.fontFace === "string" && params.fontFace.trim()) transState.fontFace = params.fontFace.trim();
+      applyLookaheadConfig(params);
       if (transState.enabled) {
         installTranslationHooks();
         refreshOpenWindows(null);
+        maybePreloadCurrentMap(false);
       } else if (transState.hooksInstalled) {
         refreshOpenWindows(null);
       }
@@ -2559,6 +3017,10 @@
         captureUntranslated: transState.captureUntranslated,
         unifyFont: transState.unifyFont,
         fontFace: transState.fontFace,
+        lookaheadPreset: transState.lookaheadPreset,
+        lookaheadDepth: transState.lookaheadDepth,
+        lookaheadBranchPeek: transState.lookaheadBranchPeek,
+        preloadScene: transState.preloadScene,
         dictSize: Object.keys(transState.dict).length,
         hitCount: transState.hitCount,
         missCount: transState.missCount,
@@ -2642,10 +3104,30 @@
       return { ok: true, added: count, dictSize: Object.keys(transState.dict).length };
     }
     if (method === "translation.pollCaptured") {
+      if (transState.enabled && transState.captureUntranslated && transState.preloadScene) {
+        maybePreloadCurrentMap(false);
+      }
       var lim = Math.max(1, Math.min(500, Number(params.limit || 100)));
       var batch = transState.captured.splice(0, lim);
       for (var ci = 0; ci < batch.length; ci++) {
         delete transState.capturedSet[batch[ci].original];
+      }
+      var laItems = [];
+      var laReplace = false;
+      if (transState.lookaheadDirty) {
+        laItems = transState.lookaheadQueue;
+        transState.lookaheadQueue = [];
+        transState.lookaheadDirty = false;
+        laReplace = true;
+      }
+      var preBatch = [];
+      var preReset = false;
+      if (transState.preloadResetPending) {
+        preReset = true;
+        transState.preloadResetPending = false;
+      }
+      if (transState.preloadQueue.length > 0) {
+        preBatch = transState.preloadQueue.splice(0, 100);
       }
       return {
         items: batch,
@@ -2653,6 +3135,11 @@
         hitCount: transState.hitCount,
         missCount: transState.missCount,
         dictSize: Object.keys(transState.dict).length,
+        lookaheadItems: laItems,
+        lookaheadReplace: laReplace,
+        preloadItems: preBatch,
+        preloadReset: preReset,
+        recentContext: transState.recentShown.slice(),
       };
     }
     if (method === "translation.extractRuntime") {

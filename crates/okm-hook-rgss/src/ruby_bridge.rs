@@ -36,6 +36,8 @@ pub fn build_bootstrap_script(variant: RgssVariant, dll_path: &str) -> String {
             "pool = kind == 'weapon' ? $data_weapons : (kind == 'armor' ? $data_armors : $data_items); $game_party.gain_item(pool[id], delta) if pool[id]"
         }
     };
+    let is_rgss_xp = if variant == RgssVariant::Xp { "true" } else { "false" };
+    let is_rgss_vx = if variant == RgssVariant::Vx { "true" } else { "false" };
 
     format!(
         r#"
@@ -81,6 +83,22 @@ module OkmRgss
   @orig_font_default = nil
   @cjk_font_name = nil
   @cjk_font_checked = false
+  @is_rgss_xp = {is_rgss_xp}
+  @is_rgss_vx = {is_rgss_vx}
+  @trans_xp_raw_lines = nil
+  @trans_xp_choice_start = 0
+  @trans_xp_choice_max = 0
+  @trans_xp_trailing_nl = false
+  @trans_lookahead_preset = 'balanced'
+  @trans_lookahead_depth = 12
+  @trans_lookahead_branch_peek = 2
+  @trans_preload_scene = false
+  @trans_lookahead_queue = []
+  @trans_lookahead_dirty = false
+  @trans_preload_queue = []
+  @trans_preload_reset_pending = false
+  @trans_last_preloaded_map_id = nil
+  @trans_recent_shown = []
 
   def self.resolve_cjk_font
     return @cjk_font_name if @cjk_font_checked && @cjk_font_name
@@ -194,6 +212,7 @@ module OkmRgss
     hit = @trans_dict[key]
     if hit && !hit.empty?
       @trans_hits += 1
+      record_recent_shown(key, hit) if ctx == 'Game_Message'
       return hit
     end
     if key =~ /\d/
@@ -205,6 +224,7 @@ module OkmRgss
         out = tpl.gsub("\0N\0") {{ nums[idx] ? (v = nums[idx]; idx += 1; v) : '' }}
         @trans_outputs[out] = true
         @trans_hits += 1
+        record_recent_shown(key, out) if ctx == 'Game_Message'
         return out
       end
     end
@@ -218,12 +238,509 @@ module OkmRgss
     raw
   end
 
+  def self.record_recent_shown(orig, translated)
+    return unless orig.is_a?(String) && translated.is_a?(String)
+    ot = orig.strip
+    tt = translated.strip
+    return if ot.empty? || tt.empty? || ot == tt
+    if !@trans_recent_shown.empty? && @trans_recent_shown[-1]['original'] == orig
+      @trans_recent_shown[-1]['translated'] = translated
+      return
+    end
+    @trans_recent_shown << {{ 'original' => orig, 'translated' => translated }}
+    @trans_recent_shown.shift while @trans_recent_shown.length > 3
+  rescue Exception
+  end
+
+  def self.untranslated_lookahead_candidate?(raw)
+    return false unless raw.is_a?(String)
+    key = utf8_str(raw).gsub("\r\n", "\n").gsub("\r", "\n")
+    tr = key.strip
+    return false if tr.empty? || tr =~ /\A\d+\z/ || @trans_outputs[key] || single_junk_char?(key)
+    hit = @trans_dict[key]
+    return false if hit && !hit.empty?
+    if key =~ /\d/
+      okey = key.gsub(/\d+/, "\0N\0")
+      tpl = @trans_num_tpl[okey]
+      return false if tpl && !tpl.empty?
+    end
+    true
+  rescue Exception
+    false
+  end
+
+  def self.apply_lookahead_config(p)
+    if p['lookaheadPreset'].is_a?(String)
+      pr = p['lookaheadPreset']
+      if pr == 'off' || pr == 'light' || pr == 'balanced' || pr == 'aggressive'
+        @trans_lookahead_preset = pr
+        @trans_lookahead_depth = (pr == 'off' ? 0 : (pr == 'light' ? 5 : (pr == 'aggressive' ? 25 : 12)))
+        @trans_lookahead_branch_peek = (pr == 'balanced' ? 2 : (pr == 'aggressive' ? 3 : 0))
+      end
+    end
+    if p.key?('lookaheadDepth') && !p['lookaheadDepth'].nil?
+      d = p['lookaheadDepth'].to_i
+      d = 0 if d < 0
+      d = 50 if d > 50
+      @trans_lookahead_depth = d
+    end
+    if p.key?('lookaheadBranchPeek') && !p['lookaheadBranchPeek'].nil?
+      bp = p['lookaheadBranchPeek'].to_i
+      bp = 0 if bp < 0
+      bp = 10 if bp > 10
+      @trans_lookahead_branch_peek = bp
+    end
+    prev_preload = @trans_preload_scene
+    @trans_preload_scene = !!p['preloadScene'] if p.key?('preloadScene')
+    if !@trans_enabled || !@trans_capture || @trans_lookahead_depth <= 0
+      unless @trans_lookahead_queue.empty?
+        @trans_lookahead_queue = []
+        @trans_lookahead_dirty = true
+      end
+    end
+    if !@trans_enabled || !@trans_capture || !@trans_preload_scene
+      unless @trans_preload_queue.empty?
+        @trans_preload_queue = []
+        @trans_preload_reset_pending = true
+      end
+      @trans_last_preloaded_map_id = nil
+    elsif !prev_preload && @trans_preload_scene
+      maybe_preload_current_map(true)
+    end
+  rescue Exception
+  end
+
+  def self.rgss_cmd_is_xp_text_header?(pr)
+    @is_rgss_xp || (pr.length == 1 && pr[0].is_a?(String))
+  end
+
+  def self.rgss_list_has_narrative_or_flow?(list, from_idx, to_idx)
+    k = from_idx
+    while k < to_idx && k < list.length
+      c = list[k]
+      if c && c.respond_to?(:code)
+        cd = c.code.to_i
+        if cd == 101 || cd == 401 || cd == 102 || cd == 105 || cd == 405 || cd == 115 || cd == 117 || cd == 119 || cd == 201 || cd == 353 || cd == 354
+          return true
+        end
+      end
+      k += 1
+    end
+    false
+  end
+
+  def self.walk_rgss_event_list(list, start_idx, list_key, max_lines, base_dist, branch_peek, hops_left, visited, steps, out, out_seen, stop_at_indent)
+    return 0 unless list.is_a?(Array) && max_lines > 0
+    push_item = lambda do |raw, ctx, dist|
+      next unless raw.is_a?(String)
+      key = utf8_str(raw).gsub("\r\n", "\n").gsub("\r", "\n")
+      next unless untranslated_lookahead_candidate?(key) && !out_seen[key]
+      out_seen[key] = true
+      out << {{ 'original' => key, 'context' => ctx, 'distance' => dist }}
+    end
+    lines_collected = 0
+    i = start_idx
+    while i >= 0 && i < list.length && lines_collected < max_lines
+      steps[0] += 1
+      break if steps[0] > 600
+      vkey = list_key + ':' + i.to_s
+      break if visited[vkey]
+      visited[vkey] = true
+      cmd = list[i]
+      unless cmd && cmd.respond_to?(:code)
+        i += 1
+        next
+      end
+      code = cmd.code.to_i
+      indent = cmd.respond_to?(:indent) ? cmd.indent.to_i : 0
+      pr = (cmd.respond_to?(:parameters) && cmd.parameters.is_a?(Array)) ? cmd.parameters : []
+      if stop_at_indent >= 0
+        break if indent < stop_at_indent
+        if indent == stop_at_indent && (code == 402 || code == 403 || code == 404 || code == 411 || code == 412)
+          break
+        end
+      end
+      if code == 101
+        msg_lines = []
+        if rgss_cmd_is_xp_text_header?(pr)
+          msg_lines << utf8_str(pr[0]) if pr[0].is_a?(String)
+        elsif pr.length >= 5 && pr[4].is_a?(String) && !pr[4].strip.empty?
+          push_item.call(pr[4], 'speaker', base_dist + lines_collected + 1)
+        end
+        j1 = i + 1
+        while j1 < list.length && list[j1] && list[j1].respond_to?(:code) && list[j1].code.to_i == 401
+          lp = (list[j1].respond_to?(:parameters) && list[j1].parameters.is_a?(Array)) ? list[j1].parameters : []
+          msg_lines << utf8_str(lp[0]) if lp[0].is_a?(String)
+          j1 += 1
+        end
+        unless msg_lines.empty?
+          lines_collected += 1
+          push_item.call(msg_lines.join("\n"), 'Game_Message', base_dist + lines_collected)
+        end
+        i = j1
+        next
+      elsif code == 401
+        orphan = []
+        j2 = i
+        while j2 < list.length && list[j2] && list[j2].respond_to?(:code) && list[j2].code.to_i == 401
+          lp = (list[j2].respond_to?(:parameters) && list[j2].parameters.is_a?(Array)) ? list[j2].parameters : []
+          orphan << utf8_str(lp[0]) if lp[0].is_a?(String)
+          j2 += 1
+        end
+        unless orphan.empty?
+          lines_collected += 1
+          push_item.call(orphan.join("\n"), 'Game_Message', base_dist + lines_collected)
+        end
+        i = j2
+        next
+      elsif code == 105 || code == 405
+        slines = []
+        j3 = (code == 105 ? i + 1 : i)
+        while j3 < list.length && list[j3] && list[j3].respond_to?(:code) && list[j3].code.to_i == 405
+          sp = (list[j3].respond_to?(:parameters) && list[j3].parameters.is_a?(Array)) ? list[j3].parameters : []
+          slines << utf8_str(sp[0]) if sp[0].is_a?(String)
+          j3 += 1
+        end
+        unless slines.empty?
+          lines_collected += 1
+          push_item.call(slines.join("\n"), 'Game_Message', base_dist + lines_collected)
+        end
+        i = (j3 > i ? j3 : i + 1)
+        next
+      elsif code == 102
+        choices = pr[0].is_a?(Array) ? pr[0] : []
+        cdist = base_dist + lines_collected + 1
+        choices.each {{ |ch| push_item.call(ch, 'choice', cdist) if ch.is_a?(String) }}
+        lines_collected += 1 unless choices.empty?
+        if branch_peek > 0 && hops_left > 0
+          branch_starts = []
+          scan = i + 1
+          while scan < list.length
+            sc = list[scan]
+            if sc && sc.respond_to?(:code)
+              sc_ind = sc.respond_to?(:indent) ? sc.indent.to_i : 0
+              break if sc_ind < indent
+              if sc_ind == indent
+                sc_code = sc.code.to_i
+                if sc_code == 402 || sc_code == 403
+                  branch_starts << (scan + 1)
+                elsif sc_code == 404
+                  break
+                end
+              end
+            end
+            scan += 1
+          end
+          branch_starts.each do |bstart|
+            walk_rgss_event_list(list, bstart, list_key, branch_peek, base_dist + lines_collected, 0, hops_left - 1, visited.dup, steps, out, out_seen, indent)
+          end
+        end
+        break
+      elsif code == 111
+        else_idx = -1
+        end_idx = -1
+        scan_if = i + 1
+        while scan_if < list.length
+          sif = list[scan_if]
+          if sif && sif.respond_to?(:code)
+            sif_ind = sif.respond_to?(:indent) ? sif.indent.to_i : 0
+            break if sif_ind < indent
+            if sif_ind == indent
+              sif_code = sif.code.to_i
+              if sif_code == 411 && else_idx == -1
+                else_idx = scan_if
+              elsif sif_code == 412
+                end_idx = scan_if
+                break
+              end
+            end
+          end
+          scan_if += 1
+        end
+        block_end = end_idx >= 0 ? end_idx : list.length
+        unless rgss_list_has_narrative_or_flow?(list, i + 1, block_end)
+          i = (end_idx >= 0 ? end_idx + 1 : i + 1)
+          next
+        end
+        if branch_peek > 0 && hops_left > 0
+          walk_rgss_event_list(list, i + 1, list_key, branch_peek, base_dist + lines_collected, 0, hops_left - 1, visited.dup, steps, out, out_seen, indent)
+          if else_idx >= 0
+            walk_rgss_event_list(list, else_idx + 1, list_key, branch_peek, base_dist + lines_collected, 0, hops_left - 1, visited.dup, steps, out, out_seen, indent)
+          elsif end_idx >= 0
+            walk_rgss_event_list(list, end_idx + 1, list_key, branch_peek, base_dist + lines_collected, 0, hops_left - 1, visited.dup, steps, out, out_seen, stop_at_indent)
+          end
+        end
+        break
+      elsif code == 117
+        ce_id = pr[0].to_i
+        ce = (defined?($data_common_events) && $data_common_events.is_a?(Array)) ? $data_common_events[ce_id] : nil
+        if ce && ce.respond_to?(:list) && ce.list.is_a?(Array) && hops_left > 0
+          lines_collected += walk_rgss_event_list(ce.list, 0, 'ce:' + ce_id.to_s, max_lines - lines_collected, base_dist + lines_collected, branch_peek, hops_left - 1, visited, steps, out, out_seen, -1)
+        end
+        i += 1
+        next
+      elsif code == 119
+        lbl_name = pr[0].is_a?(String) ? pr[0] : ''
+        lbl_target = -1
+        if !lbl_name.empty? && hops_left > 0
+          li = 0
+          while li < list.length
+            lc = list[li]
+            if lc && lc.respond_to?(:code) && lc.code.to_i == 118 && lc.respond_to?(:parameters) && lc.parameters.is_a?(Array) && lc.parameters[0] == lbl_name
+              lbl_target = li
+              break
+            end
+            li += 1
+          end
+        end
+        if lbl_target >= 0
+          hops_left -= 1
+          i = lbl_target + 1
+          next
+        end
+        break
+      elsif code == 115 || code == 201 || code == 353 || code == 354
+        break
+      elsif code == 0 && indent == 0
+        break
+      end
+      i += 1
+    end
+    lines_collected
+  rescue Exception
+    0
+  end
+
+  def self.capture_rgss_lookahead(interp, mode = :after_current)
+    return unless @trans_enabled && @trans_capture && @trans_lookahead_depth > 0 && interp
+    list = interp.instance_variable_get(:@list)
+    idx = interp.instance_variable_get(:@index)
+    return unless list.is_a?(Array) && idx.is_a?(Integer)
+    start_idx = if mode == :at_current
+                  idx
+                elsif mode == :after_current_101
+                  j = idx + 1
+                  while j < list.length && list[j] && list[j].respond_to?(:code) && list[j].code.to_i == 401
+                    j += 1
+                  end
+                  j
+                else
+                  idx + 1
+                end
+    out = []
+    out_seen = {{}}
+    visited = {{}}
+    steps = [0]
+    ev_id = (interp.instance_variable_get(:@event_id).to_i rescue 0)
+    depth_id = (interp.instance_variable_get(:@depth).to_i rescue 0)
+    list_key = 'ev:' + ev_id.to_s + ':' + depth_id.to_s
+    walk_rgss_event_list(list, start_idx, list_key, @trans_lookahead_depth, 0, @trans_lookahead_branch_peek, 8, visited, steps, out, out_seen, -1)
+    @trans_lookahead_queue = out
+    @trans_lookahead_dirty = true
+  rescue Exception
+  end
+
+  def self.maybe_preload_current_map(force = false)
+    return unless @trans_enabled && @trans_capture && @trans_preload_scene
+    return unless defined?($game_map) && $game_map && $game_map.respond_to?(:map_id)
+    mid = $game_map.map_id.to_i
+    return if mid <= 0
+    return if !force && @trans_last_preloaded_map_id == mid
+    @trans_last_preloaded_map_id = mid
+    @trans_recent_shown = []
+    items = []
+    seen = {{}}
+    max_preload = 300
+    push_pre = lambda do |raw, ctx|
+      next if items.length >= max_preload || !raw.is_a?(String)
+      key = utf8_str(raw).gsub("\r\n", "\n").gsub("\r", "\n")
+      next unless untranslated_lookahead_candidate?(key) && !seen[key]
+      seen[key] = true
+      items << {{ 'original' => key, 'context' => ctx }}
+    end
+    if $game_map.respond_to?(:display_name)
+      dn = ($game_map.display_name rescue '')
+      push_pre.call(dn, 'MapCurrent.display_name') if dn.is_a?(String) && !dn.empty?
+    end
+    scan_cmds = lambda do |cmds|
+      next unless cmds.is_a?(Array)
+      ci = 0
+      while ci < cmds.length && items.length < max_preload
+        c = cmds[ci]
+        if c && c.respond_to?(:code)
+          cd = c.code.to_i
+          pr = (c.respond_to?(:parameters) && c.parameters.is_a?(Array)) ? c.parameters : []
+          if cd == 101
+            lines = []
+            if rgss_cmd_is_xp_text_header?(pr)
+              lines << utf8_str(pr[0]) if pr[0].is_a?(String)
+            elsif pr.length >= 5 && pr[4].is_a?(String) && !pr[4].strip.empty?
+              push_pre.call(pr[4], 'speaker')
+            end
+            j1 = ci + 1
+            while j1 < cmds.length && cmds[j1] && cmds[j1].respond_to?(:code) && cmds[j1].code.to_i == 401
+              lp = (cmds[j1].respond_to?(:parameters) && cmds[j1].parameters.is_a?(Array)) ? cmds[j1].parameters : []
+              lines << utf8_str(lp[0]) if lp[0].is_a?(String)
+              j1 += 1
+            end
+            push_pre.call(lines.join("\n"), 'Game_Message') unless lines.empty?
+            ci = j1
+            next
+          elsif cd == 401
+            lines = []
+            while ci < cmds.length && cmds[ci] && cmds[ci].respond_to?(:code) && cmds[ci].code.to_i == 401
+              lp = (cmds[ci].respond_to?(:parameters) && cmds[ci].parameters.is_a?(Array)) ? cmds[ci].parameters : []
+              lines << utf8_str(lp[0]) if lp[0].is_a?(String)
+              ci += 1
+            end
+            push_pre.call(lines.join("\n"), 'Game_Message') unless lines.empty?
+            next
+          elsif cd == 102 && pr[0].is_a?(Array)
+            pr[0].each {{ |ch| push_pre.call(ch, 'choice') if ch.is_a?(String) }}
+          elsif cd == 405
+            slines = []
+            while ci < cmds.length && cmds[ci] && cmds[ci].respond_to?(:code) && cmds[ci].code.to_i == 405
+              sp = (cmds[ci].respond_to?(:parameters) && cmds[ci].parameters.is_a?(Array)) ? cmds[ci].parameters : []
+              slines << utf8_str(sp[0]) if sp[0].is_a?(String)
+              ci += 1
+            end
+            push_pre.call(slines.join("\n"), 'Game_Message') unless slines.empty?
+            next
+          end
+        end
+        ci += 1
+      end
+    end
+    ev_scanned = false
+    if $game_map.respond_to?(:events) && $game_map.events.is_a?(Hash)
+      $game_map.events.each do |_eid, gev|
+        break if items.length >= max_preload
+        next unless gev
+        raw_ev = gev.instance_variable_get(:@event)
+        if raw_ev && raw_ev.respond_to?(:pages) && raw_ev.pages.is_a?(Array)
+          ev_scanned = true
+          raw_ev.pages.each {{ |pg| scan_cmds.call(pg.list) if pg && pg.respond_to?(:list) }}
+        end
+      end
+    end
+    if !ev_scanned && Kernel.respond_to?(:load_data)
+      ['rvdata2', 'rvdata', 'rxdata'].each do |ext_name|
+        m_data = (load_data(sprintf('Data/Map%03d.%s', mid, ext_name)) rescue nil)
+        if m_data && m_data.respond_to?(:events) && m_data.events.is_a?(Hash)
+          m_data.events.each do |_eid, ev|
+            break if items.length >= max_preload
+            if ev && ev.respond_to?(:pages) && ev.pages.is_a?(Array)
+              ev.pages.each {{ |pg| scan_cmds.call(pg.list) if pg && pg.respond_to?(:list) }}
+            end
+          end
+          break
+        end
+      end
+    end
+    @trans_preload_queue = items
+    @trans_preload_reset_pending = true
+  rescue Exception
+  end
+
+  def self.translate_xp_message_text(raw_mt, lookup_only = false)
+    return nil unless raw_mt.is_a?(String) && !raw_mt.empty?
+    norm = utf8_str(raw_mt).gsub("\r\n", "\n").gsub("\r", "\n")
+    return nil if @trans_outputs[norm]
+    trailing_nl = (norm[-1, 1] == "\n")
+    lines = norm.split("\n", -1)
+    lines.pop if trailing_nl
+    c_max = (defined?($game_temp) && $game_temp && $game_temp.respond_to?(:choice_max)) ? $game_temp.choice_max.to_i : 0
+    c_start = (defined?($game_temp) && $game_temp && $game_temp.respond_to?(:choice_start)) ? $game_temp.choice_start.to_i : lines.length
+    c_start = lines.length if c_max <= 0 || c_start > lines.length
+    unless lookup_only
+      @trans_xp_raw_lines = lines.dup
+      @trans_xp_choice_start = c_start
+      @trans_xp_choice_max = c_max
+      @trans_xp_trailing_nl = trailing_nl
+      @trans_msg_lines = (lines[0, c_start] || []).dup
+    end
+    build_xp_translated_text(lines, c_start, c_max, trailing_nl, lookup_only)
+  rescue Exception
+    nil
+  end
+
+  def self.build_xp_translated_text(lines, c_start, c_max, trailing_nl, lookup_only)
+    dlg_lines = lines[0, c_start] || []
+    choice_lines = c_max > 0 ? (lines[c_start, c_max] || []) : []
+    tail_lines = c_max > 0 ? (lines[(c_start + c_max)..-1] || []) : []
+    out_dlg = nil
+    changed = false
+    if c_max == 0 && dlg_lines.length > 1
+      joined = dlg_lines.join("\n")
+      jhit = lookup_only ? lookup_translation_only(joined) : @trans_dict[joined]
+      if jhit && !jhit.empty?
+        @trans_hits += 1 unless lookup_only
+        record_recent_shown(joined, jhit)
+        out_dlg = jhit.split("\n", -1)
+        changed = true
+      elsif !lookup_only
+        # Check if per-line glossary already covers the lines; otherwise capture cohesive joined block
+        per_line_hits = dlg_lines.map {{ |ln| lookup_translation_only(ln) }}
+        if per_line_hits.any? {{ |h| h && !h.empty? }}
+          out_dlg = []
+          li = 0
+          while li < dlg_lines.length
+            if per_line_hits[li] && !per_line_hits[li].empty?
+              changed = true
+              out_dlg << per_line_hits[li]
+            else
+              out_dlg << dlg_lines[li]
+            end
+            li += 1
+          end
+        else
+          tr_joined = translate_str(joined, 'Game_Message')
+          if tr_joined && !tr_joined.empty? && tr_joined != joined
+            out_dlg = tr_joined.split("\n", -1)
+            changed = true
+          else
+            out_dlg = dlg_lines
+          end
+        end
+      end
+    end
+    if out_dlg.nil?
+      out_dlg = dlg_lines.map do |ln|
+        tr = lookup_only ? lookup_translation_only(ln) : translate_str(ln, 'Game_Message')
+        if tr && !tr.empty? && tr != ln
+          changed = true
+          c_max > 0 ? tr.gsub("\n", ' ') : tr
+        else
+          ln
+        end
+      end
+    end
+    out_choices = choice_lines.map do |cln|
+      tr = lookup_only ? lookup_translation_only(cln) : translate_str(cln, 'choice')
+      if tr && !tr.empty? && tr != cln
+        changed = true
+        tr.gsub("\n", ' ')
+      else
+        cln
+      end
+    end
+    return nil unless changed
+    final_mt = (out_dlg + out_choices + tail_lines).join("\n")
+    final_mt += "\n" if trailing_nl
+    @trans_outputs[final_mt] = true
+    final_mt
+  end
+
   def self.reset_msg_tracking
     @trans_msg_lines = []
     @trans_msg_initial_lines = []
     @trans_last_rendered_msg = nil
     @trans_msg_pending_redraw = false
     @trans_last_msg = ''
+    @trans_xp_raw_lines = nil
+    @trans_xp_choice_start = 0
+    @trans_xp_choice_max = 0
+    @trans_xp_trailing_nl = false
   end
 
   def self.lookup_translation_only(raw)
@@ -276,6 +793,15 @@ module OkmRgss
 
   def self.redraw_message_window(w, force_now = false)
     return unless w && w.respond_to?(:contents) && w.contents
+    if !defined?(Game_Message) && defined?($game_temp) && $game_temp && $game_temp.respond_to?(:message_text) && $game_temp.message_text.is_a?(String) && @trans_xp_raw_lines && !@trans_xp_raw_lines.empty?
+      xp_tr = build_xp_translated_text(@trans_xp_raw_lines, @trans_xp_choice_start, @trans_xp_choice_max, @trans_xp_trailing_nl, true)
+      if xp_tr && !xp_tr.empty? && xp_tr != @trans_last_rendered_msg
+        $game_temp.message_text = xp_tr
+        @trans_last_rendered_msg = xp_tr
+        w.refresh rescue nil
+      end
+      return
+    end
     tr_m = resolve_message_translation
     return if tr_m.nil? || tr_m.empty?
     init_m = @trans_msg_initial_lines ? @trans_msg_initial_lines.join("\n") : ''
@@ -292,6 +818,11 @@ module OkmRgss
         end
       end
       if fib && !is_paused && !sub_active
+        @trans_msg_pending_redraw = true
+        return
+      end
+      vx_text = w.instance_variable_get(:@text)
+      if !fib && vx_text.is_a?(String) && !vx_text.empty? && !is_paused
         @trans_msg_pending_redraw = true
         return
       end
@@ -318,7 +849,13 @@ module OkmRgss
           w.draw_face(fn, fi, 0, 0) rescue nil
         end
       end
-      start_x = w.respond_to?(:new_line_x) ? (w.new_line_x.to_i rescue 0) : 0
+      start_x = if w.respond_to?(:new_line_x)
+                  (w.new_line_x.to_i rescue 0)
+                elsif defined?($game_message) && $game_message && $game_message.respond_to?(:face_name) && !$game_message.face_name.to_s.empty?
+                  112
+                else
+                  0
+                end
       if w.respond_to?(:draw_text_ex)
         w.draw_text_ex(start_x, 0, tr_m)
       elsif w.contents.respond_to?(:draw_text)
@@ -571,6 +1108,98 @@ module OkmRgss
         end
         hooked_any = true
       end
+      # RPG Maker XP (RGSS1): Window_Message#refresh reads $game_temp.message_text and draws 1 char at a time
+      if !defined?(Game_Message) && Window_Message.method_defined?(:refresh) && !Window_Message.method_defined?(:okm_orig_xp_wm_refresh)
+        Window_Message.class_eval do
+          alias_method :okm_orig_xp_wm_refresh, :refresh
+          def refresh
+            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && defined?($game_temp) && $game_temp && $game_temp.respond_to?(:message_text) && $game_temp.message_text.is_a?(String)
+              OkmRgss.instance_variable_set(:@in_trans, true)
+              begin
+                tr_xp = OkmRgss.translate_xp_message_text($game_temp.message_text, false)
+                if tr_xp && !tr_xp.empty?
+                  $game_temp.message_text = tr_xp
+                  OkmRgss.instance_variable_set(:@trans_last_rendered_msg, tr_xp)
+                end
+              ensure
+                OkmRgss.instance_variable_set(:@in_trans, false)
+              end
+            end
+            okm_orig_xp_wm_refresh
+          end
+        end
+        hooked_any = true
+      end
+      # RPG Maker VX (RGSS2): Game_Message lacks #add; Window_Message#start_message reads $game_message.texts & choices
+      if defined?(Game_Message) && !Game_Message.method_defined?(:add) && Window_Message.method_defined?(:start_message) && !Window_Message.method_defined?(:okm_orig_vx_start_message)
+        Window_Message.class_eval do
+          alias_method :okm_orig_vx_start_message, :start_message
+          def start_message
+            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && defined?($game_message) && $game_message
+              OkmRgss.reset_msg_tracking
+              OkmRgss.instance_variable_set(:@in_trans, true)
+              begin
+                if $game_message.respond_to?(:texts) && $game_message.texts.is_a?(Array) && !$game_message.texts.empty?
+                  raw_lines = $game_message.texts.map {{ |t| OkmRgss.utf8_str(t) }}
+                  OkmRgss.instance_variable_set(:@trans_msg_lines, raw_lines)
+                  OkmRgss.instance_variable_set(:@trans_last_msg, raw_lines[-1] || '')
+                  joined = raw_lines.map {{ |l| l.gsub("\r\n", "\n").gsub("\r", "\n") }}.join("\n")
+                  jhit = OkmRgss.instance_variable_get(:@trans_dict)[joined]
+                  if raw_lines.length > 1 && jhit && !jhit.empty?
+                    OkmRgss.instance_variable_set(:@trans_hits, OkmRgss.instance_variable_get(:@trans_hits) + 1)
+                    OkmRgss.record_recent_shown(joined, jhit)
+                    split_tr = jhit.split("\n", -1)
+                    split_tr.each {{ |sl| OkmRgss.instance_variable_get(:@trans_outputs)[sl] = true }}
+                    $game_message.texts.replace(split_tr)
+                  elsif raw_lines.length > 1 && !raw_lines.any? {{ |ln| OkmRgss.lookup_translation_only(ln) }}
+                    tr_j = OkmRgss.translate_str(joined, 'Game_Message')
+                    if tr_j && !tr_j.empty? && tr_j != joined
+                      split_tr = tr_j.split("\n", -1)
+                      split_tr.each {{ |sl| OkmRgss.instance_variable_get(:@trans_outputs)[sl] = true }}
+                      $game_message.texts.replace(split_tr)
+                    end
+                  else
+                    $game_message.texts.replace(raw_lines.map {{ |ln| OkmRgss.translate_str(ln, 'Game_Message') }})
+                  end
+                  OkmRgss.instance_variable_set(:@trans_msg_initial_lines, $game_message.texts.map {{ |t| OkmRgss.utf8_str(t) }})
+                end
+                if $game_message.respond_to?(:choices) && $game_message.choices.is_a?(Array) && !$game_message.choices.empty?
+                  $game_message.choices.replace($game_message.choices.map {{ |ch| OkmRgss.translate_str(ch, 'choice') }})
+                end
+              ensure
+                OkmRgss.instance_variable_set(:@in_trans, false)
+              end
+            end
+            okm_orig_vx_start_message
+          end
+        end
+        hooked_any = true
+      end
+      if defined?(Game_Message) && !Game_Message.method_defined?(:add) && Window_Message.method_defined?(:convert_special_characters) && !Window_Message.method_defined?(:okm_orig_vx_convert_special)
+        Window_Message.class_eval do
+          alias_method :okm_orig_vx_convert_special, :convert_special_characters
+          def convert_special_characters
+            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans)
+              txt_iv = self.instance_variable_get(:@text)
+              if txt_iv.is_a?(String) && !txt_iv.empty?
+                norm_iv = OkmRgss.utf8_str(txt_iv).gsub("\r\n", "\n").gsub("\r", "\n")
+                outputs = OkmRgss.instance_variable_get(:@trans_outputs)
+                unless outputs && outputs[norm_iv]
+                  OkmRgss.instance_variable_set(:@in_trans, true)
+                  begin
+                    tr_iv = OkmRgss.lookup_translation_only(norm_iv)
+                    self.instance_variable_set(:@text, tr_iv) if tr_iv && !tr_iv.empty?
+                  ensure
+                    OkmRgss.instance_variable_set(:@in_trans, false)
+                  end
+                end
+              end
+            end
+            okm_orig_vx_convert_special
+          end
+        end
+        hooked_any = true
+      end
     end
     if defined?(Game_Message)
       if Game_Message.method_defined?(:clear) && !Game_Message.method_defined?(:okm_orig_gm_clear)
@@ -607,6 +1236,67 @@ module OkmRgss
         end
         hooked_any = true
       end
+      if Game_Message.method_defined?(:all_text) && !Game_Message.method_defined?(:okm_orig_all_text)
+        Game_Message.class_eval do
+          alias_method :okm_orig_all_text, :all_text
+          def all_text
+            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans)
+              raw_lines = OkmRgss.instance_variable_get(:@trans_msg_lines)
+              if raw_lines.is_a?(Array) && raw_lines.length > 1
+                joined = raw_lines.map {{ |l| OkmRgss.utf8_str(l).gsub("\r\n", "\n").gsub("\r", "\n") }}.join("\n")
+                full_hit = OkmRgss.instance_variable_get(:@trans_dict)[joined]
+                if full_hit && !full_hit.empty?
+                  OkmRgss.record_recent_shown(joined, full_hit)
+                  return full_hit
+                end
+              end
+            end
+            okm_orig_all_text
+          end
+        end
+        hooked_any = true
+      end
+    end
+    # Interpreter lookahead hooks for VX / VXAce / mkxp-z (Game_Interpreter) and XP (Interpreter)
+    interp_cls = if defined?(Game_Interpreter)
+                   Game_Interpreter
+                 elsif defined?(Interpreter)
+                   Interpreter
+                 else
+                   nil
+                 end
+    if interp_cls
+      if interp_cls.method_defined?(:command_101) && !interp_cls.method_defined?(:okm_orig_cmd_101)
+        interp_cls.class_eval do
+          alias_method :okm_orig_cmd_101, :command_101
+          def command_101(*args)
+            OkmRgss.capture_rgss_lookahead(self, :after_current_101)
+            okm_orig_cmd_101(*args)
+          end
+        end
+        hooked_any = true
+      end
+      if interp_cls.method_defined?(:command_102) && !interp_cls.method_defined?(:okm_orig_cmd_102)
+        interp_cls.class_eval do
+          alias_method :okm_orig_cmd_102, :command_102
+          def command_102(*args)
+            OkmRgss.capture_rgss_lookahead(self, :at_current)
+            okm_orig_cmd_102(*args)
+          end
+        end
+        hooked_any = true
+      end
+    end
+    if defined?(Game_Map) && Game_Map.method_defined?(:setup) && !Game_Map.method_defined?(:okm_orig_gm_setup)
+      Game_Map.class_eval do
+        alias_method :okm_orig_gm_setup, :setup
+        def setup(*args)
+          res = okm_orig_gm_setup(*args)
+          OkmRgss.maybe_preload_current_map(false)
+          res
+        end
+      end
+      hooked_any = true
     end
     @trans_hooked = true if hooked_any
   rescue Exception
@@ -1565,13 +2255,19 @@ module OkmRgss
         mc = p['maxCaptured'].to_i
         @trans_max_captured = mc > 100 ? mc : 2000
       end
+      apply_lookahead_config(p)
       apply_cjk_font(@trans_enabled)
       install_translation_hooks if @trans_enabled
+      maybe_preload_current_map(false) if @trans_enabled
       sync_window_title
       refresh_open_windows if @trans_enabled
       return to_json({{
         'enabled' => @trans_enabled,
         'captureUntranslated' => @trans_capture,
+        'lookaheadPreset' => @trans_lookahead_preset,
+        'lookaheadDepth' => @trans_lookahead_depth,
+        'lookaheadBranchPeek' => @trans_lookahead_branch_peek,
+        'preloadScene' => @trans_preload_scene,
         'dictSize' => @trans_dict.length,
         'hitCount' => @trans_hits,
         'missCount' => @trans_misses,
@@ -1654,18 +2350,41 @@ module OkmRgss
       if @trans_enabled
         install_translation_hooks
         sync_window_title
+        maybe_preload_current_map(false) if @trans_capture && @trans_preload_scene
       end
       lim = p['limit'] ? p['limit'].to_i : 100
       lim = 1 if lim < 1
       lim = 500 if lim > 500
       batch = @trans_captured.slice!(0, lim) || []
       batch.each {{ |it| @trans_captured_set.delete(it['original']) }}
+      la_items = []
+      la_replace = false
+      if @trans_lookahead_dirty
+        la_items = @trans_lookahead_queue
+        @trans_lookahead_queue = []
+        @trans_lookahead_dirty = false
+        la_replace = true
+      end
+      pre_batch = []
+      pre_reset = false
+      if @trans_preload_reset_pending
+        pre_reset = true
+        @trans_preload_reset_pending = false
+      end
+      unless @trans_preload_queue.empty?
+        pre_batch = @trans_preload_queue.slice!(0, 100) || []
+      end
       return to_json({{
         'items' => batch,
         'remaining' => @trans_captured.length,
         'hitCount' => @trans_hits,
         'missCount' => @trans_misses,
-        'dictSize' => @trans_dict.length
+        'dictSize' => @trans_dict.length,
+        'lookaheadItems' => la_items,
+        'lookaheadReplace' => la_replace,
+        'preloadItems' => pre_batch,
+        'preloadReset' => pre_reset,
+        'recentContext' => @trans_recent_shown.dup
       }})
     when 'translation.extractRuntime'
       ext_items = []
@@ -1843,4 +2562,51 @@ if defined?(Graphics) && !Graphics.respond_to?(:okm_orig_update)
 end
 "#
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstrap_script_covers_xp_vx_vxace_and_mkxpz_lookahead_and_dialogue_hooks() {
+        for variant in [
+            RgssVariant::Xp,
+            RgssVariant::Vx,
+            RgssVariant::VxAce,
+            RgssVariant::MkxpZ,
+        ] {
+            let script = build_bootstrap_script(variant, r"C:\okm\okm_hook_rgss.dll");
+            assert!(script.contains("def self.walk_rgss_event_list"));
+            assert!(script.contains("def self.capture_rgss_lookahead"));
+            assert!(script.contains("def self.maybe_preload_current_map"));
+            assert!(script.contains("def self.translate_xp_message_text"));
+            assert!(script.contains("okm_orig_xp_wm_refresh"));
+            assert!(script.contains("okm_orig_vx_start_message"));
+            assert!(script.contains("okm_orig_vx_convert_special"));
+            assert!(script.contains("okm_orig_all_text"));
+            assert!(script.contains("okm_orig_cmd_101"));
+            assert!(script.contains("okm_orig_cmd_102"));
+            assert!(script.contains("okm_orig_gm_setup"));
+            assert!(script.contains("'lookaheadItems' => la_items"));
+            assert!(script.contains("'preloadItems' => pre_batch"));
+            assert!(script.contains("'recentContext' => @trans_recent_shown.dup"));
+            assert!(!script.contains(".to_h"), "Ruby 1.8 compatibility forbids Hash#to_h");
+            assert!(
+                !script.contains(".each_with_index.map"),
+                "Ruby 1.8.1 (RGSS1/2) forbids blockless each_with_index enumerator chaining"
+            );
+            assert!(
+                !script.contains("{{"),
+                "Unescaped Rust format brace leaked into Ruby script"
+            );
+        }
+        let xp_script = build_bootstrap_script(RgssVariant::Xp, "");
+        assert!(xp_script.contains("@is_rgss_xp = true"));
+        let vx_script = build_bootstrap_script(RgssVariant::Vx, "");
+        assert!(vx_script.contains("@is_rgss_vx = true"));
+        let ace_script = build_bootstrap_script(RgssVariant::VxAce, "");
+        assert!(ace_script.contains("@is_rgss_xp = false"));
+        assert!(ace_script.contains("@is_rgss_vx = false"));
+    }
 }

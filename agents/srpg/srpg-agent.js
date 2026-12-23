@@ -24,7 +24,19 @@
     hookScanCount: 0,
     origWindowTitle: "",
     inHook: false,
-    staged: null
+    staged: null,
+    lookaheadPreset: "balanced",
+    lookaheadDepth: 12,
+    lookaheadBranchPeek: 2,
+    preloadScene: false,
+    lookaheadQueue: [],
+    lookaheadDirty: false,
+    preloadQueue: [],
+    preloadResetPending: false,
+    lastPreloadedSceneKey: "",
+    lastCmdList: null,
+    lastCmdIdx: -1,
+    recentShown: []
   };
 
   function isSingleJunkChar(trimmed) {
@@ -99,11 +111,13 @@
     var direct = transState.dict[norm];
     if (typeof direct === "string" && direct !== "") {
       transState.hitCount++;
+      if (ctx === "srpg.message") recordRecentShown(norm, direct);
       return direct;
     }
     var tplHit = tryNumTemplate(norm);
     if (tplHit !== null) {
       transState.hitCount++;
+      if (ctx === "srpg.message") recordRecentShown(norm, tplHit);
       return tplHit;
     }
     if (noCapture) return raw;
@@ -113,6 +127,388 @@
       transState.captured.push({ original: norm, context: ctx || "srpg" });
     }
     return raw;
+  }
+
+  function recordRecentShown(orig, translated) {
+    if (typeof orig !== "string" || typeof translated !== "string") return;
+    var ot = orig.replace(/^\s+|\s+$/g, "");
+    var tt = translated.replace(/^\s+|\s+$/g, "");
+    if (!ot || !tt || ot === tt) return;
+    if (transState.recentShown.length > 0 && transState.recentShown[transState.recentShown.length - 1].original === orig) {
+      transState.recentShown[transState.recentShown.length - 1].translated = translated;
+      return;
+    }
+    transState.recentShown.push({ original: orig, translated: translated });
+    if (transState.recentShown.length > 3) transState.recentShown.shift();
+  }
+
+  function isUntranslatedSrpgCandidate(raw) {
+    if (typeof raw !== "string") return false;
+    var norm = normalizeLines(raw);
+    var trimmed = norm.replace(/^\s+|\s+$/g, "");
+    if (!trimmed || /^\d+$/.test(trimmed) || isSingleJunkChar(trimmed)) return false;
+    if (transState.outputs[norm]) return false;
+    if (typeof transState.dict[norm] === "string" && transState.dict[norm] !== "") return false;
+    if (tryNumTemplate(norm) !== null) return false;
+    return true;
+  }
+
+  function applyLookaheadConfig(params) {
+    if (typeof params.lookaheadPreset === "string") {
+      var p = params.lookaheadPreset;
+      if (p === "off" || p === "light" || p === "balanced" || p === "aggressive") {
+        transState.lookaheadPreset = p;
+        transState.lookaheadDepth = p === "off" ? 0 : (p === "light" ? 5 : (p === "aggressive" ? 25 : 12));
+        transState.lookaheadBranchPeek = p === "balanced" ? 2 : (p === "aggressive" ? 3 : 0);
+      }
+    }
+    if (params.lookaheadDepth !== undefined) {
+      var d = Number(params.lookaheadDepth);
+      transState.lookaheadDepth = (isNaN(d) || d < 0) ? 0 : (d > 50 ? 50 : d);
+    }
+    if (params.lookaheadBranchPeek !== undefined) {
+      var bp = Number(params.lookaheadBranchPeek);
+      transState.lookaheadBranchPeek = (isNaN(bp) || bp < 0) ? 0 : (bp > 10 ? 10 : bp);
+    }
+    var prevPreload = transState.preloadScene;
+    if (params.preloadScene !== undefined) {
+      transState.preloadScene = Boolean(params.preloadScene);
+    }
+    if (!transState.enabled || !transState.captureUntranslated || transState.lookaheadDepth <= 0) {
+      if (transState.lookaheadQueue.length > 0) {
+        transState.lookaheadQueue = [];
+        transState.lookaheadDirty = true;
+      }
+    }
+    if (!transState.enabled || !transState.captureUntranslated || !transState.preloadScene) {
+      if (transState.preloadQueue.length > 0) {
+        transState.preloadQueue = [];
+        transState.preloadResetPending = true;
+      }
+      transState.lastPreloadedSceneKey = "";
+    } else if (!prevPreload && transState.preloadScene) {
+      maybePreloadCurrentScene(true);
+    }
+  }
+
+  function getCurrentSceneContainer() {
+    if (!isSessionActive()) return null;
+    var s = getCurrentSession();
+    if (!s) return null;
+    try {
+      if (canCall(s, "getCurrentMapInfo")) {
+        var mi = s.getCurrentMapInfo();
+        if (mi) return mi;
+      }
+    } catch (e1) {}
+    try {
+      if (canCall(s, "getCurrentRestArea")) {
+        var ra = s.getCurrentRestArea();
+        if (ra) return ra;
+      }
+    } catch (e2) {}
+    return null;
+  }
+
+  function extractSrpgCmdInfo(cmd) {
+    var info = { texts: [], isBranch: false, hasDialogue: false };
+    if (!cmd) return info;
+    try {
+      if (canCall(cmd, "getUnit")) {
+        var u = cmd.getUnit();
+        if (u && canCall(u, "getName")) {
+          var uname = normalizeLines(String(u.getName()));
+          if (uname.replace(/^\s+|\s+$/g, "")) {
+            info.texts.push({ text: uname, ctx: "srpg.speaker", isLine: false });
+          }
+        }
+      }
+    } catch (eU) {}
+    try {
+      if (canCall(cmd, "getText")) {
+        var t = normalizeLines(String(cmd.getText()));
+        if (t.replace(/^\s+|\s+$/g, "")) {
+          info.texts.push({ text: t, ctx: "srpg.message", isLine: true });
+          info.hasDialogue = true;
+        }
+      }
+    } catch (eT) {}
+    try {
+      if (canCall(cmd, "getMessage")) {
+        var m = normalizeLines(String(cmd.getMessage()));
+        if (m.replace(/^\s+|\s+$/g, "")) {
+          info.texts.push({ text: m, ctx: "srpg.message", isLine: true });
+          info.hasDialogue = true;
+        }
+      }
+    } catch (eM) {}
+    try {
+      if (canCall(cmd, "getTitle")) {
+        var ti = normalizeLines(String(cmd.getTitle()));
+        if (ti.replace(/^\s+|\s+$/g, "")) {
+          info.texts.push({ text: ti, ctx: "srpg.title", isLine: true });
+          info.hasDialogue = true;
+        }
+      }
+    } catch (eTi) {}
+    try {
+      if (canCall(cmd, "getChoiceCount") && canCall(cmd, "getChoiceText")) {
+        var cCnt = Number(cmd.getChoiceCount()) || 0;
+        if (cCnt > 0) {
+          info.isBranch = true;
+          for (var ci = 0; ci < cCnt && ci < 20; ci++) {
+            var ct = normalizeLines(String(cmd.getChoiceText(ci)));
+            if (ct.replace(/^\s+|\s+$/g, "")) {
+              info.texts.push({ text: ct, ctx: "srpg.choice", isLine: false });
+            }
+          }
+        }
+      }
+    } catch (eCh) {}
+    try {
+      if (!info.isBranch && canCall(cmd, "getEventCommandType") && typeof globalScope.EventCommandType !== "undefined" && globalScope.EventCommandType) {
+        var ctype = cmd.getEventCommandType();
+        if (typeof globalScope.EventCommandType.CHOICESHOW !== "undefined" && ctype === globalScope.EventCommandType.CHOICESHOW) {
+          info.isBranch = true;
+        }
+      }
+    } catch (eCt) {}
+    return info;
+  }
+
+  function cmdMatchesRaw(cmd, normRaw) {
+    if (!cmd) return false;
+    try {
+      if (canCall(cmd, "getText") && normalizeLines(String(cmd.getText())) === normRaw) return true;
+    } catch (e1) {}
+    try {
+      if (canCall(cmd, "getMessage") && normalizeLines(String(cmd.getMessage())) === normRaw) return true;
+    } catch (e2) {}
+    return false;
+  }
+
+  function findSrpgCommandCursor(normRaw) {
+    // Fast path: check cached command list right after last matched index
+    if (transState.lastCmdList && canCall(transState.lastCmdList, "getCount")) {
+      try {
+        var cachedCnt = Number(transState.lastCmdList.getCount()) || 0;
+        var fastStart = transState.lastCmdIdx >= 0 ? transState.lastCmdIdx : 0;
+        var fastEnd = fastStart + 12 < cachedCnt ? fastStart + 12 : cachedCnt;
+        for (var fi = fastStart; fi < fastEnd; fi++) {
+          if (cmdMatchesRaw(transState.lastCmdList.getData(fi), normRaw)) {
+            transState.lastCmdIdx = fi;
+            return { cmdList: transState.lastCmdList, idx: fi };
+          }
+        }
+      } catch (eF) {}
+    }
+
+    var container = getCurrentSceneContainer();
+    var evGetters = [
+      "getOpeningEventList", "getAutoEventList", "getTalkEventList",
+      "getPlaceEventList", "getCommunicationEventList", "getEndingEventList"
+    ];
+    if (container) {
+      for (var gi = 0; gi < evGetters.length; gi++) {
+        var gName = evGetters[gi];
+        if (!canCall(container, gName)) continue;
+        try {
+          var evList = container[gName]();
+          if (!evList || !canCall(evList, "getCount")) continue;
+          var evCnt = Number(evList.getCount()) || 0;
+          for (var ei = 0; ei < evCnt; ei++) {
+            var ev = evList.getData(ei);
+            if (!ev || !canCall(ev, "getEventCommandList")) continue;
+            var cl = ev.getEventCommandList();
+            if (!cl || !canCall(cl, "getCount")) continue;
+            var clCnt = Number(cl.getCount()) || 0;
+            for (var ci = 0; ci < clCnt; ci++) {
+              if (cmdMatchesRaw(cl.getData(ci), normRaw)) {
+                transState.lastCmdList = cl;
+                transState.lastCmdIdx = ci;
+                return { cmdList: cl, idx: ci };
+              }
+            }
+          }
+        } catch (eEv) {}
+      }
+    }
+
+    // Fallback: recollection events (gallery/recollection scene)
+    var r = getRoot();
+    if (r && canCall(r, "getBaseData")) {
+      try {
+        var bd = r.getBaseData();
+        if (bd && canCall(bd, "getRecollectionEventList")) {
+          var recList = bd.getRecollectionEventList();
+          if (recList && canCall(recList, "getCount")) {
+            var rCnt = Number(recList.getCount()) || 0;
+            for (var ri = 0; ri < rCnt; ri++) {
+              var rev = recList.getData(ri);
+              if (!rev || !canCall(rev, "getEventCommandList")) continue;
+              var rcl = rev.getEventCommandList();
+              if (!rcl || !canCall(rcl, "getCount")) continue;
+              var rclCnt = Number(rcl.getCount()) || 0;
+              for (var rci = 0; rci < rclCnt; rci++) {
+                if (cmdMatchesRaw(rcl.getData(rci), normRaw)) {
+                  transState.lastCmdList = rcl;
+                  transState.lastCmdIdx = rci;
+                  return { cmdList: rcl, idx: rci };
+                }
+              }
+            }
+          }
+        }
+      } catch (eRec) {}
+    }
+    return null;
+  }
+
+  function captureSrpgLookahead(rawMessage) {
+    try {
+      if (!transState.enabled || !transState.captureUntranslated || transState.lookaheadDepth <= 0) return;
+      if (typeof rawMessage !== "string") return;
+      var normRaw = normalizeLines(rawMessage);
+      if (!normRaw.replace(/^\s+|\s+$/g, "")) return;
+      var cursor = findSrpgCommandCursor(normRaw);
+      if (!cursor || !cursor.cmdList) return;
+      var cl = cursor.cmdList;
+      var total = Number(cl.getCount()) || 0;
+      var out = [];
+      var seen = {};
+      var linesCollected = 0;
+      var maxLines = transState.lookaheadDepth;
+      var branchPeek = transState.lookaheadBranchPeek;
+      var inBranchPeek = false;
+      var peekRemaining = 0;
+
+      function pushLa(text, ctx, dist) {
+        if (!isUntranslatedSrpgCandidate(text) || seen[text]) return;
+        seen[text] = true;
+        out.push({ original: text, context: ctx, distance: dist });
+      }
+
+      for (var i = cursor.idx + 1; i < total && linesCollected < maxLines; i++) {
+        var cmd = cl.getData(i);
+        if (!cmd) continue;
+        var info = extractSrpgCmdInfo(cmd);
+        if (info.isBranch) {
+          var chDist = linesCollected + 1;
+          for (var ti = 0; ti < info.texts.length; ti++) {
+            pushLa(info.texts[ti].text, info.texts[ti].ctx, chDist);
+          }
+          linesCollected++;
+          if (branchPeek <= 0) {
+            break;
+          }
+          if (!inBranchPeek) {
+            inBranchPeek = true;
+            peekRemaining = branchPeek;
+          }
+          continue;
+        }
+        var cmdLineAdded = false;
+        for (var k = 0; k < info.texts.length; k++) {
+          var item = info.texts[k];
+          if (item.isLine && !cmdLineAdded) {
+            linesCollected++;
+            cmdLineAdded = true;
+            if (inBranchPeek) peekRemaining--;
+          }
+          pushLa(item.text, item.ctx, linesCollected > 0 ? linesCollected : 1);
+        }
+        if (inBranchPeek && peekRemaining <= 0) {
+          break;
+        }
+      }
+      transState.lookaheadQueue = out;
+      transState.lookaheadDirty = true;
+    } catch (e) {}
+  }
+
+  function maybePreloadCurrentScene(force) {
+    try {
+      if (!transState.enabled || !transState.captureUntranslated || !transState.preloadScene) return;
+      var container = getCurrentSceneContainer();
+      if (!container) return;
+      var sceneId = getBaseScene();
+      var cid = canCall(container, "getId") ? String(container.getId()) : "";
+      var cname = canCall(container, "getName") ? normalizeLines(String(container.getName())) : "";
+      var sceneKey = String(sceneId) + ":" + cid + ":" + cname;
+      if (!force && sceneKey === transState.lastPreloadedSceneKey) return;
+      transState.lastPreloadedSceneKey = sceneKey;
+      transState.lastCmdList = null;
+      transState.lastCmdIdx = -1;
+      transState.recentShown = [];
+
+      var items = [];
+      var seen = {};
+      var MAX_PRELOAD = 300;
+      function pushPre(raw, ctx) {
+        if (items.length >= MAX_PRELOAD || typeof raw !== "string") return;
+        var norm = normalizeLines(raw);
+        if (!isUntranslatedSrpgCandidate(norm) || seen[norm]) return;
+        seen[norm] = true;
+        items.push({ original: norm, context: ctx });
+      }
+
+      if (cname) pushPre(cname, "srpg.scene.name");
+      if (canCall(container, "getDescription")) {
+        try { pushPre(String(container.getDescription()), "srpg.scene.desc"); } catch (eD) {}
+      }
+
+      var evGetters = [
+        "getOpeningEventList", "getAutoEventList", "getTalkEventList",
+        "getPlaceEventList", "getCommunicationEventList", "getEndingEventList"
+      ];
+      for (var gi = 0; gi < evGetters.length && items.length < MAX_PRELOAD; gi++) {
+        var gName = evGetters[gi];
+        if (!canCall(container, gName)) continue;
+        try {
+          var evList = container[gName]();
+          if (!evList || !canCall(evList, "getCount")) continue;
+          var evCnt = Number(evList.getCount()) || 0;
+          for (var ei = 0; ei < evCnt && items.length < MAX_PRELOAD; ei++) {
+            var ev = evList.getData(ei);
+            if (!ev) continue;
+            if (canCall(ev, "getName")) pushPre(String(ev.getName()), "srpg.event.name");
+            if (canCall(ev, "getDescription")) pushPre(String(ev.getDescription()), "srpg.event.desc");
+            if (canCall(ev, "getEventCommandList")) {
+              var cl = ev.getEventCommandList();
+              if (cl && canCall(cl, "getCount")) {
+                var clCnt = Number(cl.getCount()) || 0;
+                for (var ci = 0; ci < clCnt && items.length < MAX_PRELOAD; ci++) {
+                  var info = extractSrpgCmdInfo(cl.getData(ci));
+                  for (var ti = 0; ti < info.texts.length && items.length < MAX_PRELOAD; ti++) {
+                    pushPre(info.texts[ti].text, info.texts[ti].ctx);
+                  }
+                }
+              }
+            }
+          }
+        } catch (eSub) {}
+      }
+
+      var unitGetters = ["getEnemyList", "getAllyList"];
+      for (var ui = 0; ui < unitGetters.length && items.length < MAX_PRELOAD; ui++) {
+        var ug = unitGetters[ui];
+        if (!canCall(container, ug)) continue;
+        try {
+          var uList = container[ug]();
+          if (!uList || !canCall(uList, "getCount")) continue;
+          var uCnt = Number(uList.getCount()) || 0;
+          for (var uj = 0; uj < uCnt && items.length < MAX_PRELOAD; uj++) {
+            var uo = uList.getData(uj);
+            if (!uo) continue;
+            if (canCall(uo, "getName")) pushPre(String(uo.getName()), "srpg.unit.name");
+            if (canCall(uo, "getDescription")) pushPre(String(uo.getDescription()), "srpg.unit.desc");
+          }
+        } catch (eU) {}
+      }
+
+      transState.preloadQueue = items;
+      transState.preloadResetPending = true;
+    } catch (e) {}
   }
 
   function wrapObjMethod(obj, methodName, argIdx, ctxName, noCapture, label) {
@@ -141,9 +537,11 @@
       var wrappedMsg = function () {
         var args = [];
         for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
-        if (transState.enabled && !transState.inHook && args.length > 0 && typeof args[0] === "string") {
+        var rawBefore = args.length > 0 && typeof args[0] === "string" ? args[0] : null;
+        if (transState.enabled && !transState.inHook && rawBefore !== null) {
           transState.inHook = true;
           try { args[0] = translateStr(args[0], "srpg.message", false); } finally { transState.inHook = false; }
+          captureSrpgLookahead(rawBefore);
         }
         return origMsg.apply(this, args);
       };
@@ -700,13 +1098,21 @@
         if (params.enabled !== undefined) transState.enabled = Boolean(params.enabled);
         if (params.captureUntranslated !== undefined) transState.captureUntranslated = Boolean(params.captureUntranslated);
         if (params.maxCaptured !== undefined) transState.maxCaptured = Math.max(100, Number(params.maxCaptured) || 2000);
-        if (transState.enabled) installTranslationHooks();
+        applyLookaheadConfig(params);
+        if (transState.enabled) {
+          installTranslationHooks();
+          maybePreloadCurrentScene(false);
+        }
         syncWindowTitle();
         var dCount = 0;
         for (var dk in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dk)) dCount++; }
         res = {
           enabled: transState.enabled,
           captureUntranslated: transState.captureUntranslated,
+          lookaheadPreset: transState.lookaheadPreset,
+          lookaheadDepth: transState.lookaheadDepth,
+          lookaheadBranchPeek: transState.lookaheadBranchPeek,
+          preloadScene: transState.preloadScene,
           dictSize: dCount,
           hitCount: transState.hitCount,
           missCount: transState.missCount,
@@ -802,11 +1208,35 @@
           if (!transState.hooksInstalled || (transState.hookScanCount < 10 && transState.hookScanCount % 5 === 0)) {
             installTranslationHooks();
           }
+          if (transState.captureUntranslated && transState.preloadScene) {
+            maybePreloadCurrentScene(false);
+          }
         }
         var lim = Math.max(1, Math.min(500, Number(params.limit || 100)));
         var batch = transState.captured.splice(0, lim);
         for (var ci = 0; ci < batch.length; ci++) {
           delete transState.capturedSet[batch[ci].original];
+        }
+        var laItems = [];
+        var laReplace = false;
+        if (transState.lookaheadDirty) {
+          laItems = transState.lookaheadQueue;
+          transState.lookaheadQueue = [];
+          transState.lookaheadDirty = false;
+          laReplace = true;
+        }
+        var preBatch = [];
+        var preReset = false;
+        if (transState.preloadResetPending) {
+          preReset = true;
+          transState.preloadResetPending = false;
+        }
+        if (transState.preloadQueue.length > 0) {
+          preBatch = transState.preloadQueue.splice(0, 100);
+        }
+        var recentCopy = [];
+        for (var rci = 0; rci < transState.recentShown.length; rci++) {
+          recentCopy.push(transState.recentShown[rci]);
         }
         var dSize2 = 0;
         for (var dk3 in transState.dict) { if (Object.prototype.hasOwnProperty.call(transState.dict, dk3)) dSize2++; }
@@ -815,7 +1245,12 @@
           remaining: transState.captured.length,
           hitCount: transState.hitCount,
           missCount: transState.missCount,
-          dictSize: dSize2
+          dictSize: dSize2,
+          lookaheadItems: laItems,
+          lookaheadReplace: laReplace,
+          preloadItems: preBatch,
+          preloadReset: preReset,
+          recentContext: recentCopy
         };
       } else if (method === "translation.extractRuntime") {
         var extItems = [];

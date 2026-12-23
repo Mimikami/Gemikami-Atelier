@@ -178,6 +178,24 @@ async function runTest() {
       return { Text: MockText };
     })(),
     Game_Message: { prototype: { clear: () => {}, add: (t) => t, setChoices: (c) => c, setSpeakerName: (s) => s } },
+    Game_Interpreter: {
+      prototype: {
+        command101() {
+          while (this._list && this._list[this._index + 1] && this._list[this._index + 1].code === 401) {
+            this._index++;
+          }
+          return true;
+        },
+        command102() {
+          return true;
+        },
+      },
+    },
+    Game_Map: {
+      prototype: {
+        setup() {},
+      },
+    },
   };
   sandbox.window = sandbox;
   sandbox.globalThis = sandbox;
@@ -586,7 +604,175 @@ async function runTest() {
       assert.equal(stc2.result.committed, true);
       assert.equal(stc2.result.dictSize, 2);
 
-      console.log("mvmz-agent E2E test passed (43/43 RPCs + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
+      // Rolling lookahead: presets, static jump/common-event, cycle guard, choice/if branch peek, map preload & recentContext
+      await rpc(42, "translation.setEntries", {
+        entries: { "既訳メッセージ": "已译消息" },
+        replace: true,
+      });
+      sandbox.$dataCommonEvents = [
+        null,
+        {
+          id: 1,
+          name: "CE1",
+          list: [
+            { code: 101, indent: 0, parameters: ["", 0, 0, 2, "共通話者"] },
+            { code: 401, indent: 0, parameters: ["共通イベント1行目"] },
+            { code: 0, indent: 0, parameters: [] },
+          ],
+        },
+      ];
+      const lookaheadList = [
+        { code: 101, indent: 0, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 0, parameters: ["既訳メッセージ"] },
+        { code: 111, indent: 0, parameters: [0, 1, 0] }, // pure switch check (no dialogue -> skip over!)
+        { code: 121, indent: 1, parameters: [1, 1, 0] },
+        { code: 412, indent: 0, parameters: [] },
+        { code: 117, indent: 0, parameters: [1] }, // static common event
+        { code: 119, indent: 0, parameters: ["JUMP_HERE"] }, // static label jump
+        { code: 101, indent: 0, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 0, parameters: ["スキップされるべき行"] },
+        { code: 118, indent: 0, parameters: ["JUMP_HERE"] },
+        { code: 101, indent: 0, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 0, parameters: ["ジャンプ先行A"] },
+        { code: 102, indent: 0, parameters: [["選択A", "選択B"], 1, 0, 2, 0] },
+        { code: 402, indent: 0, parameters: [0, "選択A"] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["分岐A1"] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["分岐A2"] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["分岐A3"] },
+        { code: 402, indent: 0, parameters: [1, "選択B"] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["分岐B1"] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["分岐B2"] },
+        { code: 101, indent: 1, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 1, parameters: ["分岐B3"] },
+        { code: 404, indent: 0, parameters: [] },
+        { code: 0, indent: 0, parameters: [] },
+      ];
+      // 1) Light preset: follows static CE + jump, translates choice texts, stops at branches
+      await rpc(43, "translation.configure", {
+        enabled: true,
+        captureUntranslated: true,
+        lookaheadPreset: "light",
+        preloadScene: false,
+      });
+      await rpc(44, "translation.pollCaptured", { limit: 100 }); // drain
+      const interp = Object.create(sandbox.Game_Interpreter.prototype);
+      interp._list = lookaheadList;
+      interp._index = 0;
+      interp._mapId = 1;
+      interp._eventId = 10;
+      interp.command101();
+      const pollLight = await rpc(45, "translation.pollCaptured", { limit: 100 });
+      assert.equal(pollLight.result.lookaheadReplace, true);
+      const lightOrigs = pollLight.result.lookaheadItems.map((x) => x.original);
+      assert.ok(lightOrigs.includes("共通話者"));
+      assert.ok(lightOrigs.includes("共通イベント1行目"));
+      assert.ok(lightOrigs.includes("ジャンプ先行A"));
+      assert.ok(!lightOrigs.includes("スキップされるべき行"));
+      assert.ok(lightOrigs.includes("選択A"));
+      assert.ok(lightOrigs.includes("選択B"));
+      assert.ok(!lightOrigs.includes("分岐A1"), "light preset must stop at choice branches");
+      assert.ok(!lightOrigs.includes("分岐B1"));
+      assert.equal(pollLight.result.items.length, 0, "lookahead must NOT pollute live items");
+
+      // 2) Balanced preset: peeks 2 lines into each branch
+      await rpc(46, "translation.configure", {
+        enabled: true,
+        captureUntranslated: true,
+        lookaheadPreset: "balanced",
+        preloadScene: false,
+      });
+      interp._index = 0;
+      interp.command101();
+      const pollBal = await rpc(47, "translation.pollCaptured", { limit: 100 });
+      const balOrigs = pollBal.result.lookaheadItems.map((x) => x.original);
+      assert.ok(balOrigs.includes("分岐A1"));
+      assert.ok(balOrigs.includes("分岐A2"));
+      assert.ok(!balOrigs.includes("分岐A3"), "balanced peeks 2 lines per branch");
+      assert.ok(balOrigs.includes("分岐B1"));
+      assert.ok(balOrigs.includes("分岐B2"));
+      assert.ok(!balOrigs.includes("分岐B3"));
+
+      // 3) Aggressive preset: peeks 3 lines into each branch
+      await rpc(48, "translation.configure", {
+        enabled: true,
+        captureUntranslated: true,
+        lookaheadPreset: "aggressive",
+        preloadScene: false,
+      });
+      interp._index = 0;
+      interp.command101();
+      const pollAgg = await rpc(49, "translation.pollCaptured", { limit: 100 });
+      const aggOrigs = pollAgg.result.lookaheadItems.map((x) => x.original);
+      assert.ok(aggOrigs.includes("分岐A3"), "aggressive peeks 3 lines per branch");
+      assert.ok(aggOrigs.includes("分岐B3"));
+
+      // 4) Cycle guard on infinite self-loop label jump
+      const loopList = [
+        { code: 101, indent: 0, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 0, parameters: ["開始"] },
+        { code: 118, indent: 0, parameters: ["LOOP"] },
+        { code: 101, indent: 0, parameters: ["", 0, 0, 2, ""] },
+        { code: 401, indent: 0, parameters: ["ループ台詞"] },
+        { code: 119, indent: 0, parameters: ["LOOP"] },
+      ];
+      interp._list = loopList;
+      interp._index = 0;
+      interp.command101();
+      const pollLoop = await rpc(50, "translation.pollCaptured", { limit: 100 });
+      assert.deepEqual(
+        pollLoop.result.lookaheadItems.map((x) => x.original),
+        ["ループ台詞"]
+      );
+
+      // 5) Off preset suppresses lookahead; preloadScene is title-screen-safe ($dataMap === null) and preloads once map loads
+      await rpc(51, "translation.configure", {
+        enabled: true,
+        captureUntranslated: true,
+        lookaheadPreset: "off",
+        preloadScene: true,
+      });
+      const pollTitlePre = await rpc(510, "translation.pollCaptured", { limit: 100 });
+      assert.equal(pollTitlePre.result.preloadItems.length, 0);
+      sandbox.$dataMap = {
+        displayName: "Capital",
+        width: 20,
+        height: 15,
+        events: [
+          null,
+          {
+            pages: [
+              {
+                list: [
+                  { code: 401, parameters: ["村へようこそ"] },
+                  { code: 102, parameters: [["はい", "いいえ"]] },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+      sandbox.Game_Map.prototype.setup(1);
+      const pollPre = await rpc(52, "translation.pollCaptured", { limit: 100 });
+      assert.equal(pollPre.result.preloadReset, true);
+      const preOrigs = pollPre.result.preloadItems.map((x) => x.original);
+      assert.ok(preOrigs.includes("村へようこそ"));
+      assert.ok(preOrigs.includes("はい"));
+
+      // 6) recentContext records translated displayed dialogue
+      sandbox.Game_Message.prototype.add("既訳メッセージ");
+      const pollCtx = await rpc(53, "translation.pollCaptured", { limit: 100 });
+      assert.ok(
+        pollCtx.result.recentContext.some(
+          (c) => c.original === "既訳メッセージ" && c.translated === "已译消息"
+        )
+      );
+
+      console.log("mvmz-agent E2E test passed (53/53 RPCs + lookahead/preload + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
       transport.close();
       server.close();
     })().catch((err) => {

@@ -103,6 +103,16 @@
     inHook: false,
     pendingDomRefreshTimer: null,
     pendingDomRefreshRetries: 0,
+    lookaheadPreset: "balanced",
+    lookaheadDepth: 12,
+    lookaheadBranchPeek: 2,
+    preloadScene: false,
+    lookaheadQueue: [],
+    lookaheadDirty: false,
+    preloadQueue: [],
+    preloadResetPending: false,
+    lastPreloadedScenarioKey: "",
+    recentShown: [],
   };
 
   function isSingleJunkChar(trimmed) {
@@ -144,11 +154,13 @@
     var direct = transState.dict[raw];
     if (typeof direct === "string" && direct !== "") {
       transState.hitCount++;
+      if (ctx === "tyrano.text") recordRecentShown(raw, direct);
       return direct;
     }
     var tplHit = tryNumTemplate(raw);
     if (tplHit !== null) {
       transState.hitCount++;
+      if (ctx === "tyrano.text") recordRecentShown(raw, tplHit);
       return tplHit;
     }
     transState.missCount++;
@@ -159,60 +171,388 @@
     return raw;
   }
 
-  function queueCaptureOnly(raw, ctx) {
-    if (!transState.enabled || !transState.captureUntranslated || typeof raw !== "string") return false;
+  function recordRecentShown(orig, translated) {
+    if (typeof orig !== "string" || typeof translated !== "string") return;
+    var ot = orig.replace(/^\s+|\s+$/g, "");
+    var tt = translated.replace(/^\s+|\s+$/g, "");
+    if (!ot || !tt || ot === tt) return;
+    if (transState.recentShown.length > 0 && transState.recentShown[transState.recentShown.length - 1].original === orig) {
+      transState.recentShown[transState.recentShown.length - 1].translated = translated;
+      return;
+    }
+    transState.recentShown.push({ original: orig, translated: translated });
+    if (transState.recentShown.length > 3) transState.recentShown.shift();
+  }
+
+  function isUntranslatedTyranoCandidate(raw) {
+    if (typeof raw !== "string") return false;
     var trimmed = raw.replace(/^\s+|\s+$/g, "");
-    if (!trimmed || /^\d+$/.test(trimmed) || isSingleJunkChar(trimmed)) return false;
+    if (!trimmed || trimmed.charAt(0) === "&" || /^\d+$/.test(trimmed) || isSingleJunkChar(trimmed)) return false;
     if (transState.outputs[raw]) return false;
     if (typeof transState.dict[raw] === "string" && transState.dict[raw] !== "") return false;
     if (tryNumTemplate(raw) !== null) return false;
-    if (transState.capturedSet[raw] || transState.captured.length >= transState.maxCaptured) return false;
-    transState.capturedSet[raw] = true;
-    transState.captured.push({ original: raw, context: ctx || "tyrano" });
     return true;
+  }
+
+  function applyLookaheadConfig(params) {
+    if (typeof params.lookaheadPreset === "string") {
+      var p = params.lookaheadPreset;
+      if (p === "off" || p === "light" || p === "balanced" || p === "aggressive") {
+        transState.lookaheadPreset = p;
+        transState.lookaheadDepth = p === "off" ? 0 : (p === "light" ? 5 : (p === "aggressive" ? 25 : 12));
+        transState.lookaheadBranchPeek = p === "balanced" ? 2 : (p === "aggressive" ? 3 : 0);
+      }
+    }
+    if (params.lookaheadDepth !== undefined) {
+      transState.lookaheadDepth = Math.max(0, Math.min(50, Number(params.lookaheadDepth) || 0));
+    }
+    if (params.lookaheadBranchPeek !== undefined) {
+      transState.lookaheadBranchPeek = Math.max(0, Math.min(10, Number(params.lookaheadBranchPeek) || 0));
+    }
+    var prevPreload = transState.preloadScene;
+    if (params.preloadScene !== undefined) {
+      transState.preloadScene = Boolean(params.preloadScene);
+    }
+    if (!transState.enabled || !transState.captureUntranslated || transState.lookaheadDepth <= 0) {
+      if (transState.lookaheadQueue.length > 0) {
+        transState.lookaheadQueue = [];
+        transState.lookaheadDirty = true;
+      }
+    }
+    if (!transState.enabled || !transState.captureUntranslated || !transState.preloadScene) {
+      if (transState.preloadQueue.length > 0) {
+        transState.preloadQueue = [];
+        transState.preloadResetPending = true;
+      }
+      transState.lastPreloadedScenarioKey = "";
+    } else if (!prevPreload && transState.preloadScene) {
+      maybePreloadCurrentScenario(getTyranoRoot(), true);
+    }
+  }
+
+  function copyVisitedMap(src) {
+    var out = Object.create(null);
+    if (!src) return out;
+    var ks = Object.keys(src);
+    for (var i = 0; i < ks.length; i++) out[ks[i]] = true;
+    return out;
+  }
+
+  function resolveTyranoScenario(tyrano, storage, currentArr, currentScName) {
+    var st = typeof storage === "string" ? storage.replace(/^\s+|\s+$/g, "") : "";
+    if (!st || st === currentScName) {
+      return { name: currentScName || "__cur__", arr: currentArr, mapLabel: null };
+    }
+    if (st.charAt(0) === "&") return null;
+    var cs = tyrano && tyrano.kag && tyrano.kag.cache_scenario;
+    if (!cs) return null;
+    var cands = [st, "./data/scenario/" + st, "data/scenario/" + st];
+    var slashIdx = st.lastIndexOf("/");
+    if (slashIdx >= 0) cands.push(st.slice(slashIdx + 1));
+    for (var i = 0; i < cands.length; i++) {
+      var entry = cs[cands[i]];
+      if (entry && Array.isArray(entry.array_s)) {
+        return { name: cands[i], arr: entry.array_s, mapLabel: entry.map_label || null };
+      }
+    }
+    var allKeys = Object.keys(cs);
+    for (var k = 0; k < allKeys.length; k++) {
+      if (allKeys[k].slice(-st.length) === st && cs[allKeys[k]] && Array.isArray(cs[allKeys[k]].array_s)) {
+        return { name: allKeys[k], arr: cs[allKeys[k]].array_s, mapLabel: cs[allKeys[k]].map_label || null };
+      }
+    }
+    return null;
+  }
+
+  function findTyranoLabelIndex(arr, mapLabel, target, tyrano, scName) {
+    if (!target || typeof target !== "string") return 0;
+    var lbl = target.replace(/^\s+|\s+$/g, "");
+    if (!lbl) return 0;
+    if (lbl.charAt(0) === "&") return -1;
+    if (lbl.charAt(0) === "*") lbl = lbl.slice(1);
+    if (mapLabel && mapLabel[lbl] && typeof mapLabel[lbl].index === "number") {
+      return mapLabel[lbl].index;
+    }
+    var cs = tyrano && tyrano.kag && tyrano.kag.cache_scenario;
+    if (!mapLabel && cs && scName && cs[scName] && cs[scName].map_label && cs[scName].map_label[lbl] && typeof cs[scName].map_label[lbl].index === "number") {
+      return cs[scName].map_label[lbl].index;
+    }
+    for (var i = 0; i < arr.length; i++) {
+      var t = arr[i];
+      if (!t || t.name !== "label") continue;
+      var pm = t.pm || {};
+      var ln = typeof pm.label_name === "string" ? pm.label_name : (typeof pm.name === "string" ? pm.name : "");
+      if (ln.charAt(0) === "*") ln = ln.slice(1);
+      if (ln === lbl) return i;
+    }
+    return -1;
+  }
+
+  function tyranoRangeHasContent(arr, fromIdx, toIdx) {
+    var inBlk = false;
+    for (var i = fromIdx; i < toIdx && i < arr.length; i++) {
+      var t = arr[i];
+      if (!t) continue;
+      var tn = t.name;
+      if (tn === "iscript" || tn === "html") { inBlk = true; continue; }
+      if (tn === "endscript" || tn === "endhtml") { inBlk = false; continue; }
+      if (inBlk) continue;
+      if (tn === "text" || tn === "glink" || tn === "link" || tn === "ptext" || tn === "jump" || tn === "call" || tn === "return" || tn === "s") {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function walkTyranoTags(tyrano, arr, scName, startIdx, maxLines, baseDist, branchPeek, hopsLeft, visited, callStack, steps, out, outSeen, stopAtEndifDepth) {
+    if (!Array.isArray(arr) || maxLines <= 0) return 0;
+    function pushItem(raw, ctx, dist) {
+      if (!isUntranslatedTyranoCandidate(raw) || outSeen[raw]) return;
+      outSeen[raw] = true;
+      out.push({ original: raw, context: ctx, distance: dist });
+    }
+    var linesCollected = 0;
+    var inScriptBlock = false;
+    var pendingChoices = [];
+    var activeLinkTarget = null;
+    var ifNest = 0;
+    var i = startIdx;
+    while (i >= 0 && i < arr.length && linesCollected < maxLines) {
+      if (++steps.count > 600) break;
+      var vKey = scName + ":" + i;
+      if (visited[vKey]) break;
+      visited[vKey] = true;
+      var tag = arr[i];
+      if (!tag) { i++; continue; }
+      var tname = tag.name;
+      var pm = tag.pm || {};
+      if (tname === "iscript" || tname === "html") { inScriptBlock = true; i++; continue; }
+      if (tname === "endscript" || tname === "endhtml") { inScriptBlock = false; i++; continue; }
+      if (inScriptBlock) { i++; continue; }
+
+      if (stopAtEndifDepth && ifNest === 0 && (tname === "elsif" || tname === "else" || tname === "endif")) {
+        break;
+      }
+      if (tname === "if") {
+        // Find matching elsif/else/endif at this nesting level
+        var branches = [i + 1];
+        var hasElse = false;
+        var endifIdx = -1;
+        var depth = 0;
+        for (var si = i + 1; si < arr.length; si++) {
+          var st = arr[si];
+          if (!st) continue;
+          if (st.name === "if") depth++;
+          else if (st.name === "endif") {
+            if (depth === 0) { endifIdx = si; break; }
+            depth--;
+          } else if (depth === 0 && (st.name === "elsif" || st.name === "else")) {
+            branches.push(si + 1);
+            if (st.name === "else") hasElse = true;
+          }
+        }
+        var endBound = endifIdx >= 0 ? endifIdx : arr.length;
+        if (!tyranoRangeHasContent(arr, i + 1, endBound)) {
+          i = endifIdx >= 0 ? endifIdx + 1 : i + 1;
+          continue;
+        }
+        if (branchPeek > 0 && hopsLeft > 0) {
+          for (var bi = 0; bi < branches.length; bi++) {
+            walkTyranoTags(
+              tyrano, arr, scName, branches[bi], branchPeek, baseDist + linesCollected,
+              0, hopsLeft - 1, copyVisitedMap(visited), [], steps, out, outSeen, true
+            );
+          }
+          if (!hasElse && endifIdx >= 0) {
+            walkTyranoTags(
+              tyrano, arr, scName, endifIdx + 1, branchPeek, baseDist + linesCollected,
+              0, hopsLeft - 1, copyVisitedMap(visited), [], steps, out, outSeen, stopAtEndifDepth
+            );
+          }
+        }
+        break;
+      }
+      if (tname === "endif" && ifNest > 0) {
+        ifNest--;
+        i++;
+        continue;
+      }
+      if (tname === "link") {
+        activeLinkTarget = { storage: pm.storage || "", target: pm.target || "" };
+        if (pm.storage || pm.target) pendingChoices.push(activeLinkTarget);
+        i++;
+        continue;
+      }
+      if (tname === "endlink") {
+        activeLinkTarget = null;
+        i++;
+        continue;
+      }
+      if (tname === "glink") {
+        if (typeof pm.text === "string") {
+          pushItem(pm.text, "tyrano.glink", baseDist + linesCollected + 1);
+          linesCollected++;
+        }
+        if (pm.storage || pm.target) {
+          pendingChoices.push({ storage: pm.storage || "", target: pm.target || "" });
+        }
+        i++;
+        continue;
+      }
+      if (tname === "s") {
+        if (pendingChoices.length > 0 && branchPeek > 0 && hopsLeft > 0) {
+          for (var pci = 0; pci < pendingChoices.length; pci++) {
+            var ch = pendingChoices[pci];
+            var resolvedCh = resolveTyranoScenario(tyrano, ch.storage, arr, scName);
+            if (!resolvedCh) continue;
+            var chIdx = findTyranoLabelIndex(resolvedCh.arr, resolvedCh.mapLabel, ch.target, tyrano, resolvedCh.name);
+            if (chIdx >= 0) {
+              walkTyranoTags(
+                tyrano, resolvedCh.arr, resolvedCh.name, chIdx, branchPeek, baseDist + linesCollected,
+                0, hopsLeft - 1, copyVisitedMap(visited), [], steps, out, outSeen, false
+              );
+            }
+          }
+        }
+        break;
+      }
+      if (tname === "awakegame") {
+        break;
+      }
+      if (tname === "jump" || tname === "call") {
+        var hasCond = typeof pm.cond === "string" && pm.cond.replace(/^\s+|\s+$/g, "") !== "";
+        var resolvedTarget = resolveTyranoScenario(tyrano, pm.storage, arr, scName);
+        var tgtIdx = resolvedTarget
+          ? findTyranoLabelIndex(resolvedTarget.arr, resolvedTarget.mapLabel, pm.target, tyrano, resolvedTarget.name)
+          : -1;
+        if (hasCond) {
+          if (branchPeek > 0 && hopsLeft > 0) {
+            if (resolvedTarget && tgtIdx >= 0) {
+              walkTyranoTags(
+                tyrano, resolvedTarget.arr, resolvedTarget.name, tgtIdx, branchPeek, baseDist + linesCollected,
+                0, hopsLeft - 1, copyVisitedMap(visited), [], steps, out, outSeen, false
+              );
+            }
+            walkTyranoTags(
+              tyrano, arr, scName, i + 1, branchPeek, baseDist + linesCollected,
+              0, hopsLeft - 1, copyVisitedMap(visited), [], steps, out, outSeen, stopAtEndifDepth
+            );
+          }
+          break;
+        }
+        if (!resolvedTarget || tgtIdx < 0 || hopsLeft <= 0) {
+          break;
+        }
+        if (tname === "call") {
+          callStack.push({ arr: arr, scName: scName, index: i + 1 });
+        }
+        arr = resolvedTarget.arr;
+        scName = resolvedTarget.name;
+        i = tgtIdx;
+        hopsLeft--;
+        continue;
+      }
+      if (tname === "return") {
+        if (callStack.length > 0) {
+          var frame = callStack.pop();
+          arr = frame.arr;
+          scName = frame.scName;
+          i = frame.index;
+          continue;
+        }
+        break;
+      }
+      if (tname === "text" && typeof pm.val === "string") {
+        var textCtx = activeLinkTarget ? "tyrano.link" : "tyrano.text";
+        var trVal = pm.val.replace(/^\s+|\s+$/g, "");
+        if (trVal && trVal.charAt(0) !== "&" && !/^\d+$/.test(trVal) && !isSingleJunkChar(trVal)) {
+          linesCollected++;
+          pushItem(pm.val, textCtx, baseDist + linesCollected);
+        }
+      } else if ((tname === "ptext" || tname === "button") && typeof pm.text === "string") {
+        pushItem(pm.text, "tyrano." + tname, baseDist + linesCollected + 1);
+      } else if (tname === "chara_ptext" && typeof pm.name === "string") {
+        pushItem(pm.name, "tyrano.speaker", baseDist + linesCollected + 1);
+      }
+      i++;
+    }
+    return linesCollected;
   }
 
   function captureLookahead(tyrano) {
     try {
-      if (!transState.enabled || !transState.captureUntranslated || !tyrano || !tyrano.kag || !tyrano.kag.ftag) return;
+      if (!transState.enabled || !transState.captureUntranslated || transState.lookaheadDepth <= 0) return;
+      if (!tyrano || !tyrano.kag || !tyrano.kag.ftag) return;
       var ftag = tyrano.kag.ftag;
       if (!Array.isArray(ftag.array_tag) || typeof ftag.current_order_index !== "number") return;
-      var start = ftag.current_order_index + 1;
-      var end = Math.min(ftag.array_tag.length, start + 45);
-      var queued = 0;
-      var seenText = 0;
-      var inScriptBlock = false;
-      for (var i = start; i < end && queued < 5 && seenText < 8; i++) {
-        var tag = ftag.array_tag[i];
+      var scName = (tyrano.kag.stat && tyrano.kag.stat.current_scenario) || "__cur__";
+      var out = [];
+      var outSeen = Object.create(null);
+      var visited = Object.create(null);
+      var steps = { count: 0 };
+      walkTyranoTags(
+        tyrano,
+        ftag.array_tag,
+        scName,
+        ftag.current_order_index + 1,
+        transState.lookaheadDepth,
+        0,
+        transState.lookaheadBranchPeek,
+        8,
+        visited,
+        [],
+        steps,
+        out,
+        outSeen,
+        false
+      );
+      transState.lookaheadQueue = out;
+      transState.lookaheadDirty = true;
+    } catch (_) {}
+  }
+
+  function maybePreloadCurrentScenario(tyrano, force) {
+    try {
+      if (!transState.enabled || !transState.captureUntranslated || !transState.preloadScene) return;
+      if (!tyrano || !tyrano.kag) return;
+      var ftag = tyrano.kag.ftag;
+      var scName = (tyrano.kag.stat && tyrano.kag.stat.current_scenario) || "";
+      var arr = (ftag && Array.isArray(ftag.array_tag) && ftag.array_tag.length > 0)
+        ? ftag.array_tag
+        : (tyrano.kag.cache_scenario && scName && tyrano.kag.cache_scenario[scName] && tyrano.kag.cache_scenario[scName].array_s) || null;
+      if (!Array.isArray(arr) || arr.length === 0) return;
+      var scKey = scName + "#" + arr.length;
+      if (!force && transState.lastPreloadedScenarioKey === scKey) return;
+      transState.lastPreloadedScenarioKey = scKey;
+      transState.recentShown = [];
+      var items = [];
+      var seen = Object.create(null);
+      var MAX_PRELOAD = 300;
+      var startAt = (ftag && ftag.array_tag === arr && typeof ftag.current_order_index === "number" && ftag.current_order_index > 0)
+        ? ftag.current_order_index
+        : 0;
+      var inBlk = false;
+      function pushPre(raw, ctx) {
+        if (items.length >= MAX_PRELOAD || !isUntranslatedTyranoCandidate(raw) || seen[raw]) return;
+        seen[raw] = true;
+        items.push({ original: raw, context: ctx });
+      }
+      for (var i = startAt; i < arr.length && items.length < MAX_PRELOAD; i++) {
+        var tag = arr[i];
         if (!tag) continue;
-        var tname = tag.name;
-        if (tname === "iscript" || tname === "html") { inScriptBlock = true; continue; }
-        if (tname === "endscript" || tname === "endhtml") { inScriptBlock = false; continue; }
-        if (inScriptBlock) continue;
-        if (tname === "jump" || tname === "call" || tname === "return" || tname === "awakegame" || tname === "s") {
-          break;
-        }
+        if (tag.name === "iscript" || tag.name === "html") { inBlk = true; continue; }
+        if (tag.name === "endscript" || tag.name === "endhtml") { inBlk = false; continue; }
+        if (inBlk) continue;
         var pm = tag.pm || {};
-        var raw = null;
-        var ctx = "tyrano";
-        if (tname === "text" && typeof pm.val === "string") {
-          raw = pm.val;
-          ctx = "tyrano.text";
-        } else if ((tname === "glink" || tname === "ptext") && typeof pm.text === "string") {
-          raw = pm.text;
-          ctx = "tyrano." + tname;
-        } else if (tname === "chara_ptext" && typeof pm.name === "string") {
-          raw = pm.name;
-          ctx = "tyrano.speaker";
-        }
-        if (raw !== null) {
-          var tr = raw.replace(/^\s+|\s+$/g, "");
-          if (tr && tr.charAt(0) !== "&" && !/^\d+$/.test(tr) && !isSingleJunkChar(tr)) {
-            seenText++;
-            if (queueCaptureOnly(raw, ctx)) queued++;
-          }
+        if (tag.name === "text" && typeof pm.val === "string") pushPre(pm.val, "tyrano.text");
+        else if ((tag.name === "glink" || tag.name === "ptext" || tag.name === "button") && typeof pm.text === "string") {
+          pushPre(pm.text, "tyrano." + tag.name);
+        } else if (tag.name === "chara_ptext" && typeof pm.name === "string") {
+          pushPre(pm.name, "tyrano.speaker");
         }
       }
+      transState.preloadQueue = items;
+      transState.preloadResetPending = true;
     } catch (_) {}
   }
 
@@ -1082,12 +1422,20 @@
       if (params.enabled !== undefined) transState.enabled = Boolean(params.enabled);
       if (params.captureUntranslated !== undefined) transState.captureUntranslated = Boolean(params.captureUntranslated);
       if (params.maxCaptured !== undefined) transState.maxCaptured = Math.max(100, Number(params.maxCaptured) || 2000);
-      if (transState.enabled) installTranslationHooks();
+      applyLookaheadConfig(params);
+      if (transState.enabled) {
+        installTranslationHooks();
+        maybePreloadCurrentScenario(getTyranoRoot(), false);
+      }
       syncTransFontStyle(transState.enabled);
       syncWindowTitle();
       return {
         enabled: transState.enabled,
         captureUntranslated: transState.captureUntranslated,
+        lookaheadPreset: transState.lookaheadPreset,
+        lookaheadDepth: transState.lookaheadDepth,
+        lookaheadBranchPeek: transState.lookaheadBranchPeek,
+        preloadScene: transState.preloadScene,
         dictSize: Object.keys(transState.dict).length,
         hitCount: transState.hitCount,
         missCount: transState.missCount,
@@ -1178,11 +1526,31 @@
       if (transState.enabled) {
         installTranslationHooks();
         syncWindowTitle();
+        if (transState.captureUntranslated && transState.preloadScene) {
+          maybePreloadCurrentScenario(getTyranoRoot(), false);
+        }
       }
       var lim = Math.max(1, Math.min(500, Number(params.limit || 100)));
       var batch = transState.captured.splice(0, lim);
       for (var ci = 0; ci < batch.length; ci++) {
         delete transState.capturedSet[batch[ci].original];
+      }
+      var laItems = [];
+      var laReplace = false;
+      if (transState.lookaheadDirty) {
+        laItems = transState.lookaheadQueue;
+        transState.lookaheadQueue = [];
+        transState.lookaheadDirty = false;
+        laReplace = true;
+      }
+      var preBatch = [];
+      var preReset = false;
+      if (transState.preloadResetPending) {
+        preReset = true;
+        transState.preloadResetPending = false;
+      }
+      if (transState.preloadQueue.length > 0) {
+        preBatch = transState.preloadQueue.splice(0, 100);
       }
       return {
         items: batch,
@@ -1190,6 +1558,11 @@
         hitCount: transState.hitCount,
         missCount: transState.missCount,
         dictSize: Object.keys(transState.dict).length,
+        lookaheadItems: laItems,
+        lookaheadReplace: laReplace,
+        preloadItems: preBatch,
+        preloadReset: preReset,
+        recentContext: transState.recentShown.slice(),
       };
     }
     if (method === "translation.extractRuntime") {

@@ -57,6 +57,17 @@ _TRANS = {
     "in_hook": False,
     "in_do_display": 0,
     "orig_translate_string": None,
+    "lookahead_preset": "balanced",
+    "lookahead_depth": 12,
+    "lookahead_branch_peek": 2,
+    "preload_scene": False,
+    "lookahead_queue": [],
+    "lookahead_dirty": False,
+    "preload_queue": [],
+    "preload_reset_pending": False,
+    "last_preloaded_scene": "",
+    "current_label": "",
+    "recent_shown": [],
 }
 _NUM_RE = re.compile(r"\d+")
 _PURE_INTERP_RE = re.compile(r"^\s*(?:\[[^\]]+\]\s*)+$")
@@ -364,6 +375,8 @@ def _translate_text(raw, ctx="renpy"):
     hit = _TRANS["dict"].get(txt)
     if hit and _is_safe_renpy_translation(txt, hit):
         _TRANS["hits"] += 1
+        if ctx == "renpy.say":
+            _record_recent_shown(txt, hit)
         return hit
     if _NUM_RE.search(txt):
         okey = _NUM_RE.sub("\x00N\x00", txt)
@@ -377,12 +390,399 @@ def _translate_text(raw, ctx="renpy"):
             if _is_safe_renpy_translation(txt, out):
                 _register_translated_output(out)
                 _TRANS["hits"] += 1
+                if ctx == "renpy.say":
+                    _record_recent_shown(txt, out)
                 return out
     _TRANS["misses"] += 1
     if _TRANS["capture"] and len(_TRANS["captured"]) < _TRANS["max_captured"] and txt not in _TRANS["captured_set"]:
         _TRANS["captured_set"].add(txt)
         _TRANS["captured"].append({"original": txt, "context": ctx})
     return raw
+
+
+def _record_recent_shown(orig, translated):
+    try:
+        o = _safe_text(orig).strip()
+        t = _safe_text(translated).strip()
+        if not o or not t or o == t:
+            return
+        rs = _TRANS["recent_shown"]
+        if rs and rs[-1]["original"] == orig:
+            rs[-1]["translated"] = translated
+            return
+        rs.append({"original": orig, "translated": translated})
+        if len(rs) > 3:
+            del rs[:-3]
+    except Exception:
+        pass
+
+
+def _is_untranslated_lookahead_candidate(raw):
+    if raw is None:
+        return False
+    txt = _safe_text(raw)
+    stripped = txt.strip()
+    if (
+        not stripped
+        or stripped.isdigit()
+        or _is_known_translated_output(txt)
+        or _PURE_INTERP_RE.match(stripped)
+        or _is_renpy_file_time_text(txt)
+    ):
+        return False
+    if len(stripped) == 1 and ord(stripped) < 128:
+        return False
+    if "{a=edit:" in stripped or ('File "' in stripped and ("Exception:" in stripped or "line " in stripped)):
+        return False
+    hit = _TRANS["dict"].get(txt)
+    if hit and _is_safe_renpy_translation(txt, hit):
+        return False
+    if _NUM_RE.search(txt):
+        okey = _NUM_RE.sub("\x00N\x00", txt)
+        if _TRANS["num_tpl"].get(okey):
+            return False
+    return True
+
+
+def _apply_lookahead_config(params):
+    preset = params.get("lookaheadPreset")
+    if isinstance(preset, (_TEXT_TYPE, bytes)):
+        p = _safe_text(preset).strip()
+        if p in ("off", "light", "balanced", "aggressive"):
+            _TRANS["lookahead_preset"] = p
+            _TRANS["lookahead_depth"] = 0 if p == "off" else (5 if p == "light" else (25 if p == "aggressive" else 12))
+            _TRANS["lookahead_branch_peek"] = 2 if p == "balanced" else (3 if p == "aggressive" else 0)
+    if "lookaheadDepth" in params and params.get("lookaheadDepth") is not None:
+        _TRANS["lookahead_depth"] = max(0, min(50, int(params.get("lookaheadDepth") or 0)))
+    if "lookaheadBranchPeek" in params and params.get("lookaheadBranchPeek") is not None:
+        _TRANS["lookahead_branch_peek"] = max(0, min(10, int(params.get("lookaheadBranchPeek") or 0)))
+    prev_preload = _TRANS["preload_scene"]
+    if "preloadScene" in params:
+        _TRANS["preload_scene"] = bool(params.get("preloadScene"))
+    if not _TRANS["enabled"] or not _TRANS["capture"] or _TRANS["lookahead_depth"] <= 0:
+        if _TRANS["lookahead_queue"]:
+            _TRANS["lookahead_queue"] = []
+            _TRANS["lookahead_dirty"] = True
+    if not _TRANS["enabled"] or not _TRANS["capture"] or not _TRANS["preload_scene"]:
+        if _TRANS["preload_queue"]:
+            _TRANS["preload_queue"] = []
+            _TRANS["preload_reset_pending"] = True
+        _TRANS["last_preloaded_scene"] = ""
+    elif not prev_preload and _TRANS["preload_scene"]:
+        _maybe_preload_current_scene(force=True)
+
+
+def _resolve_ast_speaker(who_expr, r):
+    if who_expr is None:
+        return None
+    w = _safe_text(who_expr).strip()
+    if not w:
+        return None
+    if (len(w) >= 2 and w[0] == '"' and w[-1] == '"') or (len(w) >= 2 and w[0] == "'" and w[-1] == "'"):
+        return _resolve_renpy_active_lang(w[1:-1])
+    store_obj = getattr(r, "store", None) if r is not None else None
+    if store_obj is not None and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", w):
+        try:
+            ch = getattr(store_obj, w, None)
+            nm = getattr(ch, "name", None) if ch is not None else None
+            if isinstance(nm, (_TEXT_TYPE, bytes)) and nm:
+                return _resolve_renpy_active_lang(_safe_text(nm))
+        except Exception:
+            pass
+    return None
+
+
+def _resolve_ast_say_what(node, script_obj, r):
+    what = getattr(node, "what", None)
+    if what is None:
+        return None
+    try:
+        game_mod = getattr(r, "game", None) if r is not None else None
+        prefs = getattr(game_mod, "preferences", None) if game_mod is not None else None
+        lang = getattr(prefs, "language", None) if prefs is not None else None
+        if lang and script_obj is not None:
+            translator = getattr(script_obj, "translator", None)
+            ident = getattr(node, "identifier", None)
+            lang_map = getattr(translator, "language_translates", None) if translator is not None else None
+            if ident and isinstance(lang_map, dict):
+                tr_node = lang_map.get((ident, lang))
+                if tr_node is not None:
+                    blk = getattr(tr_node, "block", None)
+                    if blk:
+                        for sub in blk:
+                            if sub.__class__.__name__ in ("Say", "TranslateSay") and getattr(sub, "what", None):
+                                return _safe_text(sub.what)
+                    elif getattr(tr_node, "what", None):
+                        return _safe_text(tr_node.what)
+    except Exception:
+        pass
+    return _resolve_renpy_active_lang(_safe_text(what))
+
+
+def _renpy_block_has_narrative_or_flow(stmts):
+    if not stmts:
+        return False
+    for st in stmts[:40]:
+        cn = st.__class__.__name__
+        if cn in ("Say", "TranslateSay", "Translate", "Menu", "Jump", "Call", "Return", "If", "While"):
+            return True
+    return False
+
+
+def _walk_renpy_ast(start_node, script_obj, r, max_lines, base_dist, branch_peek, hops_left, visited, ret_stack, steps, out, out_seen, stop_filename=None):
+    if start_node is None or max_lines <= 0:
+        return 0
+    namemap = getattr(script_obj, "namemap", None) if script_obj is not None else None
+    if not isinstance(namemap, dict):
+        namemap = {}
+
+    def _push(raw, ctx, dist):
+        if raw is None:
+            return
+        txt = _safe_text(raw)
+        if not _is_untranslated_lookahead_candidate(txt) or txt in out_seen:
+            return
+        out_seen.add(txt)
+        out.append({"original": txt, "context": ctx, "distance": dist})
+
+    lines_collected = 0
+    node = start_node
+    while node is not None and lines_collected < max_lines:
+        steps[0] += 1
+        if steps[0] > 600:
+            break
+        if stop_filename is not None:
+            n_file = getattr(node, "filename", None)
+            if n_file is not None and _safe_text(n_file) != stop_filename:
+                break
+        nid = getattr(node, "name", None)
+        vkey = nid if nid is not None else id(node)
+        if vkey in visited:
+            break
+        visited.add(vkey)
+
+        cls_name = node.__class__.__name__
+        if cls_name in ("Say", "TranslateSay"):
+            who_str = _resolve_ast_speaker(getattr(node, "who", None), r)
+            if who_str:
+                _push(who_str, "renpy.who", base_dist + lines_collected + 1)
+            what_str = _resolve_ast_say_what(node, script_obj, r)
+            if what_str:
+                lines_collected += 1
+                _push(what_str, "renpy.say", base_dist + lines_collected)
+            nxt = getattr(node, "next", None)
+            node = nxt if nxt is not None else (ret_stack.pop() if ret_stack else None)
+            continue
+
+        if cls_name in ("Translate", "Label"):
+            blk = getattr(node, "block", None)
+            nxt = getattr(node, "next", None)
+            if blk:
+                if nxt is not None and getattr(blk[-1], "next", None) is None:
+                    ret_stack.append(nxt)
+                node = blk[0]
+            else:
+                node = nxt if nxt is not None else (ret_stack.pop() if ret_stack else None)
+            continue
+
+        if cls_name == "Menu":
+            items = getattr(node, "items", None) or []
+            choice_dist = base_dist + lines_collected + 1
+            for item in items:
+                if isinstance(item, (list, tuple)) and len(item) >= 1 and item[0]:
+                    lbl = _resolve_renpy_active_lang(_safe_text(item[0]))
+                    _push(lbl, "renpy.menu", choice_dist)
+            if items:
+                lines_collected += 1
+            if branch_peek > 0 and hops_left > 0:
+                for item in items:
+                    if isinstance(item, (list, tuple)) and len(item) >= 3 and item[2]:
+                        _walk_renpy_ast(
+                            item[2][0], script_obj, r, branch_peek, base_dist + lines_collected,
+                            0, hops_left - 1, set(visited), [], steps, out, out_seen, stop_filename
+                        )
+            break
+
+        if cls_name == "If":
+            entries = getattr(node, "entries", None) or []
+            has_flow = False
+            for ent in entries:
+                if isinstance(ent, (list, tuple)) and len(ent) >= 2 and _renpy_block_has_narrative_or_flow(ent[1]):
+                    has_flow = True
+                    break
+            if not has_flow:
+                nxt = getattr(node, "next", None)
+                node = nxt if nxt is not None else (ret_stack.pop() if ret_stack else None)
+                continue
+            if branch_peek > 0 and hops_left > 0:
+                has_else = False
+                for ent in entries:
+                    if isinstance(ent, (list, tuple)) and len(ent) >= 2:
+                        cond_s = _safe_text(ent[0]).strip() if ent[0] is not None else ""
+                        if cond_s == "True":
+                            has_else = True
+                        if ent[1]:
+                            _walk_renpy_ast(
+                                ent[1][0], script_obj, r, branch_peek, base_dist + lines_collected,
+                                0, hops_left - 1, set(visited), [], steps, out, out_seen, stop_filename
+                            )
+                nxt = getattr(node, "next", None)
+                if not has_else and nxt is not None:
+                    _walk_renpy_ast(
+                        nxt, script_obj, r, branch_peek, base_dist + lines_collected,
+                        0, hops_left - 1, set(visited), [], steps, out, out_seen, stop_filename
+                    )
+            break
+
+        if cls_name == "While":
+            if branch_peek > 0 and hops_left > 0:
+                blk = getattr(node, "block", None)
+                if blk:
+                    _walk_renpy_ast(
+                        blk[0], script_obj, r, branch_peek, base_dist + lines_collected,
+                        0, hops_left - 1, set(visited), [], steps, out, out_seen, stop_filename
+                    )
+                nxt = getattr(node, "next", None)
+                if nxt is not None:
+                    _walk_renpy_ast(
+                        nxt, script_obj, r, branch_peek, base_dist + lines_collected,
+                        0, hops_left - 1, set(visited), [], steps, out, out_seen, stop_filename
+                    )
+            break
+
+        if cls_name == "Jump":
+            if getattr(node, "expression", False) or hops_left <= 0:
+                break
+            tgt = getattr(node, "target", None)
+            tgt_node = namemap.get(tgt) if isinstance(tgt, (_TEXT_TYPE, bytes)) else None
+            if tgt_node is None:
+                break
+            hops_left -= 1
+            node = tgt_node
+            continue
+
+        if cls_name == "Call":
+            if getattr(node, "expression", False) or hops_left <= 0:
+                break
+            lbl = getattr(node, "label", None)
+            tgt_node = namemap.get(lbl) if isinstance(lbl, (_TEXT_TYPE, bytes)) else None
+            if tgt_node is None:
+                break
+            nxt = getattr(node, "next", None)
+            if nxt is not None:
+                ret_stack.append(nxt)
+            hops_left -= 1
+            node = tgt_node
+            continue
+
+        if cls_name == "Return":
+            if ret_stack:
+                node = ret_stack.pop()
+                continue
+            break
+
+        nxt = getattr(node, "next", None)
+        node = nxt if nxt is not None else (ret_stack.pop() if ret_stack else None)
+
+    return lines_collected
+
+
+def _current_renpy_ast_node(r):
+    if r is None:
+        return None, None, None
+    game_mod = getattr(r, "game", None)
+    if game_mod is None:
+        return None, None, None
+    script_obj = getattr(game_mod, "script", None)
+    namemap = getattr(script_obj, "namemap", None) if script_obj is not None else None
+    if not isinstance(namemap, dict):
+        return None, script_obj, None
+    ctx_fn = getattr(game_mod, "context", None)
+    ctx = ctx_fn() if callable(ctx_fn) else None
+    cur_name = getattr(ctx, "current", None) if ctx is not None else None
+    if cur_name is None:
+        return None, script_obj, None
+    node = namemap.get(cur_name)
+    if isinstance(cur_name, (_TEXT_TYPE, bytes)):
+        _TRANS["current_label"] = _safe_text(cur_name)
+    elif node is not None and node.__class__.__name__ == "Label":
+        _TRANS["current_label"] = _safe_text(getattr(node, "name", ""))
+    return node, script_obj, cur_name
+
+
+def _capture_renpy_lookahead(start_at_current=False):
+    try:
+        if not _TRANS["enabled"] or not _TRANS["capture"] or _TRANS["lookahead_depth"] <= 0:
+            return
+        r = _get_renpy()
+        cur_node, script_obj, _ = _current_renpy_ast_node(r)
+        if cur_node is None:
+            return
+        start_node = cur_node if start_at_current else getattr(cur_node, "next", None)
+        if start_node is None:
+            _TRANS["lookahead_queue"] = []
+            _TRANS["lookahead_dirty"] = True
+            return
+        out = []
+        out_seen = set()
+        _walk_renpy_ast(
+            start_node,
+            script_obj,
+            r,
+            _TRANS["lookahead_depth"],
+            0,
+            _TRANS["lookahead_branch_peek"],
+            8,
+            set(),
+            [],
+            [0],
+            out,
+            out_seen,
+            None,
+        )
+        _TRANS["lookahead_queue"] = out
+        _TRANS["lookahead_dirty"] = True
+    except Exception:
+        pass
+
+
+def _maybe_preload_current_scene(force=False):
+    try:
+        if not _TRANS["enabled"] or not _TRANS["capture"] or not _TRANS["preload_scene"]:
+            return
+        r = _get_renpy()
+        cur_node, script_obj, _ = _current_renpy_ast_node(r)
+        if cur_node is None:
+            return
+        cur_file = _safe_text(getattr(cur_node, "filename", ""))
+        scene_key = "%s::%s" % (cur_file, _TRANS["current_label"])
+        if not force and scene_key == _TRANS["last_preloaded_scene"]:
+            return
+        _TRANS["last_preloaded_scene"] = scene_key
+        _TRANS["recent_shown"] = []
+        out = []
+        out_seen = set()
+        _walk_renpy_ast(
+            cur_node,
+            script_obj,
+            r,
+            120,
+            0,
+            6,
+            12,
+            set(),
+            [],
+            [0],
+            out,
+            out_seen,
+            cur_file if cur_file else None,
+        )
+        _TRANS["preload_queue"] = [
+            {"original": it["original"], "context": it["context"]} for it in out
+        ]
+        _TRANS["preload_reset_pending"] = True
+    except Exception:
+        pass
 
 
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
@@ -1346,6 +1746,8 @@ def _install_translation_hooks():
                         what = _translate_renpy_text_arg(what, "renpy.say")
                 finally:
                     _TRANS["in_hook"] = False
+                _capture_renpy_lookahead(start_at_current=False)
+                _maybe_preload_current_scene(force=False)
             return orig_display_say(who, what, *args, **kwargs)
         char_mod.display_say = hooked_display_say
     adv_cls = getattr(char_mod, "ADVCharacter", None) if char_mod is not None else None
@@ -1363,6 +1765,8 @@ def _install_translation_hooks():
                         what = _translate_renpy_text_arg(what, "renpy.say")
                 finally:
                     _TRANS["in_hook"] = False
+                _capture_renpy_lookahead(start_at_current=False)
+                _maybe_preload_current_scene(force=False)
             _TRANS["in_do_display"] += 1
             try:
                 return orig_disp(self, who, what, *args, **kwargs)
@@ -1466,6 +1870,8 @@ def _install_translation_hooks():
                     items = new_items
                 finally:
                     _TRANS["in_hook"] = False
+                _capture_renpy_lookahead(start_at_current=True)
+                _maybe_preload_current_scene(force=False)
             return orig_menu(items, *args, **kwargs)
         menu_host.display_menu = hooked_display_menu
 
@@ -2237,8 +2643,10 @@ def __okm_renpy_dispatch(method, params_json):
                 _TRANS["capture"] = bool(params["captureUntranslated"])
             if "maxCaptured" in params:
                 _TRANS["max_captured"] = max(100, int(params["maxCaptured"] or 2000))
+            _apply_lookahead_config(params)
             if _TRANS["enabled"]:
                 _install_translation_hooks()
+                _maybe_preload_current_scene(force=False)
             else:
                 _install_periodic_pump(_get_renpy())
             _sync_window_title()
@@ -2247,6 +2655,10 @@ def __okm_renpy_dispatch(method, params_json):
             res = {
                 "enabled": _TRANS["enabled"],
                 "captureUntranslated": _TRANS["capture"],
+                "lookaheadPreset": _TRANS["lookahead_preset"],
+                "lookaheadDepth": _TRANS["lookahead_depth"],
+                "lookaheadBranchPeek": _TRANS["lookahead_branch_peek"],
+                "preloadScene": _TRANS["preload_scene"],
                 "dictSize": len(_TRANS["dict"]),
                 "hitCount": _TRANS["hits"],
                 "missCount": _TRANS["misses"],
@@ -2371,17 +2783,39 @@ def __okm_renpy_dispatch(method, params_json):
                     },
                 }
         elif method == "translation.pollCaptured":
+            if _TRANS["enabled"] and _TRANS["capture"] and _TRANS["preload_scene"]:
+                _maybe_preload_current_scene(force=False)
             lim = max(1, min(500, int(params.get("limit") or 100)))
             batch = _TRANS["captured"][:lim]
             del _TRANS["captured"][:lim]
             for it in batch:
                 _TRANS["captured_set"].discard(it["original"])
+            la_items = []
+            la_replace = False
+            if _TRANS["lookahead_dirty"]:
+                la_items = _TRANS["lookahead_queue"]
+                _TRANS["lookahead_queue"] = []
+                _TRANS["lookahead_dirty"] = False
+                la_replace = True
+            pre_batch = []
+            pre_reset = False
+            if _TRANS["preload_reset_pending"]:
+                pre_reset = True
+                _TRANS["preload_reset_pending"] = False
+            if _TRANS["preload_queue"]:
+                pre_batch = _TRANS["preload_queue"][:100]
+                del _TRANS["preload_queue"][:100]
             res = {
                 "items": batch,
                 "remaining": len(_TRANS["captured"]),
                 "hitCount": _TRANS["hits"],
                 "missCount": _TRANS["misses"],
                 "dictSize": len(_TRANS["dict"]),
+                "lookaheadItems": la_items,
+                "lookaheadReplace": la_replace,
+                "preloadItems": pre_batch,
+                "preloadReset": pre_reset,
+                "recentContext": list(_TRANS["recent_shown"]),
             }
         elif method == "translation.extractRuntime":
             ext_items = []

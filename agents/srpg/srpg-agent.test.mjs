@@ -321,4 +321,100 @@ const srpgCommit = callRpc("translation.setEntries", {
 assert.equal(srpgCommit.committed, true);
 assert.equal(srpgCommit.dictSize, 2);
 
+// 6) SRPG Studio rolling lookahead (MessageAnalyzer -> EventCommandList), branch peek, map & rest-area preload, Title-Screen guard & recentContext
+globalThis.EventCommandType = { MESSAGESHOW: 0, CHOICESHOW: 4 };
+const makeCmd = (text, speaker, choices) => ({
+  getEventCommandType: () => (choices ? 4 : 0),
+  getText: () => text || "",
+  getUnit: () => (speaker ? { getName: () => speaker } : null),
+  getChoiceCount: () => (choices ? choices.length : 0),
+  getChoiceText: (i) => (choices ? choices[i] : ""),
+});
+const map1OpeningCmds = makeList([
+  makeCmd("第1話の開始台詞", "ルナン"),
+  makeCmd("次の会話ライン1", "ルナン"),
+  makeCmd("次の会話ライン2", "騎士"),
+  makeCmd("", null, ["選択肢：進む", "選択肢：退く"]),
+  makeCmd("分岐後の台詞1", "ルナン"),
+  makeCmd("分岐後の台詞2", "ルナン"),
+  makeCmd("分岐後の台詞3", "ルナン"),
+]);
+const map1Info = {
+  getId: () => 1,
+  getName: () => "第1章 王都防衛",
+  getDescription: () => "王都を守る戦い",
+  getLocalSwitchTable: () => swTable,
+  getOpeningEventList: () => makeList([{ getName: () => "OP", getEventCommandList: () => map1OpeningCmds }]),
+  getTalkEventList: () => makeList([{ getName: () => "会話", getEventCommandList: () => makeList([makeCmd("会話イベント台詞", "村人")]) }]),
+  getEnemyList: () => makeList([{ getName: () => "帝国兵", getDescription: () => "帝国の歩兵" }]),
+};
+const restAreaInfo = {
+  getId: () => 10,
+  getName: () => "王都の拠点",
+  getDescription: () => "次の出撃に備える",
+  getLocalSwitchTable: () => swTable,
+  getTalkEventList: () => makeList([{ getName: () => "拠点会話", getEventCommandList: () => makeList([makeCmd("拠点での作戦会議", "軍師")]) }]),
+};
+let activeContainer = map1Info;
+globalThis.root.getCurrentSession = () => ({
+  getCurrentMapInfo: () => {
+    if (currentScene === 0) throw new Error("Must not call getCurrentMapInfo on Title Screen!");
+    return activeContainer;
+  },
+});
+
+// Title screen safety with preloadScene=true
+currentScene = 0;
+globalThis.root.getBaseScene = () => currentScene;
+callRpc("translation.setEntries", { entries: { "第1話の開始台詞": "第1话的开场台词" }, replace: true });
+callRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "light", preloadScene: true });
+const srpgTitlePre = callRpc("translation.pollCaptured", { limit: 100 });
+assert.equal(srpgTitlePre.preloadItems.length, 0);
+
+// Enter Map 1 (SceneType.FREE = 1): preloadScene preloads map events + units
+currentScene = 1;
+const srpgMapPre = callRpc("translation.pollCaptured", { limit: 100 });
+assert.equal(srpgMapPre.preloadReset, true);
+const mapPreOrigs = srpgMapPre.preloadItems.map((x) => x.original);
+assert.ok(mapPreOrigs.includes("第1章 王都防衛"));
+assert.ok(mapPreOrigs.includes("会話イベント台詞"));
+assert.ok(mapPreOrigs.includes("帝国兵"));
+assert.equal(srpgMapPre.items.length, 0, "preload must not pollute live captured items");
+
+// Light lookahead: translates upcoming lines + choice labels, stops at ChoiceShow
+globalThis.MessageAnalyzer.setMessageAnalyzerText("第1話の開始台詞");
+const srpgLight = callRpc("translation.pollCaptured", { limit: 100 });
+assert.equal(srpgLight.lookaheadReplace, true);
+const sLightOrigs = srpgLight.lookaheadItems.map((x) => x.original);
+assert.ok(sLightOrigs.includes("次の会話ライン1"));
+assert.ok(sLightOrigs.includes("次の会話ライン2"));
+assert.ok(sLightOrigs.includes("選択肢：進む"));
+assert.ok(sLightOrigs.includes("選択肢：退く"));
+assert.ok(!sLightOrigs.includes("分岐後の台詞1"), "light must stop at ChoiceShow");
+assert.ok(srpgLight.recentContext.some((c) => c.original === "第1話の開始台詞" && c.translated === "第1话的开场台词"));
+
+// Balanced lookahead: peeks 2 lines past ChoiceShow
+callRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "balanced", preloadScene: true });
+globalThis.MessageAnalyzer.setMessageAnalyzerText("第1話の開始台詞");
+const srpgBal = callRpc("translation.pollCaptured", { limit: 100 });
+const sBalOrigs = srpgBal.lookaheadItems.map((x) => x.original);
+assert.ok(sBalOrigs.includes("分岐後の台詞1"));
+assert.ok(sBalOrigs.includes("分岐後の台詞2"));
+assert.ok(!sBalOrigs.includes("分岐後の台詞3"));
+
+// Aggressive lookahead: peeks 3 lines past ChoiceShow
+callRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "aggressive", preloadScene: true });
+globalThis.MessageAnalyzer.setMessageAnalyzerText("第1話の開始台詞");
+const srpgAgg = callRpc("translation.pollCaptured", { limit: 100 });
+assert.ok(srpgAgg.lookaheadItems.some((x) => x.original === "分岐後の台詞3"));
+
+// Switch to Rest Area (SceneType.REST = 4): triggers preloadReset + preloads rest area talks
+currentScene = 4;
+activeContainer = restAreaInfo;
+const srpgRestPre = callRpc("translation.pollCaptured", { limit: 100 });
+assert.equal(srpgRestPre.preloadReset, true);
+const restOrigs = srpgRestPre.preloadItems.map((x) => x.original);
+assert.ok(restOrigs.includes("王都の拠点"));
+assert.ok(restOrigs.includes("拠点での作戦会議"));
+
 console.log("srpg-agent.test.mjs: ALL TESTS PASSED");

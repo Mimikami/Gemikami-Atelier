@@ -280,11 +280,14 @@ handleRpc("translation.pollCaptured", { limit: 100 }); // drain prior
 globalThis.TYRANO.kag.tag.text.start({ val: "現在行" });
 const lookPolled = handleRpc("translation.pollCaptured", { limit: 100 });
 const origs = lookPolled.items.map((x) => x.original);
+const laOrigs = lookPolled.lookaheadItems.map((x) => x.original);
 assert.ok(origs.includes("現在行"));
-assert.ok(origs.includes("次の行１"));
-assert.ok(origs.includes("選択肢プレビュー"));
-assert.ok(!origs.includes("の"));
-assert.ok(!origs.includes("ジャンプ後の行"));
+assert.ok(!origs.includes("次の行１"), "lookahead items must not pollute live captured items");
+assert.equal(lookPolled.lookaheadReplace, true);
+assert.ok(laOrigs.includes("次の行１"));
+assert.ok(laOrigs.includes("選択肢プレビュー"));
+assert.ok(!laOrigs.includes("の"));
+assert.ok(!laOrigs.includes("ジャンプ後の行"));
 
 handleRpc("translation.setEntries", { entries: { "はい": "是" }, replace: false });
 globalThis.TYRANO.kag.ftag.master_tag.glink.start({ text: "はい" });
@@ -355,5 +358,78 @@ const tyrCommit = handleRpc("translation.setEntries", {
 });
 assert.equal(tyrCommit.committed, true);
 assert.equal(tyrCommit.dictSize, 2);
+
+// 7) Upgraded Tyrano lookahead: static jump/call, cycle guard, choices & if/else branch peek, preloadScene & recentContext
+handleRpc("translation.setEntries", { entries: { "現在発話": "当前台词" }, replace: true });
+globalThis.TYRANO.kag.cache_scenario["sub.ks"] = {
+  array_s: [
+    { name: "label", pm: { label_name: "sub_entry" } },
+    { name: "text", pm: { val: "サブルーチン台詞" } },
+    { name: "return", pm: {} },
+  ],
+  map_label: { sub_entry: { index: 0 } },
+};
+globalThis.TYRANO.kag.stat.current_scenario = "main_la.ks";
+globalThis.TYRANO.kag.ftag.array_tag = [
+  { name: "text", pm: { val: "現在発話" } },
+  { name: "call", pm: { storage: "sub.ks", target: "*sub_entry" } },
+  { name: "jump", pm: { target: "*after_skip" } },
+  { name: "text", pm: { val: "到達不能行" } },
+  { name: "label", pm: { label_name: "after_skip" } },
+  { name: "glink", pm: { text: "ルートAへ", target: "*route_a" } },
+  { name: "glink", pm: { text: "ルートBへ", target: "*route_b" } },
+  { name: "s", pm: {} },
+  { name: "label", pm: { label_name: "route_a" } },
+  { name: "text", pm: { val: "A分岐1" } },
+  { name: "text", pm: { val: "A分岐2" } },
+  { name: "text", pm: { val: "A分岐3" } },
+  { name: "s", pm: {} },
+  { name: "label", pm: { label_name: "route_b" } },
+  { name: "text", pm: { val: "B分岐1" } },
+  { name: "text", pm: { val: "B分岐2" } },
+  { name: "text", pm: { val: "B分岐3" } },
+  { name: "s", pm: {} },
+];
+globalThis.TYRANO.kag.ftag.current_order_index = 0;
+
+// Light: follows static call + jump, collects choices, stops at [s]
+handleRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "light", preloadScene: false });
+handleRpc("translation.pollCaptured", { limit: 100 });
+globalThis.TYRANO.kag.tag.text.start({ val: "現在発話" });
+const tLight = handleRpc("translation.pollCaptured", { limit: 100 });
+const tLightOrigs = tLight.lookaheadItems.map((x) => x.original);
+assert.ok(tLightOrigs.includes("サブルーチン台詞"));
+assert.ok(!tLightOrigs.includes("到達不能行"));
+assert.ok(tLightOrigs.includes("ルートAへ"));
+assert.ok(tLightOrigs.includes("ルートBへ"));
+assert.ok(!tLightOrigs.includes("A分岐1"));
+assert.ok(tLight.recentContext.some((c) => c.original === "現在発話" && c.translated === "当前台词"));
+
+// Balanced: peeks 2 lines into each choice branch
+handleRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "balanced", preloadScene: false });
+globalThis.TYRANO.kag.tag.text.start({ val: "現在発話" });
+const tBal = handleRpc("translation.pollCaptured", { limit: 100 });
+const tBalOrigs = tBal.lookaheadItems.map((x) => x.original);
+assert.ok(tBalOrigs.includes("A分岐1"));
+assert.ok(tBalOrigs.includes("A分岐2"));
+assert.ok(!tBalOrigs.includes("A分岐3"));
+assert.ok(tBalOrigs.includes("B分岐1"));
+assert.ok(tBalOrigs.includes("B分岐2"));
+assert.ok(!tBalOrigs.includes("B分岐3"));
+
+// Aggressive: peeks 3 lines into each choice branch
+handleRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "aggressive", preloadScene: false });
+globalThis.TYRANO.kag.tag.text.start({ val: "現在発話" });
+const tAgg = handleRpc("translation.pollCaptured", { limit: 100 });
+const tAggOrigs = tAgg.lookaheadItems.map((x) => x.original);
+assert.ok(tAggOrigs.includes("A分岐3"));
+assert.ok(tAggOrigs.includes("B分岐3"));
+
+// Preload current scenario
+handleRpc("translation.configure", { enabled: true, captureUntranslated: true, lookaheadPreset: "off", preloadScene: true });
+const tPre = handleRpc("translation.pollCaptured", { limit: 100 });
+assert.equal(tPre.preloadReset, true);
+assert.ok(tPre.preloadItems.some((x) => x.original === "A分岐3"));
+assert.ok(tPre.preloadItems.some((x) => x.original === "B分岐3"));
 
 console.log("tyrano-agent.test.mjs: ALL TESTS PASSED");
