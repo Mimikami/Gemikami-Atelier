@@ -2481,6 +2481,7 @@ module OkmRgss
       }})
     when 'translation.setEntries'
       tx_id = p['txId'].is_a?(String) ? p['txId'] : ''
+      silent = !!p['silent']
       if p['abort']
         if @trans_staged && (tx_id.empty? || @trans_staged['tx_id'].empty? || @trans_staged['tx_id'] == tx_id)
           @trans_staged = nil
@@ -2518,7 +2519,7 @@ module OkmRgss
           @trans_num_tpl = @trans_staged['num_tpl']
           @trans_outputs = @trans_staged['outputs']
           @trans_staged = nil
-          if @trans_enabled
+          if @trans_enabled && !silent
             install_translation_hooks
             sync_window_title
             refresh_open_windows
@@ -2545,7 +2546,7 @@ module OkmRgss
           t_added += 1
         end
       end
-      if @trans_enabled
+      if @trans_enabled && !silent
         install_translation_hooks
         sync_window_title if t_added > 0
         refresh_open_windows if t_added > 0
@@ -2802,6 +2803,11 @@ mod tests {
             assert!(script.contains("'lookaheadItems' => la_items"));
             assert!(script.contains("'preloadItems' => pre_batch"));
             assert!(script.contains("'recentContext' => @trans_recent_shown.dup"));
+            assert!(script.contains("silent = !!p['silent']"));
+            assert!(
+                script.matches("if @trans_enabled && !silent").count() >= 2,
+                "both staged commit and incremental translation.setEntries must respect silent flag"
+            );
             assert!(!script.contains(".to_h"), "Ruby 1.8 compatibility forbids Hash#to_h");
             assert!(
                 !script.contains(".each_with_index.map"),

@@ -2690,6 +2690,7 @@ def __okm_renpy_dispatch(method, params_json):
             }
         elif method == "translation.setEntries":
             tx_id = _safe_text(params.get("txId")) if params.get("txId") else ""
+            silent = bool(params.get("silent"))
             if params.get("abort"):
                 staged = _TRANS.get("staged")
                 if staged is not None and (not tx_id or not staged.get("tx_id") or staged.get("tx_id") == tx_id):
@@ -2735,7 +2736,7 @@ def __okm_renpy_dispatch(method, params_json):
                     _TRANS["interp_output_res"] = st_buf["interp_output_res"]
                     _TRANS["interp_output_seen"] = st_buf["interp_output_seen"]
                     _TRANS["staged"] = None
-                    if _TRANS["enabled"]:
+                    if _TRANS["enabled"] and not silent:
                         _install_periodic_pump(_get_renpy())
                         _sync_window_title()
                         _refresh_live_renpy_texts(force_restart=True)
@@ -2786,7 +2787,7 @@ def __okm_renpy_dispatch(method, params_json):
                         _register_num_template(tk, tv)
                         _register_translated_output(tv)
                         added += 1
-                if added > 0 and _TRANS["enabled"]:
+                if added > 0 and _TRANS["enabled"] and not silent:
                     _install_periodic_pump(_get_renpy())
                     _sync_window_title()
                     _refresh_live_renpy_texts(force_restart=True)

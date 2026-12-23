@@ -425,4 +425,55 @@ assert.equal(srpgOffFlush.preloadReset, true, "disabling preload must emit prelo
 assert.equal(srpgOffFlush.lookaheadItems.length, 0);
 assert.equal(srpgOffFlush.preloadItems.length, 0);
 
+// Silent setEntries (incremental + staged commit) updates dictionary & numeric templates
+// WITHOUT calling syncWindowTitle(), while silent=false still invokes syncWindowTitle().
+// Note: transState.origWindowTitle was already latched above as "竜と獣が沈む水槽".
+const beforeSilentPoll = callRpc("translation.pollCaptured", { limit: 100 });
+const srpgSilent = callRpc("translation.setEntries", {
+  entries: {
+    "竜と獣が沈む水槽": "龙与兽沉没的水槽",
+    "静默先読み台詞": "静默预翻SRPG台词",
+    "第2章": "第2章译文",
+  },
+  replace: false,
+  silent: true,
+});
+assert.equal(srpgSilent.added, 3);
+const afterSilentPoll = callRpc("translation.pollCaptured", { limit: 100 });
+assert.equal(afterSilentPoll.hitCount, beforeSilentPoll.hitCount, "silent=true incremental setEntries must NOT invoke syncWindowTitle");
+assert.equal(afterSilentPoll.missCount, beforeSilentPoll.missCount, "silent=true incremental setEntries must NOT increment missCount");
+globalThis.MessageAnalyzer.setMessageAnalyzerText("静默先読み台詞");
+assert.equal(msgCalls[msgCalls.length - 1], "静默预翻SRPG台词");
+globalThis.MessageAnalyzer.setMessageAnalyzerText("第9章");
+assert.equal(msgCalls[msgCalls.length - 1], "第9章译文");
+
+// Staged commit with silent=true must also skip syncWindowTitle
+const beforeStagedPoll = callRpc("translation.pollCaptured", { limit: 100 });
+callRpc("translation.setEntries", {
+  entries: {
+    "竜と獣が沈む水槽": "龙与兽沉没的水槽",
+    "ステージ静默台詞": "分阶段静默台词",
+  },
+  replace: true,
+  staged: true,
+  commit: true,
+  txId: "srpg-silent-tx",
+  silent: true,
+});
+const afterStagedPoll = callRpc("translation.pollCaptured", { limit: 100 });
+assert.equal(afterStagedPoll.hitCount, beforeStagedPoll.hitCount, "silent=true staged commit must NOT invoke syncWindowTitle");
+assert.equal(afterStagedPoll.missCount, beforeStagedPoll.missCount, "silent=true staged commit must NOT increment missCount");
+globalThis.MessageAnalyzer.setMessageAnalyzerText("ステージ静默台詞");
+assert.equal(msgCalls[msgCalls.length - 1], "分阶段静默台词");
+
+// Non-silent (silent=false) invokes syncWindowTitle (translating origWindowTitle and bumping hitCount)
+const beforeLoudPoll = callRpc("translation.pollCaptured", { limit: 100 });
+callRpc("translation.setEntries", {
+  entries: { "追いつきSRPG台詞": "追赶SRPG台词" },
+  replace: false,
+  silent: false,
+});
+const afterLoudPoll = callRpc("translation.pollCaptured", { limit: 100 });
+assert.equal(afterLoudPoll.hitCount, beforeLoudPoll.hitCount + 1, "silent=false setEntries must invoke syncWindowTitle");
+
 console.log("srpg-agent.test.mjs: ALL TESTS PASSED");

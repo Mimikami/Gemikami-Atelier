@@ -3077,6 +3077,7 @@
     }
     if (method === "translation.setEntries") {
       var txId = typeof params.txId === "string" ? params.txId : "";
+      var silent = Boolean(params.silent);
       if (params.abort) {
         if (transState.staged && (!txId || !transState.staged.txId || transState.staged.txId === txId)) {
           transState.staged = null;
@@ -3115,7 +3116,7 @@
           transState.numTemplates = nextStaged.numTemplates;
           transState.outputs = nextStaged.outputs;
           transState.staged = null;
-          if (transState.enabled) {
+          if (transState.enabled && !silent) {
             refreshOpenWindows(null);
           }
           return { ok: true, added: stCount, committed: true, dictSize: Object.keys(transState.dict).length };
@@ -3145,7 +3146,7 @@
           count++;
         }
       }
-      if (count > 0 && transState.enabled) {
+      if (count > 0 && transState.enabled && !silent) {
         refreshOpenWindows(incoming);
       }
       return { ok: true, added: count, dictSize: Object.keys(transState.dict).length };

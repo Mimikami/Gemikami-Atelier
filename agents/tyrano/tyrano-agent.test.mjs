@@ -497,4 +497,87 @@ const tOffFlush = handleRpc("translation.pollCaptured", { limit: 100 });
 assert.equal(tOffFlush.lookaheadReplace, true);
 assert.equal(tOffFlush.lookaheadItems.length, 0);
 
+// Silent setEntries populates dict/numTemplates/outputs without calling refreshTyranoDom or scheduling 180ms timers
+const silentSpan = makeMockNode("span", { className: "current_span" });
+silentSpan.appendChild(makeMockNode("span", { className: "char", text: "静默DOM未刷新", style: { cssText: "color: #fff;", color: "#fff" } }));
+let domQueryCount = 0;
+let scheduledTimers = 0;
+const origSetTimeout = globalThis.setTimeout;
+const origClearTimeout = globalThis.clearTimeout;
+const fakeTimerIds = [];
+globalThis.setTimeout = (...args) => {
+  scheduledTimers++;
+  const id = { fake: scheduledTimers };
+  fakeTimerIds.push(id);
+  return id;
+};
+globalThis.clearTimeout = () => {};
+globalThis.TYRANO.kag.stat.is_now_text = true;
+globalThis.document = {
+  head: null,
+  title: "SilentTitle",
+  createElement: (tag) => makeMockNode(tag),
+  querySelectorAll: (sel) => {
+    domQueryCount++;
+    return sel.includes(".current_span") ? [silentSpan] : [];
+  },
+};
+const tSilentRes = handleRpc("translation.setEntries", {
+  entries: {
+    "静默DOM未刷新": "已刷新DOM译文",
+    "先読み台詞T": "预翻台词T",
+    "残り3ターン": "剩余3回合",
+  },
+  replace: false,
+  silent: true,
+});
+assert.equal(tSilentRes.added, 3);
+assert.equal(domQueryCount, 0, "silent setEntries must NOT query/refresh Tyrano DOM");
+assert.equal(scheduledTimers, 0, "silent setEntries must NOT schedule 180ms retry timer during typing");
+assert.equal(silentSpan.childNodes[0].textContent, "静默DOM未刷新");
+// Future tag.text.start translates immediately using silently loaded entries & numeric templates
+const futurePm = { val: "先読み台詞T" };
+globalThis.TYRANO.kag.tag.text.start(futurePm);
+assert.equal(futurePm.val, "预翻台词T");
+const tplPm = { val: "残り9ターン" };
+globalThis.TYRANO.kag.tag.text.start(tplPm);
+assert.equal(tplPm.val, "剩余9回合");
+// Staged commit with silent=true must also skip DOM refresh & 180ms timer
+const tStagedSilent = handleRpc("translation.setEntries", {
+  entries: {
+    "静默DOM未刷新": "已刷新DOM译文",
+    "ステージ先読みT": "分阶段预翻T",
+  },
+  replace: true,
+  staged: true,
+  commit: true,
+  txId: "tyrano-silent-tx",
+  silent: true,
+});
+assert.equal(tStagedSilent.committed, true);
+assert.equal(domQueryCount, 0, "silent staged commit must NOT query Tyrano DOM");
+assert.equal(scheduledTimers, 0, "silent staged commit must NOT schedule 180ms retry timer");
+const stagedPm = { val: "ステージ先読みT" };
+globalThis.TYRANO.kag.tag.text.start(stagedPm);
+assert.equal(stagedPm.val, "分阶段预翻T");
+// Non-silent setEntries while typing schedules the 180ms retry timer
+handleRpc("translation.setEntries", {
+  entries: { "静默DOM未刷新": "已刷新DOM译文" },
+  replace: false,
+  silent: false,
+});
+assert.equal(scheduledTimers, 1, "silent=false during active typing must schedule 180ms retry timer");
+// Non-silent setEntries refreshes live DOM when text is not actively typing
+globalThis.TYRANO.kag.stat.is_now_text = false;
+handleRpc("translation.setEntries", {
+  entries: { "静默DOM未刷新": "已刷新DOM译文" },
+  replace: false,
+  silent: false,
+});
+assert.ok(domQueryCount >= 1, "silent=false setEntries must refresh Tyrano DOM");
+assert.equal(silentSpan.childNodes[0].textContent, "已刷新DOM译文");
+globalThis.setTimeout = origSetTimeout;
+globalThis.clearTimeout = origClearTimeout;
+delete globalThis.document;
+
 console.log("tyrano-agent.test.mjs: ALL TESTS PASSED");

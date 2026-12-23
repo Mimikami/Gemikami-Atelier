@@ -879,7 +879,74 @@ async function runTest() {
       assert.equal(pollOffFlush.result.lookaheadReplace, true, "disabling lookahead must flush backend queue even when local queue was already drained");
       assert.equal(pollOffFlush.result.lookaheadItems.length, 0);
 
-      console.log("mvmz-agent E2E test passed (60/60 RPCs + lookahead/preload + branch isolation + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
+      // Silent setEntries updates dict/numTemplates/outputs for future hits WITHOUT calling refreshOpenWindows
+      const silentPixi = new sandbox.PIXI.Text();
+      silentPixi.text = "サイレント待機文字";
+      let silentMsgRedraws = 0;
+      const silentMsgWin = {
+        visible: true,
+        openness: 255,
+        pause: true,
+        _textState: null,
+        _showFast: false,
+        _waitCount: 0,
+        _rendered: "",
+        contents: { clear: () => { silentMsgWin._rendered = ""; } },
+        resetFontSettings: () => {},
+        createTextState: (t) => ({ index: 0, text: t, buffer: "", x: 0, y: 0, left: 0, height: 0 }),
+        newPage: (ts) => { silentMsgRedraws++; silentMsgWin.contents.clear(); silentMsgWin._textState = ts; },
+        processCharacter: (ts) => { ts.buffer += ts.text.charAt(ts.index++); },
+        flushTextState: (ts) => { silentMsgWin._rendered += ts.buffer; ts.buffer = ""; },
+      };
+      sandbox.SceneManager._scene = { _windowLayer: { children: [silentMsgWin] }, _messageWindow: silentMsgWin };
+      sandbox.Game_Message.prototype.clear();
+      sandbox.Game_Message.prototype.add("サイレント待機文字");
+      const silentSet = await rpc(61, "translation.setEntries", {
+        entries: {
+          "サイレント待機文字": "静默等待文本",
+          "サイレント先読み台詞": "静默预翻台词",
+          "体力10回復": "体力恢复10",
+        },
+        replace: false,
+        silent: true,
+      });
+      assert.equal(silentSet.result.added, 3);
+      assert.equal(silentMsgRedraws, 0, "silent setEntries must NOT trigger refreshOpenWindows redraw");
+      assert.equal(silentPixi.text, "サイレント待機文字", "silent setEntries must NOT mutate live PIXI.Text");
+      // Future lookups hit immediately from the silently updated dictionary & numeric template table
+      assert.equal(sandbox.Game_Message.prototype.add("サイレント先読み台詞"), "静默预翻台词");
+      assert.equal(sandbox.Window_Base.prototype.convertEscapeCharacters("体力88回復"), "体力恢复88");
+      // Staged commit with silent=true must also swap dict without calling refreshOpenWindows
+      const stagedSilentSet = await rpc(62, "translation.setEntries", {
+        entries: {
+          "サイレント待機文字": "静默等待文本",
+          "ステージ静默台詞": "分阶段静默台词",
+        },
+        replace: true,
+        staged: true,
+        commit: true,
+        txId: "mvmz-silent-tx",
+        silent: true,
+      });
+      assert.equal(stagedSilentSet.result.committed, true);
+      assert.equal(silentMsgRedraws, 0, "silent staged commit must NOT trigger refreshOpenWindows redraw");
+      assert.equal(silentPixi.text, "サイレント待機文字", "silent staged commit must NOT mutate live PIXI.Text");
+      assert.equal(sandbox.Game_Message.prototype.add("ステージ静默台詞"), "分阶段静默台词");
+
+      // Non-silent setEntries (e.g. caught-up live line) refreshes open windows immediately
+      sandbox.Game_Message.prototype.clear();
+      sandbox.Game_Message.prototype.add("追いつき再描画台詞");
+      await rpc(63, "translation.setEntries", {
+        entries: { "追いつき再描画台詞": "追赶重绘台词" },
+        replace: false,
+        silent: false,
+      });
+      assert.equal(silentPixi.text, "静默等待文本", "silent=false setEntries must refresh live PIXI.Text");
+      assert.ok(silentMsgRedraws >= 1, "silent=false setEntries must trigger refreshOpenWindows");
+      assert.equal(silentMsgWin._rendered, "追赶重绘台词");
+      sandbox.SceneManager._scene = null;
+
+      console.log("mvmz-agent E2E test passed (63/63 RPCs + silent incremental/staged setEntries + lookahead/preload + branch isolation + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
       transport.close();
       server.close();
     })().catch((err) => {

@@ -965,4 +965,45 @@ rp_off = call_rpc("translation.pollCaptured", {"limit": 100})
 assert rp_off["lookaheadReplace"] is True, "disabling lookahead after drain must emit lookaheadReplace=True"
 assert rp_off["lookaheadItems"] == []
 
+# 7) Regression: translation.setEntries with silent=True populates dict/num_tpl/outputs
+#    without triggering _refresh_live_renpy_texts / renpy.restart_interaction() or window title sync.
+prev_restarts_silent = renpy_mod.restart_count
+prev_refreshes_silent = renpy_agent._TRANS["refresh_runs"]
+silent_res = call_rpc("translation.setEntries", {
+    "entries": {"Silent Prefetch Line.": "静默预翻台词。", "Level 5": "等级5"},
+    "replace": False,
+    "silent": True,
+})
+assert silent_res["ok"] is True and silent_res["added"] == 2
+assert renpy_mod.restart_count == prev_restarts_silent, "silent setEntries must NOT call restart_interaction()"
+assert renpy_agent._TRANS["refresh_runs"] == prev_refreshes_silent, "silent setEntries must NOT run live refresh"
+assert renpy_agent._TRANS["dict"].get("Silent Prefetch Line.") == "静默预翻台词。"
+assert "静默预翻台词。" in renpy_agent._TRANS["outputs"]
+# Future dialogue and numeric template lookup hit immediately from silently loaded dict
+t_silent = renpy_mod.character.display_say("Eileen", "Silent Prefetch Line.")
+assert t_silent.text == "静默预翻台词。"
+t_tpl = renpy_mod.character.display_say("Eileen", "Level 99")
+assert t_tpl.text == "等级99"
+# Staged commit with silent=True must also swap dict without restart_interaction() or live refresh
+staged_silent_res = call_rpc("translation.setEntries", {
+    "entries": {"Staged Silent Line.": "分阶段静默台词。"},
+    "replace": True,
+    "staged": True,
+    "commit": True,
+    "txId": "renpy-silent-tx",
+    "silent": True,
+})
+assert staged_silent_res["ok"] is True and staged_silent_res["committed"] is True
+assert renpy_mod.restart_count == prev_restarts_silent, "silent staged commit must NOT call restart_interaction()"
+assert renpy_agent._TRANS["refresh_runs"] == prev_refreshes_silent, "silent staged commit must NOT run live refresh"
+t_staged_silent = renpy_mod.character.display_say("Eileen", "Staged Silent Line.")
+assert t_staged_silent.text == "分阶段静默台词。"
+# Non-silent (silent=False) still refreshes live screen immediately
+call_rpc("translation.setEntries", {
+    "entries": {"Loud Catchup Line.": "追赶即时台词。"},
+    "replace": False,
+    "silent": False,
+})
+assert renpy_mod.restart_count == prev_restarts_silent + 1, "silent=False setEntries must refresh immediately"
+
 print("renpy_agent.test.py: ALL TESTS PASSED")
