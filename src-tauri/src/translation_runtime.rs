@@ -643,14 +643,7 @@ impl TranslationRuntime {
         target_project_id: Option<&str>,
         updated_override: Option<(Option<LookaheadPreset>, Option<bool>)>,
     ) {
-        let targets: Vec<(
-            String,
-            RealtimeMode,
-            Option<LookaheadPreset>,
-            Option<bool>,
-            Arc<AtomicBool>,
-            Arc<AtomicBool>,
-        )> = {
+        let target_sids: Vec<String> = {
             let guard = self.realtime_sessions.lock().await;
             let mut ov_guard = self.session_lookahead_overrides.lock().await;
             let mut out = Vec::new();
@@ -666,23 +659,44 @@ impl TranslationRuntime {
                         ov_guard.insert(sid.clone(), ov);
                     }
                 }
-                let (p_ov, s_ov) = ov_guard.get(sid).copied().unwrap_or((None, None));
-                out.push((
-                    sid.clone(),
-                    handle.status.mode,
-                    p_ov,
-                    s_ov,
-                    Arc::clone(&handle.clear_lookahead),
-                    Arc::clone(&handle.clear_preload),
-                ));
+                out.push(sid.clone());
             }
             out
         };
 
-        for (sid, mode, p_ov, s_ov, clear_la, clear_pre) in targets {
-            let eff = self
-                .resolve_effective_lookahead(p_ov, s_ov)
-                .effective_for_mode(mode);
+        for sid in target_sids {
+            let sess_lock = self.session_lock(&sid).await;
+            let _sess_guard = sess_lock.lock().await;
+            let target_state = {
+                let guard = self.realtime_sessions.lock().await;
+                let ov_guard = self.session_lookahead_overrides.lock().await;
+                guard.get(&sid).and_then(|handle| {
+                    if handle.status.mode == RealtimeMode::Off || handle.status.needs_resync {
+                        return None;
+                    }
+                    let (p_ov, s_ov) = ov_guard.get(&sid).copied().unwrap_or((None, None));
+                    Some((
+                        handle.status.mode,
+                        handle.status.ai_paused,
+                        p_ov,
+                        s_ov,
+                        Arc::clone(&handle.clear_lookahead),
+                        Arc::clone(&handle.clear_preload),
+                    ))
+                })
+            };
+            let Some((mode, ai_paused, p_ov, s_ov, clear_la, clear_pre)) = target_state else {
+                drop(_sess_guard);
+                self.prune_session_lock_if_idle(&sid, Some(&sess_lock))
+                    .await;
+                continue;
+            };
+            let eff = if ai_paused {
+                LookaheadRuntimeConfig::off()
+            } else {
+                self.resolve_effective_lookahead(p_ov, s_ov)
+                    .effective_for_mode(mode)
+            };
             if eff.preset == LookaheadPreset::Off {
                 clear_la.store(true, Ordering::Relaxed);
             }
@@ -697,7 +711,60 @@ impl TranslationRuntime {
                     Duration::from_secs(5),
                 )
                 .await;
+            drop(_sess_guard);
+            self.prune_session_lock_if_idle(&sid, Some(&sess_lock))
+                .await;
         }
+    }
+
+    async fn pause_agent_lookahead_for_run(
+        &self,
+        sessions: &SessionManager,
+        session_id: &str,
+        run_id: u64,
+    ) -> bool {
+        let sess_lock = self.session_lock(session_id).await;
+        let _sess_guard = sess_lock.lock().await;
+        let should_send = {
+            let guard = self.realtime_sessions.lock().await;
+            guard.get(session_id).is_some_and(|h| {
+                h.run_id == run_id
+                    && h.status.mode != RealtimeMode::Off
+                    && h.status.ai_paused
+                    && !h.status.needs_resync
+            })
+        };
+        if !should_send {
+            drop(_sess_guard);
+            self.prune_session_lock_if_idle(session_id, Some(&sess_lock))
+                .await;
+            return false;
+        }
+        let sent = match sessions
+            .call(
+                session_id,
+                "translation.configure",
+                LookaheadRuntimeConfig::off().configure_payload(true, true, 2000),
+                Duration::from_secs(5),
+            )
+            .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                okm_core::logging::append_default_log(
+                    "warn",
+                    "ai-trans",
+                    &format!(
+                        "Failed to disable agent lookahead on ai_paused for {session_id}: {e}"
+                    ),
+                );
+                false
+            }
+        };
+        drop(_sess_guard);
+        self.prune_session_lock_if_idle(session_id, Some(&sess_lock))
+            .await;
+        sent
     }
 
     pub fn resolve_provider_and_key(
@@ -1466,22 +1533,25 @@ impl TranslationRuntime {
     ) -> Result<usize, String> {
         match Self::push_dictionary_to_session_detailed(sessions, session_id, dict).await {
             Ok(dict_size) => {
-                let updated = {
+                let (updated, resync_reconcile) = {
                     let mut guard = self.realtime_sessions.lock().await;
+                    let ov_guard = self.session_lookahead_overrides.lock().await;
                     let is_matching_off_placeholder = guard.get(session_id).is_some_and(|h| {
                         h.status.mode == RealtimeMode::Off
                             && h.status.needs_resync
                             && h.status.project_id == project_id
                     });
                     if is_matching_off_placeholder {
-                        guard.remove(session_id).map(|mut h| {
+                        let st = guard.remove(session_id).map(|mut h| {
                             h.status.dict_size = dict_size;
                             h.status.needs_resync = false;
                             h.status.last_error = None;
                             h.status
-                        })
+                        });
+                        (st, None)
                     } else {
-                        guard
+                        let mut reconcile = None;
+                        let st = guard
                             .get_mut(session_id)
                             .filter(|h| {
                                 h.status.mode != RealtimeMode::Off
@@ -1494,10 +1564,54 @@ impl TranslationRuntime {
                                 if was_needs_resync || !h.status.ai_paused {
                                     h.status.last_error = None;
                                 }
+                                if was_needs_resync {
+                                    let (p_ov, s_ov) =
+                                        ov_guard.get(session_id).copied().unwrap_or((None, None));
+                                    reconcile = Some((
+                                        h.status.mode,
+                                        h.status.ai_paused,
+                                        p_ov,
+                                        s_ov,
+                                        Arc::clone(&h.clear_lookahead),
+                                        Arc::clone(&h.clear_preload),
+                                    ));
+                                }
                                 h.status.clone()
-                            })
+                            });
+                        (st, reconcile)
                     }
                 };
+                if let Some((mode, ai_paused, p_ov, s_ov, clear_la, clear_pre)) = resync_reconcile {
+                    let eff = if ai_paused {
+                        LookaheadRuntimeConfig::off()
+                    } else {
+                        self.resolve_effective_lookahead(p_ov, s_ov)
+                            .effective_for_mode(mode)
+                    };
+                    if eff.preset == LookaheadPreset::Off {
+                        clear_la.store(true, Ordering::Relaxed);
+                    }
+                    if !eff.preload_scene {
+                        clear_pre.store(true, Ordering::Relaxed);
+                    }
+                    if let Err(e) = sessions
+                        .call(
+                            session_id,
+                            "translation.configure",
+                            eff.configure_payload(true, true, 2000),
+                            Duration::from_secs(5),
+                        )
+                        .await
+                    {
+                        okm_core::logging::append_default_log(
+                            "warn",
+                            "ai-trans",
+                            &format!(
+                                "Failed to reconcile translation.configure after resync for {session_id}: {e}"
+                            ),
+                        );
+                    }
+                }
                 if let (Some(app), Some(st)) = (app_handle, updated) {
                     let _ = app.emit("okm:realtime-translation", st);
                 }
@@ -2044,6 +2158,8 @@ impl TranslationRuntime {
             let mut max_concurrent: usize = 2;
             let mut consecutive_poll_errors = 0u32;
             let mut ai_paused = false;
+            let mut agent_lookahead_pause_pending = false;
+            let mut last_pause_retry = tokio::time::Instant::now();
             let mut set_entries_batches = 0u32;
             let mut exit_reason: Option<String> = None;
 
@@ -2057,6 +2173,19 @@ impl TranslationRuntime {
                 let resync_paused = runtime
                     .is_realtime_run_resync_paused(&session_id, run_id)
                     .await;
+                if ai_paused
+                    && agent_lookahead_pause_pending
+                    && !resync_paused
+                    && last_pause_retry.elapsed() >= Duration::from_secs(2)
+                {
+                    if runtime
+                        .pause_agent_lookahead_for_run(&sessions, &session_id, run_id)
+                        .await
+                    {
+                        agent_lookahead_pause_pending = false;
+                    }
+                    last_pause_retry = tokio::time::Instant::now();
+                }
                 if mode == RealtimeMode::LocalPlusAi && !ai_paused && !resync_paused {
                     while join_set.len() < max_concurrent {
                         let bg_limit = max_concurrent.saturating_sub(1).max(1);
@@ -2066,9 +2195,9 @@ impl TranslationRuntime {
                         let bg_slot_available = active_bg_batches < bg_limit;
                         let should_dispatch = !queues.pending_dialogue.is_empty()
                             || ui_ready
-                            || !queues.pending_lookahead_near.is_empty()
                             || (bg_slot_available
-                                && (!queues.pending_lookahead_far.is_empty()
+                                && (!queues.pending_lookahead_near.is_empty()
+                                    || !queues.pending_lookahead_far.is_empty()
                                     || !queues.pending_preload.is_empty()));
                         if !should_dispatch {
                             break;
@@ -2098,13 +2227,24 @@ impl TranslationRuntime {
                                         handle.status.clone()
                                     };
                                     let _ = app_handle.emit("okm:realtime-translation", updated);
+                                    agent_lookahead_pause_pending = true;
+                                    if runtime
+                                        .pause_agent_lookahead_for_run(&sessions, &session_id, run_id)
+                                        .await
+                                    {
+                                        agent_lookahead_pause_pending = false;
+                                    }
+                                    last_pause_retry = tokio::time::Instant::now();
                                     break;
                                 }
                             };
                         max_concurrent = p_cfg.concurrency.clamp(1, 3);
+                        if join_set.len() >= max_concurrent {
+                            break;
+                        }
                         let bg_limit_now = max_concurrent.saturating_sub(1).max(1);
-                        let far_max_items = p_cfg.batch_size.clamp(6, 12);
-                        let preload_max_items = p_cfg.batch_size.clamp(8, 15);
+                        let (far_max_items, preload_max_items) =
+                            realtime_bg_batch_limits(max_concurrent, p_cfg.batch_size);
                         let Some((batch_kind, raw_batch_items)) = queues.pop_next_batch(
                             ui_ready,
                             active_bg_batches < bg_limit_now,
@@ -2211,6 +2351,7 @@ impl TranslationRuntime {
                     Some(joined) = join_set.join_next(), if !join_set.is_empty() => {
                         let mut ai_done_now = 0usize;
                         let mut ai_err_now: Option<String> = None;
+                        let mut newly_ai_paused = false;
                         if let Ok((batch_kind, batch_items_queued, rt_gen, expected_tgt, batch_expected_revs, started, res)) = joined {
                             if batch_kind.is_background() {
                                 active_bg_batches = active_bg_batches.saturating_sub(1);
@@ -2239,9 +2380,10 @@ impl TranslationRuntime {
                                         break;
                                     }
                                     let mut delta = Map::new();
+                                    let caught_up_live;
                                     {
                                         let _io = runtime.project_io_lock.lock().await;
-                                        queues.finish_dispatched(&batch_items_queued);
+                                        caught_up_live = queues.finish_dispatched(&batch_items_queued);
                                         if runtime.current_project_generation(&project_id) != rt_gen {
                                             continue;
                                         }
@@ -2279,10 +2421,8 @@ impl TranslationRuntime {
                                                                 .get(&item.original)
                                                                 .and_then(|v| v.as_str())
                                                             {
-                                                                if is_realtime_dialogue_priority(
+                                                                if is_realtime_recent_context_eligible(
                                                                     &item.original,
-                                                                    &item.context,
-                                                                ) && !okm_core::ai_client::is_standalone_speaker_context(
                                                                     &item.context,
                                                                 ) {
                                                                     push_recent_dialogue_context(
@@ -2323,13 +2463,19 @@ impl TranslationRuntime {
                                         .is_realtime_run_resync_paused(&session_id, run_id)
                                         .await;
                                     if !delta.is_empty() && !resync_paused_now {
+                                        let silent_push = should_push_realtime_set_entries_silently(
+                                            batch_kind,
+                                            &caught_up_live,
+                                            &delta,
+                                        );
                                         match sessions
                                             .call(
                                                 &session_id,
                                                 "translation.setEntries",
                                                 json!({
                                                     "entries": Value::Object(delta),
-                                                    "replace": false
+                                                    "replace": false,
+                                                    "silent": silent_push
                                                 }),
                                                 Duration::from_secs(5),
                                             )
@@ -2350,7 +2496,7 @@ impl TranslationRuntime {
                                                             if has_err { "warn" } else { "info" },
                                                             "ai-trans",
                                                             &format!(
-                                                                "Realtime setEntries applied ({ai_done_now} entries, batch #{set_entries_batches}) for {session_id}: {dbg}"
+                                                                "Realtime setEntries applied ({ai_done_now} entries, silent={silent_push}, batch #{set_entries_batches}) for {session_id}: {dbg}"
                                                             ),
                                                         );
                                                     }
@@ -2371,6 +2517,9 @@ impl TranslationRuntime {
                                 Err(e) => {
                                     queues.finish_dispatched(&batch_items_queued);
                                     if matches!(e, okm_core::CoreError::AiFatal(_)) {
+                                        if !ai_paused {
+                                            newly_ai_paused = true;
+                                        }
                                         ai_paused = true;
                                         join_set.abort_all();
                                         active_bg_batches = 0;
@@ -2403,6 +2552,16 @@ impl TranslationRuntime {
                             break;
                         };
                         let _ = app_handle.emit("okm:realtime-translation", updated);
+                        if newly_ai_paused {
+                            agent_lookahead_pause_pending = true;
+                            if runtime
+                                .pause_agent_lookahead_for_run(&sessions, &session_id, run_id)
+                                .await
+                            {
+                                agent_lookahead_pause_pending = false;
+                            }
+                            last_pause_retry = tokio::time::Instant::now();
+                        }
                         continue;
                     }
                     _ = tokio::time::sleep(poll_wait) => {
@@ -2560,6 +2719,7 @@ impl TranslationRuntime {
                                 continue;
                             }
                             let mut instant_hits = Map::new();
+                            let mut has_live_instant_hit = false;
                             {
                                 let _io = runtime.project_io_lock.lock().await;
                                 match load_or_create_project(&project_id, &title) {
@@ -2626,6 +2786,9 @@ impl TranslationRuntime {
                                                 capture_gen,
                                                 |orig| runtime.current_entry_revision(&project_id, orig),
                                             );
+                                            if !live_hits.is_empty() {
+                                                has_live_instant_hit = true;
+                                            }
                                             for (k, v) in live_hits {
                                                 instant_hits.insert(k, v);
                                             }
@@ -2691,7 +2854,8 @@ impl TranslationRuntime {
                                         "translation.setEntries",
                                         json!({
                                             "entries": Value::Object(instant_hits),
-                                            "replace": false
+                                            "replace": false,
+                                            "silent": !has_live_instant_hit
                                         }),
                                         Duration::from_secs(5),
                                     )
@@ -2810,8 +2974,30 @@ impl RealtimeBatchKind {
     }
 
     fn is_background(self) -> bool {
-        matches!(self, Self::LookaheadFar | Self::Preload)
+        matches!(self, Self::LookaheadNear | Self::LookaheadFar | Self::Preload)
     }
+}
+
+fn realtime_bg_batch_limits(max_concurrent: usize, provider_batch_size: usize) -> (usize, usize) {
+    if max_concurrent <= 1 {
+        (
+            provider_batch_size.clamp(3, 5),
+            provider_batch_size.clamp(3, 6),
+        )
+    } else {
+        (
+            provider_batch_size.clamp(6, 12),
+            provider_batch_size.clamp(8, 15),
+        )
+    }
+}
+
+fn should_push_realtime_set_entries_silently(
+    batch_kind: RealtimeBatchKind,
+    caught_up_live: &HashSet<String>,
+    delta: &Map<String, Value>,
+) -> bool {
+    batch_kind.is_background() && !caught_up_live.iter().any(|orig| delta.contains_key(orig))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2847,6 +3033,7 @@ fn push_recent_dialogue_context(
 #[derive(Debug, Default)]
 struct RealtimeTranslationQueues {
     dispatched_in_flight: HashSet<String>,
+    live_waiting_inflight: HashSet<String>,
     queued_revs: HashMap<String, (u64, u64)>,
     pending_dialogue: Vec<QueuedRealtimeItem>,
     pending_ui: Vec<QueuedRealtimeItem>,
@@ -2858,6 +3045,7 @@ struct RealtimeTranslationQueues {
 impl RealtimeTranslationQueues {
     fn clear_all(&mut self) {
         self.dispatched_in_flight.clear();
+        self.live_waiting_inflight.clear();
         self.queued_revs.clear();
         self.pending_dialogue.clear();
         self.pending_ui.clear();
@@ -2881,10 +3069,22 @@ impl RealtimeTranslationQueues {
         }
     }
 
-    fn finish_dispatched(&mut self, batch: &[QueuedRealtimeItem]) {
+    fn finish_dispatched(&mut self, batch: &[QueuedRealtimeItem]) -> HashSet<String> {
+        let mut caught_up_live = HashSet::new();
         for item in batch {
             self.dispatched_in_flight.remove(&item.original);
+            if self.live_waiting_inflight.remove(&item.original) {
+                caught_up_live.insert(item.original.clone());
+            }
+            if item.original.contains('\n') {
+                for ln in item.original.lines() {
+                    if self.live_waiting_inflight.remove(ln) {
+                        caught_up_live.insert(ln.to_string());
+                    }
+                }
+            }
         }
+        caught_up_live
     }
 
     fn remove_from_vec(vec: &mut Vec<QueuedRealtimeItem>, original: &str) -> bool {
@@ -2954,31 +3154,47 @@ impl RealtimeTranslationQueues {
                 if let Some(gloss_tr) = proj.term_glossary.get(orig) {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
-            } else if mode == RealtimeMode::LocalPlusAi && !ai_paused {
-                if !orig.contains('\n') && multiline_sublines.contains(orig.as_str()) {
-                    continue;
+            } else if self.dispatched_in_flight.contains(orig) {
+                // Live gameplay caught up to an item currently in-flight (e.g. background lookahead/preload).
+                // Record it so that when the batch returns, setEntries refreshes live UI (silent=false).
+                self.live_waiting_inflight.insert(orig.clone());
+                continue;
+            } else {
+                if !orig.contains('\n')
+                    && self
+                        .dispatched_in_flight
+                        .iter()
+                        .any(|inf| inf.contains('\n') && inf.lines().any(|ln| ln == orig))
+                {
+                    // Live gameplay captured a subline of an in-flight multiline lookahead/preload block
+                    // (e.g. MV/MZ or RGSS Game_Message#add). Wake that batch's setEntries (silent=false)
+                    // if its split delta produces this subline, while still allowing fallback queueing
+                    // below in case the multiline AI output has a mismatched line count.
+                    self.live_waiting_inflight.insert(orig.clone());
                 }
-                if self.dispatched_in_flight.contains(orig) {
-                    continue;
-                }
-                // Promote out of any lower-priority lookahead/preload queue immediately.
-                Self::remove_from_vec(&mut self.pending_lookahead_near, orig);
-                Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
-                Self::remove_from_vec(&mut self.pending_preload, orig);
-                if self.has_in_live(orig) {
-                    continue;
-                }
-                let item = QueuedRealtimeItem {
-                    original: orig.clone(),
-                    context: ctx.clone(),
-                    allow_insert_on_save: false,
-                };
-                self.queued_revs
-                    .insert(orig.clone(), (capture_gen, get_current_rev(orig)));
-                if is_realtime_dialogue_priority(orig, ctx) {
-                    self.pending_dialogue.push(item);
-                } else {
-                    self.pending_ui.push(item);
+                if mode == RealtimeMode::LocalPlusAi && !ai_paused {
+                    if !orig.contains('\n') && multiline_sublines.contains(orig.as_str()) {
+                        continue;
+                    }
+                    // Promote out of any lower-priority lookahead/preload queue immediately.
+                    Self::remove_from_vec(&mut self.pending_lookahead_near, orig);
+                    Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
+                    Self::remove_from_vec(&mut self.pending_preload, orig);
+                    if self.has_in_live(orig) {
+                        continue;
+                    }
+                    let item = QueuedRealtimeItem {
+                        original: orig.clone(),
+                        context: ctx.clone(),
+                        allow_insert_on_save: false,
+                    };
+                    self.queued_revs
+                        .insert(orig.clone(), (capture_gen, get_current_rev(orig)));
+                    if is_realtime_dialogue_priority(orig, ctx) {
+                        self.pending_dialogue.push(item);
+                    } else {
+                        self.pending_ui.push(item);
+                    }
                 }
             }
         }
@@ -3198,7 +3414,7 @@ impl RealtimeTranslationQueues {
                 ),
             ));
         }
-        if !self.pending_lookahead_near.is_empty() {
+        if bg_slot_available && !self.pending_lookahead_near.is_empty() {
             return Some((
                 RealtimeBatchKind::LookaheadNear,
                 Self::drain_fifo(
@@ -3722,43 +3938,74 @@ fn apply_realtime_batch_items_guarded_in(
 }
 
 fn is_realtime_dialogue_priority(orig: &str, ctx: &str) -> bool {
-    if okm_core::ai_client::is_standalone_speaker_context(ctx) {
+    let c = ctx.trim();
+    if okm_core::ai_client::is_standalone_speaker_context(c) {
         return true;
     }
-    match ctx {
+    if c.starts_with("Window_Message.") || c.starts_with("Game_Message.") {
+        return true;
+    }
+    match c {
         "message"
         | "choice"
         | "speaker"
+        | "window"
+        | "window.expanded"
+        | "window.actorName"
+        | "window.partyName"
+        | "Window_Base.escape"
+        | "Window_Base.escape_expanded"
+        | "Window_Message"
+        | "Game_Message"
         | "tyrano.text"
         | "tyrano.glink"
         | "tyrano.link"
+        | "tyrano.button"
         | "tyrano.speaker"
-        | "Game_Message"
         | "renpy.say"
         | "renpy.who"
         | "renpy.menu"
         | "kag.ch"
         | "srpg.message"
         | "srpg.choice"
+        | "srpg.speaker"
         | "wolf.message"
         | "wolf.choice"
-        | "wolf.speaker"
-        | "srpg.speaker" => true,
+        | "wolf.speaker" => true,
         "renpy.text"
         | "renpy.string"
-        | "window"
+        | "renpy.screen"
+        | "drawText"
+        | "drawTextEx"
+        | "pixi.text"
         | "Window_Base.draw_text"
         | "Window_Base.draw_text_ex"
         | "Bitmap.draw_text"
         | "tyrano.ptext"
         | "srpg.drawText"
+        | "srpg.rangeText"
+        | "srpg.keyword"
+        | "srpg.title"
+        | "srpg.sign"
+        | "srpg.screenTop"
+        | "srpg.screenBottom"
         | "wolf.draw"
         | "wolf.parse" => {
             orig.chars().count() >= 24
-                || orig.contains(['.', '!', '?', '。', '！', '？', '…'])
+                || orig.contains(['.', '!', '?', '。', '！', '？', '…', '\n', '「', '」', '『', '』'])
         }
         _ => false,
     }
+}
+
+fn is_realtime_recent_context_eligible(orig: &str, ctx: &str) -> bool {
+    let c = ctx.trim();
+    if okm_core::ai_client::is_standalone_speaker_context(c)
+        || matches!(c, "window.actorName" | "window.partyName" | "tyrano.button")
+    {
+        return false;
+    }
+    is_realtime_dialogue_priority(orig, c)
 }
 
 #[cfg(test)]
@@ -6136,14 +6383,381 @@ mod tests {
         assert_eq!(queues.pending_lookahead_far.len(), 0);
         assert_eq!(queues.pending_lookahead_near[0].original, "BranchBLine1");
 
-        // When bg_slot_available=false, preload is held back
-        let (k3, b3) = queues.pop_next_batch(false, false, 10, 12).unwrap();
+        // When bg_slot_available=false, ALL background queues (LookaheadNear, LookaheadFar, Preload)
+        // are held back to preserve the live slot, while LiveDialogue still pops immediately.
+        assert!(queues.pop_next_batch(false, false, 10, 12).is_none());
+        let (k3, b3) = queues.pop_next_batch(false, true, 10, 12).unwrap();
         assert_eq!(k3, RealtimeBatchKind::LookaheadNear);
         assert_eq!(b3[0].original, "BranchBLine1");
-        assert!(queues.pop_next_batch(false, false, 10, 12).is_none());
         let (k4, b4) = queues.pop_next_batch(false, true, 10, 12).unwrap();
         assert_eq!(k4, RealtimeBatchKind::Preload);
         assert_eq!(b4[0].original, "MapLine2");
+    }
+
+    #[test]
+    fn live_waiting_inflight_catchup_flips_silent_push_to_false() {
+        let proj = TranslationProject::new("proj-catchup", "CatchUp");
+        let deleted = HashSet::new();
+        let mut queues = RealtimeTranslationQueues::default();
+
+        // Dispatch a LookaheadNear batch containing two lines
+        queues.enqueue_lookahead_items(
+            &proj,
+            &[
+                ("FutureLine1".into(), "message".into(), 1),
+                ("FutureLine2".into(), "message".into(), 2),
+            ],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+        );
+        let (kind, raw_batch) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        assert_eq!(kind, RealtimeBatchKind::LookaheadNear);
+        assert!(kind.is_background());
+        let (valid_batch, _) = queues.validate_for_dispatch(raw_batch, 0, &deleted, |_| 0);
+        assert_eq!(valid_batch.len(), 2);
+
+        // Before live catches up, completing a pure background batch pushes silently
+        let mut pure_delta = Map::new();
+        pure_delta.insert("FutureLine1".into(), Value::String("未来台词1".into()));
+        assert!(should_push_realtime_set_entries_silently(
+            kind,
+            &HashSet::new(),
+            &pure_delta
+        ));
+
+        // Player clicks ahead and displays FutureLine1 while the LookaheadNear batch is still in-flight!
+        let _hits = queues.enqueue_live_captured(
+            &proj,
+            &[("FutureLine1".into(), "message".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+        );
+        assert!(
+            queues.pending_dialogue.is_empty(),
+            "in-flight item must not be double-queued"
+        );
+        assert!(
+            queues.live_waiting_inflight.contains("FutureLine1"),
+            "caught-up in-flight line must be recorded in live_waiting_inflight"
+        );
+
+        // Batch returns -> finish_dispatched clears both sets and reports FutureLine1
+        let caught_up = queues.finish_dispatched(&valid_batch);
+        assert!(caught_up.contains("FutureLine1"));
+        assert!(queues.live_waiting_inflight.is_empty());
+        assert!(queues.dispatched_in_flight.is_empty());
+
+        // Because FutureLine1 is in delta, silent push MUST flip to false for immediate screen redraw!
+        assert!(!should_push_realtime_set_entries_silently(
+            kind,
+            &caught_up,
+            &pure_delta
+        ));
+
+        // If FutureLine1 was NOT in delta (only unrelated background line returned), stay silent!
+        let mut other_delta = Map::new();
+        other_delta.insert("FutureLine2".into(), Value::String("未来台词2".into()));
+        assert!(should_push_realtime_set_entries_silently(
+            kind,
+            &caught_up,
+            &other_delta
+        ));
+
+        // LiveDialogue / LiveUi are NEVER silent even with empty caught_up set
+        assert!(!should_push_realtime_set_entries_silently(
+            RealtimeBatchKind::LiveDialogue,
+            &HashSet::new(),
+            &pure_delta
+        ));
+        assert!(!should_push_realtime_set_entries_silently(
+            RealtimeBatchKind::LiveUi,
+            &HashSet::new(),
+            &pure_delta
+        ));
+
+        // Multiline-to-subline catch-up (e.g. MV/MZ or RGSS Game_Message#add capturing "Multi1"
+        // while joined "Multi1\nMulti2" is in-flight in a LookaheadNear batch):
+        queues.enqueue_lookahead_items(
+            &proj,
+            &[("Multi1\nMulti2".into(), "Game_Message".into(), 1)],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+        );
+        let (mkind, mraw) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        assert_eq!(mkind, RealtimeBatchKind::LookaheadNear);
+        let (mvalid, _) = queues.validate_for_dispatch(mraw, 0, &deleted, |_| 0);
+        let _ = queues.enqueue_live_captured(
+            &proj,
+            &[("Multi1".into(), "Game_Message".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+        );
+        assert!(
+            queues.live_waiting_inflight.contains("Multi1"),
+            "subline of in-flight multiline lookahead block must be recorded in live_waiting_inflight"
+        );
+        let m_caught = queues.finish_dispatched(&mvalid);
+        assert!(m_caught.contains("Multi1"));
+        assert!(queues.live_waiting_inflight.is_empty());
+        let mut split_delta = Map::new();
+        split_delta.insert("Multi1\nMulti2".into(), Value::String("译1\n译2".into()));
+        split_delta.insert("Multi1".into(), Value::String("译1".into()));
+        split_delta.insert("Multi2".into(), Value::String("译2".into()));
+        assert!(
+            !should_push_realtime_set_entries_silently(mkind, &m_caught, &split_delta),
+            "multiline lookahead batch yielding caught-up subline in delta must flip silent to false"
+        );
+        let mut unsplit_delta = Map::new();
+        unsplit_delta.insert("Multi1\nMulti2".into(), Value::String("合并译文".into()));
+        assert!(
+            should_push_realtime_set_entries_silently(mkind, &m_caught, &unsplit_delta),
+            "if multiline output could not split into the caught-up subline, keep background silent"
+        );
+    }
+
+    #[test]
+    fn single_concurrency_caps_bg_batches_and_dialogue_priority_covers_all_engines() {
+        // Single-concurrency (Ollama / SakuraLLM local GPU) caps background batches tightly
+        assert_eq!(realtime_bg_batch_limits(1, 1), (3, 3));
+        assert_eq!(realtime_bg_batch_limits(1, 4), (4, 4));
+        assert_eq!(realtime_bg_batch_limits(1, 12), (5, 6));
+        assert_eq!(realtime_bg_batch_limits(1, 30), (5, 6));
+
+        // Multi-concurrency allows larger background throughput
+        assert_eq!(realtime_bg_batch_limits(2, 2), (6, 8));
+        assert_eq!(realtime_bg_batch_limits(2, 10), (10, 10));
+        assert_eq!(realtime_bg_batch_limits(3, 25), (12, 15));
+
+        // LookaheadNear is classified as background so max_concurrent >= 2 always reserves 1 live slot
+        assert!(RealtimeBatchKind::LookaheadNear.is_background());
+        assert!(RealtimeBatchKind::LookaheadFar.is_background());
+        assert!(RealtimeBatchKind::Preload.is_background());
+        assert!(!RealtimeBatchKind::LiveDialogue.is_background());
+        assert!(!RealtimeBatchKind::LiveUi.is_background());
+
+        // Short unpunctuated dialogue across all 5 engines must route to pending_dialogue
+        for (line, ctx) in [
+            ("はい", "Window_Base.escape"),
+            ("了解", "Window_Base.escape_expanded"),
+            ("わかった", "Window_Message.refresh"),
+            ("うん", "Game_Message.add"),
+            ("そうか", "Game_Message"),
+            ("次へ", "tyrano.button"),
+            ("行く", "tyrano.link"),
+            ("うん", "window"),
+            ("主人公", "window.expanded"),
+            ("ハロルド", "window.actorName"),
+            ("テレーゼ", "window.partyName"),
+            ("了解", "srpg.message"),
+            ("戦う", "srpg.choice"),
+            ("勇者", "srpg.speaker"),
+            ("帝国軍が国境を越えた！", "srpg.screenTop"),
+            ("仲間が駆けつけた。", "srpg.screenBottom"),
+        ] {
+            assert!(
+                is_realtime_dialogue_priority(line, ctx),
+                "expected dialogue priority for ({line:?}, {ctx:?})"
+            );
+        }
+
+        // Short UI labels on generic draw/screen hooks must stay in pending_ui
+        for (label, ctx) in [
+            ("Start", "renpy.text"),
+            ("Options", "renpy.screen"),
+            ("HP", "drawText"),
+            ("Attack", "Window_Base.draw_text"),
+            ("Save", "tyrano.ptext"),
+            ("LV", "srpg.drawText"),
+            ("Turn 1", "srpg.screenTop"),
+        ] {
+            assert!(
+                !is_realtime_dialogue_priority(label, ctx),
+                "expected UI priority for ({label:?}, {ctx:?})"
+            );
+        }
+
+        // Standalone names/speakers & UI buttons must not pollute the 3-line recent dialogue prompt context
+        assert!(is_realtime_recent_context_eligible("わかった", "message"));
+        assert!(!is_realtime_recent_context_eligible("勇者", "speaker"));
+        assert!(!is_realtime_recent_context_eligible("ハロルド", "window.actorName"));
+        assert!(!is_realtime_recent_context_eligible("テレーゼ", "window.partyName"));
+        assert!(!is_realtime_recent_context_eligible("次へ", "tyrano.button"));
+    }
+
+    #[tokio::test]
+    async fn ai_paused_disables_agent_lookahead_and_sync_respects_paused_or_local_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "okm_rt_ai_paused_la_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let rt = TranslationRuntime::new_with_path(dir.join("ai_providers.json"));
+        rt.save_ai_global_prefs_with_lookahead(
+            "ja".into(),
+            "zh-CN".into(),
+            "rpg".into(),
+            String::new(),
+            Some(true),
+            Some(LookaheadPreset::Aggressive),
+            Some(true),
+        )
+        .unwrap();
+
+        let sessions = SessionManager::new();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let sid = sessions.register_channels("test", out_tx, in_rx).await;
+
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let fail_next_configure = Arc::new(AtomicBool::new(false));
+        let cap_cl = Arc::clone(&captured);
+        let fail_cl = Arc::clone(&fail_next_configure);
+        let responder = tokio::spawn(async move {
+            while let Some(raw) = out_rx.recv().await {
+                if let Ok(req) = serde_json::from_slice::<okm_protocol::JsonRpcRequest>(&raw) {
+                    if req.method == "translation.configure"
+                        && fail_cl.swap(false, Ordering::Relaxed)
+                    {
+                        let err = okm_protocol::JsonRpcResponse::err(
+                            req.id,
+                            -32000,
+                            "transient scene load timeout",
+                            None,
+                        );
+                        let _ = in_tx.send(serde_json::to_vec(&err).unwrap()).await;
+                        continue;
+                    }
+                    if req.method == "translation.configure" {
+                        cap_cl.lock().unwrap().push(req.params);
+                    }
+                    let resp = okm_protocol::JsonRpcResponse::ok(req.id, json!({ "ok": true }));
+                    let _ = in_tx.send(serde_json::to_vec(&resp).unwrap()).await;
+                }
+            }
+        });
+
+        let clear_la = Arc::new(AtomicBool::new(false));
+        let clear_pre = Arc::new(AtomicBool::new(false));
+        rt.realtime_sessions.lock().await.insert(
+            sid.clone(),
+            RealtimeSessionHandle {
+                run_id: 7,
+                cancel: Arc::new(AtomicBool::new(false)),
+                clear_lookahead: Arc::clone(&clear_la),
+                clear_preload: Arc::clone(&clear_pre),
+                title: "PausedTest".into(),
+                extra_glossary_path: None,
+                status: RealtimeTranslationStatus {
+                    session_id: sid.clone(),
+                    project_id: "p-pause".into(),
+                    mode: RealtimeMode::LocalPlusAi,
+                    provider_id: None,
+                    provider_name: None,
+                    ai_paused: true,
+                    needs_resync: false,
+                    dict_size: 10,
+                    hit_count: 0,
+                    miss_count: 0,
+                    captured_count: 0,
+                    ai_translated_count: 0,
+                    last_error: Some("fatal".into()),
+                },
+            },
+        );
+
+        // Stale run_id must NOT send translation.configure
+        assert!(!rt.pause_agent_lookahead_for_run(&sessions, &sid, 6).await);
+        // Active paused run_id MUST send lookahead=off, depth=0, preloadScene=false while keeping local translation enabled
+        assert!(rt.pause_agent_lookahead_for_run(&sessions, &sid, 7).await);
+        // Subsequent sync_lookahead_to_active_sessions while ai_paused=true must keep lookahead disabled
+        rt.sync_lookahead_to_active_sessions(
+            &sessions,
+            Some("p-pause"),
+            Some((Some(LookaheadPreset::Aggressive), Some(true))),
+        )
+        .await;
+        assert!(clear_la.swap(false, Ordering::Relaxed));
+        assert!(clear_pre.swap(false, Ordering::Relaxed));
+
+        // LocalOnly mode with ai_paused=false must also keep lookahead & preload disabled on sync
+        {
+            let mut guard = rt.realtime_sessions.lock().await;
+            let h = guard.get_mut(&sid).unwrap();
+            h.status.ai_paused = false;
+            h.status.mode = RealtimeMode::LocalOnly;
+        }
+        rt.sync_lookahead_to_active_sessions(
+            &sessions,
+            Some("p-pause"),
+            Some((Some(LookaheadPreset::Aggressive), Some(true))),
+        )
+        .await;
+
+        // If ai_paused triggers while needs_resync=true, pause_agent_lookahead_for_run defers,
+        // and apply_sync_session_dict_unlocked MUST reconcile translation.configure with lookahead OFF
+        // immediately once needs_resync clears!
+        {
+            let mut guard = rt.realtime_sessions.lock().await;
+            let h = guard.get_mut(&sid).unwrap();
+            h.status.mode = RealtimeMode::LocalPlusAi;
+            h.status.ai_paused = true;
+            h.status.needs_resync = true;
+        }
+        assert!(
+            !rt.pause_agent_lookahead_for_run(&sessions, &sid, 7).await,
+            "must skip configure while needs_resync=true"
+        );
+        let resync_dict = HashMap::from([("Hello".to_string(), "你好".to_string())]);
+        let synced = rt
+            .apply_sync_session_dict_unlocked(None, &sessions, &sid, "p-pause", &resync_dict)
+            .await
+            .unwrap();
+        assert_eq!(synced, 1);
+        assert!(clear_la.swap(false, Ordering::Relaxed));
+        assert!(clear_pre.swap(false, Ordering::Relaxed));
+
+        // Transient IPC failure on pause_agent_lookahead_for_run returns false so poller keeps retry pending,
+        // and succeeds cleanly on the subsequent retry!
+        fail_next_configure.store(true, Ordering::Relaxed);
+        assert!(
+            !rt.pause_agent_lookahead_for_run(&sessions, &sid, 7).await,
+            "transient IPC error must return false so poller retains retry state"
+        );
+        assert!(
+            rt.pause_agent_lookahead_for_run(&sessions, &sid, 7).await,
+            "subsequent retry must succeed and disable agent lookahead"
+        );
+
+        sessions.disconnect_session(&sid).await;
+        responder.abort();
+        let _ = responder.await;
+
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        for (idx, call) in calls.iter().enumerate() {
+            assert_eq!(call["enabled"], true, "call #{idx} must keep local translation enabled");
+            assert_eq!(call["captureUntranslated"], true, "call #{idx} must keep live capture enabled");
+            assert_eq!(call["lookaheadPreset"], "off", "call #{idx} must disable lookahead");
+            assert_eq!(call["lookaheadDepth"], 0, "call #{idx} must set depth=0");
+            assert_eq!(call["lookaheadBranchPeek"], 0, "call #{idx} must set branchPeek=0");
+            assert_eq!(call["preloadScene"], false, "call #{idx} must disable preloadScene");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
