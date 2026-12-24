@@ -2543,3 +2543,187 @@ fn review24_fresh_extract_protects_other_session_pending_and_repause_does_not_le
         "transient cross-session pending_b.zip leaked into child session protected_paths"
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn review24_rename_retains_unicode_case_variants_or_source() {
+    let temp = TempDir::new("unicode_members");
+    let dir = temp.path();
+    let src = dir.join("part.zip");
+    let data = build_test_zip(
+        &[("École.txt", b"first"), ("école.txt", b"second")], None, false,
+    );
+    fs::write(&src, &data).unwrap();
+    let mut req = default_req(&src, Some(dir));
+    req.conflict = ConflictPolicy::Rename;
+    req.reuse_exact_out_dir = true;
+    req.delete_source_on_success = true;
+    let r = extract_universal(
+        &src, &req, &UnpackSettings::default(), &audit_zip_engines(), &[],
+        1, 1, "unicode", &AtomicBool::new(false), |_| {},
+    );
+    let items: Vec<_> = fs::read_dir(dir).unwrap().flatten()
+        .filter_map(|e| fs::read(e.path()).ok()).collect();
+    assert!(
+        items.contains(&data)
+            || (items.contains(&b"first".to_vec()) && items.contains(&b"second".to_vec())),
+        "lost a member: ok={}, source={}, files={}, skipped={}, first={}, second={}",
+        r.ok, src.exists(), r.files, r.skipped_conflicts,
+        items.contains(&b"first".to_vec()), items.contains(&b"second".to_vec()),
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn review24_unicode_case_variants_skip_and_overwrite_policies() {
+    let temp = TempDir::new("unicode_skip_overwrite");
+    let data = build_test_zip(
+        &[("École.txt", b"first"), ("école.txt", b"second")],
+        None,
+        false,
+    );
+
+    // Skip preserves first entry, counts skipped conflict, and keeps source archive.
+    let skip_dir = temp.path().join("skip");
+    fs::create_dir_all(&skip_dir).unwrap();
+    let skip_src = skip_dir.join("part.zip");
+    fs::write(&skip_src, &data).unwrap();
+    let mut skip_req = default_req(&skip_src, Some(&skip_dir));
+    skip_req.conflict = ConflictPolicy::Skip;
+    skip_req.reuse_exact_out_dir = true;
+    skip_req.delete_source_on_success = true;
+    let r_skip = extract_universal(
+        &skip_src,
+        &skip_req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "unicode-skip",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(r_skip.ok);
+    assert_eq!(r_skip.skipped_conflicts, 1);
+    assert!(skip_src.exists(), "Skip duplicate must retain source archive");
+    assert_eq!(fs::read(skip_dir.join("École.txt")).unwrap(), b"first");
+
+    // Overwrite keeps second entry and retains source archive.
+    let ow_dir = temp.path().join("ow");
+    fs::create_dir_all(&ow_dir).unwrap();
+    let ow_src = ow_dir.join("part.zip");
+    fs::write(&ow_src, &data).unwrap();
+    let mut ow_req = default_req(&ow_src, Some(&ow_dir));
+    ow_req.conflict = ConflictPolicy::Overwrite;
+    ow_req.reuse_exact_out_dir = true;
+    ow_req.delete_source_on_success = true;
+    let r_ow = extract_universal(
+        &ow_src,
+        &ow_req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "unicode-ow",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(r_ow.ok);
+    assert!(ow_src.exists(), "Overwrite duplicate must retain source archive");
+    let contents: Vec<_> = fs::read_dir(&ow_dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| fs::read(e.path()).ok())
+        .collect();
+    assert!(contents.contains(&b"second".to_vec()));
+}
+
+#[cfg(windows)]
+#[test]
+fn review24_trailing_dot_space_collision_under_rename() {
+    let temp = TempDir::new("trailing_dot_rename");
+    let dir = temp.path();
+    let src = dir.join("dots.zip");
+    let data = build_test_zip(
+        &[("a.txt.", b"dot-first"), ("a.txt", b"plain-second")],
+        None,
+        false,
+    );
+    fs::write(&src, &data).unwrap();
+    let mut req = default_req(&src, Some(dir));
+    req.conflict = ConflictPolicy::Rename;
+    req.reuse_exact_out_dir = true;
+    req.delete_source_on_success = true;
+    let r = extract_universal(
+        &src,
+        &req,
+        &UnpackSettings::default(),
+        &audit_zip_engines(),
+        &[],
+        1,
+        1,
+        "trailing-dot",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(r.ok);
+    let contents: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| fs::read(e.path()).ok())
+        .collect();
+    assert!(
+        contents.contains(&b"dot-first".to_vec()) && contents.contains(&b"plain-second".to_vec()),
+        "trailing dot collision lost data: files={}",
+        r.files
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn review24_move_file_preserving_destination_refuses_overwrite() {
+    use super::pipeline::move_file_preserving_destination;
+    let temp = TempDir::new("no_replace_move");
+    let src = temp.path().join("src.txt");
+    let dst = temp.path().join("dst.txt");
+    fs::write(&src, b"NEW").unwrap();
+    fs::write(&dst, b"EXISTING").unwrap();
+    let err = move_file_preserving_destination(&src, &dst, false);
+    assert!(err.is_err(), "move with overwrite_existing=false must refuse overwrite on Windows");
+    assert_eq!(fs::read(&dst).unwrap(), b"EXISTING");
+    assert_eq!(fs::read(&src).unwrap(), b"NEW");
+}
+
+#[test]
+fn review24_seven_zip_tech_list_counts_regular_files_excluding_links() {
+    use super::engines::SevenZipTechListParser;
+    let mut parser = SevenZipTechListParser::default();
+    let lines = [
+        "----------",
+        "Path = dir",
+        "Folder = +",
+        "",
+        "Path = dir/file.txt",
+        "Folder = -",
+        "Size = 12",
+        "",
+        "Path = dir/sym.txt",
+        "Folder = -",
+        "Symbolic Link = file.txt",
+        "",
+        "Path = dir/hard.txt",
+        "Folder = -",
+        "Hard Link = dir/file.txt",
+        "",
+    ];
+    for line in lines {
+        parser.push_line(line);
+    }
+    let summary = parser.finish_summary();
+    assert_eq!(summary.total_entries, 4);
+    assert_eq!(summary.non_dir_non_link_entries, 1);
+    assert!(summary.entries.iter().find(|e| e.path == "dir/sym.txt").unwrap().is_link);
+    assert!(summary.entries.iter().find(|e| e.path == "dir/hard.txt").unwrap().is_link);
+}

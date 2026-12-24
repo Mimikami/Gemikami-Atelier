@@ -496,7 +496,7 @@ pub(super) fn compute_volume_group_relocations_with_limit(
     for (idx, (_, dst_path)) in dir_files.iter().enumerate() {
         if let Some(pv) = parse_volume_name(dst_path) {
             groups
-                .entry((pv.family, pv.stem.to_ascii_lowercase()))
+                .entry((pv.family, pv.stem.to_lowercase()))
                 .or_default()
                 .push(idx);
         }
@@ -512,7 +512,7 @@ pub(super) fn compute_volume_group_relocations_with_limit(
         let Some(name) = dst_path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let lower = name.to_ascii_lowercase();
+        let lower = name.to_lowercase();
         if let Some(stem_lower) = lower.strip_suffix(".rar") {
             if let Some(members) = groups.get_mut(&(VolumeFamily::RarOld, stem_lower.to_string())) {
                 members.push(idx);
@@ -657,7 +657,14 @@ pub(super) fn copy_file_to_temp_and_replace(
             fs::rename(&tmp, dst)
         }
     } else {
-        fs::rename(&tmp, dst)
+        #[cfg(windows)]
+        {
+            crate::storage::move_file_no_replace_windows(&tmp, dst)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp, dst)
+        }
     };
     if let Err(e) = replace_res {
         let _ = fs::remove_file(&tmp);
@@ -695,7 +702,14 @@ pub(super) fn move_file_preserving_destination(
             fs::rename(src, dst)
         }
     } else {
-        fs::rename(src, dst)
+        #[cfg(windows)]
+        {
+            crate::storage::move_file_no_replace_windows(src, dst)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(src, dst)
+        }
     };
 
     let final_res = match move_res {
@@ -1161,9 +1175,9 @@ fn find_inner_archives_in_files(
             }
             let dir_key = p
                 .parent()
-                .map(|d| d.to_string_lossy().to_ascii_lowercase())
+                .map(|d| d.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            let key = format!("{dir_key}|{:?}|{}", vset.family, vset.stem.to_ascii_lowercase());
+            let key = format!("{dir_key}|{:?}|{}", vset.family, vset.stem.to_lowercase());
             if vset.missing_indices.is_empty()
                 && !vset.has_external_siblings
                 && seen_vol_sets.insert(key)
@@ -1274,7 +1288,7 @@ pub(super) fn norm_file_key(path: &Path) -> String {
     });
     let s = resolved.to_string_lossy().replace('/', "\\");
     let stripped = s.strip_prefix("\\\\?\\").unwrap_or(&s);
-    stripped.to_ascii_lowercase()
+    stripped.to_lowercase()
 }
 
 fn collect_input_paths_with_volumes(path: &Path) -> Vec<PathBuf> {
@@ -2069,6 +2083,17 @@ fn summarize_engine_error(output: &str) -> String {
     } else {
         (0, false)
     };
+    let mut expected_regular_files: Option<usize> = if is_zip && analysis.volume_info.is_none() {
+        crate::unpacker::zip_fast::parse_zip_entries(&working_path)
+            .ok()
+            .map(|es| {
+                es.iter()
+                    .filter(|e| !e.is_dir && !e.is_symlink && !e.is_zip_slip)
+                    .count()
+            })
+    } else {
+        None
+    };
     let mut non_zip_dup_count = 0usize;
     if !is_zip && analysis.volume_info.is_none() {
         if let Some(sz) = engines
@@ -2089,17 +2114,19 @@ fn summarize_engine_error(output: &str) -> String {
                         listing.entries.len(),
                         listing.total_entries
                     ));
+                } else {
+                    expected_regular_files = Some(listing.non_dir_non_link_entries);
                 }
                 let mut seen_paths = HashSet::new();
                 for e in &listing.entries {
-                    if e.is_folder {
+                    if e.is_folder || e.is_link {
                         continue;
                     }
                     let key = e
                         .path
                         .replace('/', "\\")
                         .trim_matches('\\')
-                        .to_ascii_lowercase();
+                        .to_lowercase();
                     if !key.is_empty() && !seen_paths.insert(key) {
                         non_zip_dup_count += 1;
                     }
@@ -2360,6 +2387,18 @@ fn summarize_engine_error(output: &str) -> String {
         out.logs.push(format!(
             "警告：归档内存在 {non_zip_dup_count} 个重名成员，已禁止自动删除源压缩包"
         ));
+    }
+    if out.engine_used != "Built-in Rust ZIP" {
+        if let Some(expected) = expected_regular_files {
+            let actual = count_files_recursive(stage.path());
+            if actual < expected {
+                let missing = expected - actual;
+                out.internal_duplicate_names += missing;
+                out.logs.push(format!(
+                    "警告：外部引擎暂存文件数（{actual}）少于归档预期常规文件数（{expected}），可能存在文件系统重名覆盖或丢弃，已禁止自动删除源压缩包"
+                ));
+            }
+        }
     }
 
     // Commit staged files into out_dir with strict Zip-Slip & symlink guard

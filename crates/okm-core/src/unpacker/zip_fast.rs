@@ -7,7 +7,7 @@ use crate::CoreError;
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -594,24 +594,32 @@ fn safe_join_inside(root: &Path, raw_name: &str) -> Option<PathBuf> {
 fn norm_member_rel_key(raw: &str) -> String {
     let mut parts = Vec::new();
     for part in raw.replace('/', "\\").split('\\') {
-        if part.is_empty() || part == "." {
+        let trimmed = part.trim_end_matches(['.', ' ']);
+        if trimmed.is_empty() || trimmed == "." {
             continue;
         }
-        parts.push(part.to_ascii_lowercase());
+        parts.push(trimmed.to_lowercase());
     }
     parts.join("\\")
 }
 
 fn split_member_stem_and_ext(name: &str) -> (String, String) {
-    let lower = name.to_ascii_lowercase();
+    let clean = name.trim_end_matches(['.', ' ']);
     for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
-        if lower.ends_with(compound) && name.len() > compound.len() {
-            let cut = name.len() - compound.len();
-            return (name[..cut].to_string(), name[cut..].to_string());
+        if clean.len() > compound.len() {
+            let cut = clean.len() - compound.len();
+            if clean.is_char_boundary(cut) && clean[cut..].eq_ignore_ascii_case(compound) {
+                return (clean[..cut].to_string(), clean[cut..].to_string());
+            }
         }
     }
-    let p = Path::new(name);
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    let p = Path::new(clean);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .trim_end_matches(['.', ' ']);
+    let stem = if stem.is_empty() { "file" } else { stem };
     match p.extension().and_then(|s| s.to_str()) {
         Some(ext) if !ext.is_empty() => (stem.to_string(), format!(".{ext}")),
         _ => (stem.to_string(), String::new()),
@@ -784,11 +792,11 @@ pub fn extract_zip_builtin_with_policy(
                         "检测到归档内存在重名成员（{}），已按覆盖策略保留后者，并禁止自动删除源压缩包",
                         entry.name
                     ));
-                    orig_target
+                    orig_target.clone()
                 }
             }
         } else {
-            orig_target
+            orig_target.clone()
         };
 
         if let Some(parent) = target.parent() {
@@ -863,7 +871,86 @@ pub fn extract_zip_builtin_with_policy(
             raw_comp
         };
 
-        let mut dst = File::create(&target)?;
+        let mut actual_target = target;
+        let mut already_counted_dup = is_dup;
+        let mut dst = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&actual_target)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !already_counted_dup {
+                    report.internal_duplicate_names += 1;
+                    already_counted_dup = true;
+                }
+                match policy {
+                    ConflictPolicy::Skip => {
+                        report.skipped_conflicts += 1;
+                        report.duplicate_logs.push(format!(
+                            "归档内存在文件系统重名成员，已跳过重复项：{}",
+                            entry.name
+                        ));
+                        continue;
+                    }
+                    ConflictPolicy::Rename => {
+                        let mut opened = None;
+                        for _attempt in 0..64 {
+                            let (renamed_path, rel_renamed) =
+                                unique_member_path(&orig_target, stage_dir, &mut reserved_keys)?;
+                            if let Some(parent) = renamed_path.parent() {
+                                fs::create_dir_all(parent)?;
+                            }
+                            match OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&renamed_path)
+                            {
+                                Ok(file) => {
+                                    let rk = norm_member_rel_key(&rel_renamed);
+                                    written_keys.insert(rk);
+                                    report.duplicate_logs.push(format!(
+                                        "归档内存在文件系统重名成员，已重命名保留：{} -> {}",
+                                        entry.name, rel_renamed
+                                    ));
+                                    actual_target = renamed_path;
+                                    opened = Some(file);
+                                    break;
+                                }
+                                Err(re) if re.kind() == std::io::ErrorKind::AlreadyExists => {
+                                    continue;
+                                }
+                                Err(re) => return Err(re.into()),
+                            }
+                        }
+                        match opened {
+                            Some(file) => file,
+                            None => {
+                                return Err(CoreError::InvalidConfig(format!(
+                                    "无法为文件系统重名成员分配唯一文件名：{}",
+                                    entry.name
+                                )));
+                            }
+                        }
+                    }
+                    ConflictPolicy::Overwrite => {
+                        if actual_target.is_dir() {
+                            return Err(CoreError::InvalidConfig(format!(
+                                "归档成员与现有目录同名，无法覆盖：{}",
+                                entry.name
+                            )));
+                        }
+                        report.duplicate_logs.push(format!(
+                            "检测到归档内存在文件系统重名成员（{}），已按覆盖策略保留后者，并禁止自动删除源压缩包",
+                            entry.name
+                        ));
+                        File::create(&actual_target)?
+                    }
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let _ = already_counted_dup;
         let mut written = 0u64;
         let mut crc_state = 0xFFFF_FFFFu32;
         match actual_method {
@@ -905,7 +992,7 @@ pub fn extract_zip_builtin_with_policy(
         let computed_crc = crc_state ^ 0xFFFF_FFFF;
         // WinZip AE-2 omits CRC-32 (sets it to 0)
         if !(aes_strength != 0 && aes_ver == 2) && entry.crc32 != 0 && computed_crc != entry.crc32 {
-            let _ = fs::remove_file(&target);
+            let _ = fs::remove_file(&actual_target);
             return Err(CoreError::InvalidConfig("CRC-32 校验失败（可能密码错误或文件损坏）".into()));
         }
         report.files_extracted += 1;

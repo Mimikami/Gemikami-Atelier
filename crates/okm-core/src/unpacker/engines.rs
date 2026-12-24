@@ -52,6 +52,7 @@ pub struct TechnicalEntry {
     pub path: String,
     pub size: u64,
     pub is_folder: bool,
+    pub is_link: bool,
     pub encrypted: bool,
     pub method: String,
     pub volume_index: Option<u32>,
@@ -652,6 +653,7 @@ pub const MAX_TECH_LIST_ENTRIES: usize = 50_000;
 pub struct SevenZipListing {
     pub entries: Vec<TechnicalEntry>,
     pub total_entries: usize,
+    pub non_dir_non_link_entries: usize,
     pub truncated: bool,
     pub any_encrypted: bool,
     pub has_unsafe_entries: bool,
@@ -668,6 +670,7 @@ pub struct SevenZipTechListParser {
     in_entries: bool,
     top_volume_index: Option<u32>,
     total_entries: usize,
+    non_dir_non_link_entries: usize,
     truncated: bool,
     any_encrypted: bool,
     has_unsafe_entries: bool,
@@ -680,6 +683,9 @@ impl SevenZipTechListParser {
             return;
         }
         self.total_entries += 1;
+        if !entry.is_folder && !entry.is_link {
+            self.non_dir_non_link_entries += 1;
+        }
         if entry.encrypted {
             self.any_encrypted = true;
         }
@@ -736,6 +742,11 @@ impl SevenZipTechListParser {
                 match k {
                     "Size" => e.size = v.trim().parse::<u64>().unwrap_or(0),
                     "Folder" => e.is_folder = v.trim() == "+",
+                    "Symbolic Link" | "Hard Link" => {
+                        if !v.trim().is_empty() {
+                            e.is_link = true;
+                        }
+                    }
                     "Encrypted" => e.encrypted = v.trim() == "+",
                     "Method" => e.method = v.to_string(),
                     "Volume Index" => e.volume_index = v.trim().parse::<u32>().ok(),
@@ -778,6 +789,7 @@ impl SevenZipTechListParser {
         SevenZipListing {
             entries: self.items,
             total_entries: self.total_entries,
+            non_dir_non_link_entries: self.non_dir_non_link_entries,
             truncated: self.truncated,
             any_encrypted: self.any_encrypted,
             has_unsafe_entries: self.has_unsafe_entries,
@@ -1257,7 +1269,7 @@ pub fn extract_mkv_attachments_via_engine(
             .unwrap_or("attachment.bin");
         let mut safe_name = base_name.to_string();
         let mut idx = 2usize;
-        while !used_names.insert(safe_name.to_ascii_lowercase()) {
+        while !used_names.insert(safe_name.to_lowercase()) {
             safe_name = format!("{idx}_{base_name}");
             idx += 1;
         }

@@ -188,7 +188,7 @@ pub fn discover_volumes_in_set(
         return None;
     };
     let dir = path.parent()?;
-    let stem_lower = stem.to_ascii_lowercase();
+    let stem_lower = stem.to_lowercase();
     let mut found: BTreeMap<u32, PathBuf> = BTreeMap::new();
     let mut has_external_siblings = false;
 
@@ -198,20 +198,22 @@ pub fn discover_volumes_in_set(
             continue;
         }
         let matched_idx = if let Some(info) = parse_volume_name(&p) {
-            if info.family == family && info.stem.to_ascii_lowercase() == stem_lower {
+            if info.family == family && info.stem.to_lowercase() == stem_lower {
                 Some(info.index)
             } else {
                 None
             }
         } else if family == VolumeFamily::RarOld {
+            let expected_head = format!("{stem_lower}.rar");
             p.file_name()
                 .and_then(|s| s.to_str())
-                .filter(|n| n.eq_ignore_ascii_case(&format!("{stem}.rar")))
+                .filter(|n| n.to_lowercase() == expected_head)
                 .map(|_| 0)
         } else if family == VolumeFamily::ZipOld {
+            let expected_head = format!("{stem_lower}.zip");
             p.file_name()
                 .and_then(|s| s.to_str())
-                .filter(|n| n.eq_ignore_ascii_case(&format!("{stem}.zip")))
+                .filter(|n| n.to_lowercase() == expected_head)
                 .map(|_| 0)
         } else {
             None
@@ -401,7 +403,7 @@ fn norm_path_key(path: &Path) -> String {
     });
     let s = resolved.to_string_lossy().replace('/', "\\");
     let stripped = s.strip_prefix("\\\\?\\").unwrap_or(&s);
-    stripped.trim_end_matches('\\').to_ascii_lowercase()
+    stripped.trim_end_matches('\\').to_lowercase()
 }
 
 /// Expands directories, deduplicates sibling volumes into a single representative path,
@@ -444,7 +446,7 @@ pub fn aggregate_input_paths(inputs: &[PathBuf]) -> (Vec<PathBuf>, Vec<Vec<PathB
             .map(norm_path_key)
             .unwrap_or_default();
         if let Some(vset) = discover_volumes(&file) {
-            let set_key = format!("{dir_key}|{:?}|{}", vset.family, vset.stem.to_ascii_lowercase());
+            let set_key = format!("{dir_key}|{:?}|{}", vset.family, vset.stem.to_lowercase());
             if seen_sets.insert(set_key) {
                 if let Some((_, first)) = vset.entries.first() {
                     primary_paths.push(first.clone());
