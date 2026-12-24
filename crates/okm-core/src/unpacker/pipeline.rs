@@ -51,6 +51,8 @@ pub struct ResumeSession {
     pub token: String,
     pub protected_paths: HashSet<String>,
     pub pending_paths: HashSet<String>,
+    #[serde(default)]
+    pub pending_raw_paths: HashMap<String, String>,
     pub output_dir_key: String,
     pub created_at_secs: u64,
 }
@@ -102,6 +104,16 @@ impl ResumeSessionStore {
         pending_paths: HashSet<String>,
         output_dir_key: String,
     ) -> String {
+        self.register_with_raw_paths(protected_paths, pending_paths, HashMap::new(), output_dir_key)
+    }
+
+    pub fn register_with_raw_paths(
+        &mut self,
+        protected_paths: HashSet<String>,
+        pending_paths: HashSet<String>,
+        pending_raw_paths: HashMap<String, String>,
+        output_dir_key: String,
+    ) -> String {
         let now = now_unix_secs();
         self.prune(now);
         let token = Uuid::new_v4().to_string();
@@ -109,6 +121,7 @@ impl ResumeSessionStore {
             token: token.clone(),
             protected_paths,
             pending_paths,
+            pending_raw_paths,
             output_dir_key,
             created_at_secs: now,
         });
@@ -116,6 +129,33 @@ impl ResumeSessionStore {
             self.prune(now);
         }
         token
+    }
+
+    pub fn active_pending_paths_excluding(
+        &self,
+        exclude_keys: &HashSet<String>,
+    ) -> HashSet<String> {
+        let now = now_unix_secs();
+        let mut active = HashSet::new();
+        for s in &self.sessions {
+            if now.saturating_sub(s.created_at_secs) > RESUME_SESSION_TTL_SECS {
+                continue;
+            }
+            for pending_key in &s.pending_paths {
+                if exclude_keys.contains(pending_key) {
+                    continue;
+                }
+                let exists = s
+                    .pending_raw_paths
+                    .get(pending_key)
+                    .map(|raw| Path::new(raw).exists())
+                    .unwrap_or_else(|| Path::new(pending_key).exists());
+                if exists {
+                    active.insert(pending_key.clone());
+                }
+            }
+        }
+        active
     }
 
     pub fn resolve_protected(
@@ -171,6 +211,7 @@ impl ResumeSessionStore {
             let matches_fallback =
                 target_tok.is_none() && s.output_dir_key == output_dir_key;
             if (matches_tok || matches_fallback) && s.pending_paths.remove(pending_key) {
+                s.pending_raw_paths.remove(pending_key);
                 changed = true;
             }
         }
@@ -2408,6 +2449,7 @@ where
         engines,
         dict_passwords,
         &HashSet::new(),
+        &HashSet::new(),
         false,
         None,
         item_index,
@@ -2426,6 +2468,7 @@ fn extract_universal_with_protected<F>(
     engines: &[EngineInfo],
     dict_passwords: &[String],
     extra_protected_keys: &HashSet<String>,
+    dynamic_protected_keys: &HashSet<String>,
     protect_existing_on_overwrite: bool,
     session_store: Option<&mut ResumeSessionStore>,
     item_index: usize,
@@ -2517,6 +2560,7 @@ where
         let mut consumed_inner: Vec<(PathBuf, Option<(u64, String)>)> = Vec::new();
         let mut layer_committed_files: Vec<PathBuf> = Vec::new();
         let mut layer_protected_keys: HashSet<String> = root_protected_keys.clone();
+        layer_protected_keys.extend(dynamic_protected_keys.iter().cloned());
         let mut layer_input_fps: HashMap<String, (u64, String)> = HashMap::new();
         for item in &current {
             for p in collect_input_paths_with_allowed_volumes(
@@ -2688,7 +2732,10 @@ where
                 break;
             }
             let inner_key = norm_file_key(&inner);
-            if root_protected_keys.contains(&inner_key) || layer_committed_keys.contains(&inner_key) {
+            if root_protected_keys.contains(&inner_key)
+                || dynamic_protected_keys.contains(&inner_key)
+                || layer_committed_keys.contains(&inner_key)
+            {
                 continue;
             }
             let identity_matches = expected_fp
@@ -2712,10 +2759,12 @@ where
             break;
         }
 
+        let mut scan_protected_keys = root_protected_keys.clone();
+        scan_protected_keys.extend(dynamic_protected_keys.iter().cloned());
         let next_round = find_inner_archives_in_files(
             &layer_committed_files,
             src,
-            &root_protected_keys,
+            &scan_protected_keys,
             &seen_fingerprints,
             &eff_settings,
         );
@@ -2768,20 +2817,22 @@ where
             .collect();
         result.ok = false;
         result.files = final_paths.len();
-        let pending_keys: HashSet<String> = result
-            .pending_password_paths
-            .iter()
-            .map(|p| norm_file_key(Path::new(p)))
-            .collect();
+        let mut pending_keys: HashSet<String> = HashSet::new();
+        let mut pending_raw_paths: HashMap<String, String> = HashMap::new();
+        for p in &result.pending_password_paths {
+            let pk = norm_file_key(Path::new(p));
+            pending_keys.insert(pk.clone());
+            pending_raw_paths.insert(pk, p.clone());
+        }
         let mut session_protected = root_protected_keys.clone();
         for pk in &pending_keys {
             session_protected.remove(pk);
         }
         let out_dir_key = norm_file_key(&out_dir);
         let token = if let Some(store) = session_store {
-            store.register(session_protected, pending_keys, out_dir_key)
+            store.register_with_raw_paths(session_protected, pending_keys, pending_raw_paths, out_dir_key)
         } else if let Ok(mut reg) = resume_registry().lock() {
-            reg.register(session_protected, pending_keys, out_dir_key)
+            reg.register_with_raw_paths(session_protected, pending_keys, pending_raw_paths, out_dir_key)
         } else {
             Uuid::new_v4().to_string()
         };
@@ -2942,6 +2993,12 @@ where
     let mut succeeded = 0usize;
     let mut failed = 0usize;
 
+    let has_explicit_token = req
+        .resume_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_resume_attempt = has_explicit_token || req.reuse_exact_out_dir;
+
     let mut handled_renamed: HashSet<String> = HashSet::new();
     for group in renamed_groups {
         if cancel.load(Ordering::Relaxed) {
@@ -2963,6 +3020,45 @@ where
             } else {
                 persistent_out_dir
             };
+            let group_pending_key = norm_file_key(orig_first);
+            let group_out_dir_key = norm_file_key(&safe_out_dir);
+            let mut group_protected = batch_protected_keys.clone();
+            let mut group_protect_existing_on_overwrite = false;
+            let mut group_matched_token: Option<String> = None;
+            let mut group_exclude_keys: HashSet<String> =
+                group.iter().map(|p| norm_file_key(p)).collect();
+            group_exclude_keys.insert(norm_file_key(&assembled.first_volume));
+            if is_resume_attempt {
+                let resolved = if let Some(store) = external_sessions.as_deref() {
+                    store.resolve_protected(req.resume_token.as_deref(), &group_pending_key, &group_out_dir_key)
+                } else {
+                    resume_registry().lock().ok().and_then(|reg| {
+                        reg.resolve_protected(req.resume_token.as_deref(), &group_pending_key, &group_out_dir_key)
+                    })
+                };
+                if let Some((tok, inherited)) = resolved {
+                    group_matched_token = Some(tok);
+                    for k in inherited {
+                        if !group_exclude_keys.contains(&k) {
+                            group_protected.insert(k);
+                        }
+                    }
+                } else if req.reuse_exact_out_dir
+                    && req.delete_source_on_success
+                    && req.conflict == ConflictPolicy::Overwrite
+                {
+                    group_protect_existing_on_overwrite = true;
+                }
+            }
+            let group_dynamic_protected = if let Some(store) = external_sessions.as_deref() {
+                store.active_pending_paths_excluding(&group_exclude_keys)
+            } else {
+                resume_registry()
+                    .lock()
+                    .ok()
+                    .map(|reg| reg.active_pending_paths_excluding(&group_exclude_keys))
+                    .unwrap_or_default()
+            };
             let mut sub_req = req.clone();
             if sub_req.manual_password.is_empty() && !matched_pw.is_empty() {
                 sub_req.manual_password = matched_pw;
@@ -2970,15 +3066,20 @@ where
             sub_req.out_root = Some(safe_out_dir.to_string_lossy().into_owned());
             sub_req.subfolder = false;
             sub_req.reuse_exact_out_dir = true;
-            sub_req.resume_token = None;
+            sub_req.resume_token = if is_resume_attempt {
+                group_matched_token.clone().or_else(|| req.resume_token.clone())
+            } else {
+                None
+            };
             let mut r = extract_universal_with_protected(
                 &assembled.first_volume,
                 &sub_req,
                 settings,
                 &engines,
                 ordered_passwords,
-                &batch_protected_keys,
-                false,
+                &group_protected,
+                &group_dynamic_protected,
+                group_protect_existing_on_overwrite,
                 external_sessions.as_deref_mut(),
                 1,
                 1,
@@ -2992,6 +3093,34 @@ where
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_string();
+            if is_resume_attempt && !r.ok && r.needs_password && !r.inner_paused && !r.cancelled {
+                r.inner_paused = true;
+                r.resume_token = group_matched_token.clone().or_else(|| req.resume_token.clone());
+                let src_str = orig_first.to_string_lossy().into_owned();
+                if !r
+                    .pending_password_paths
+                    .iter()
+                    .any(|p| norm_file_key(Path::new(p)) == group_pending_key)
+                {
+                    r.pending_password_paths.push(src_str);
+                }
+                r.output_dir = safe_out_dir.to_string_lossy().into_owned();
+            }
+            if r.ok && !r.inner_paused && !r.cancelled && is_resume_attempt {
+                if let Some(store) = external_sessions.as_deref_mut() {
+                    store.mark_pending_completed(
+                        group_matched_token.as_deref(),
+                        &group_pending_key,
+                        &group_out_dir_key,
+                    );
+                } else if let Ok(mut reg) = resume_registry().lock() {
+                    reg.mark_pending_completed(
+                        group_matched_token.as_deref(),
+                        &group_pending_key,
+                        &group_out_dir_key,
+                    );
+                }
+            }
             let orig_list: Vec<String> = group.iter().map(|p| p.display().to_string()).collect();
             r.logs.push(format!("原始改名分卷列表：{}", orig_list.join(", ")));
             if r.ok {
@@ -3017,10 +3146,6 @@ where
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let has_explicit_token = req
-        .resume_token
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty());
     for (idx, src) in targets.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
@@ -3029,13 +3154,17 @@ where
         let mut protect_existing_on_overwrite = false;
         let mut matched_token: Option<String> = None;
         let pending_key = norm_file_key(src);
-        let out_dir_key = norm_file_key(&resolve_output_dir(
+        let resolved_out_dir = resolve_output_dir(
             src,
             out_root_path.as_deref(),
             req.naming,
             req.subfolder,
-        ));
-        let is_resume_attempt = has_explicit_token || req.reuse_exact_out_dir;
+        );
+        let out_dir_key = norm_file_key(&resolved_out_dir);
+        let target_exclude_keys: HashSet<String> = collect_input_paths_with_volumes(src)
+            .into_iter()
+            .map(|p| norm_file_key(&p))
+            .collect();
         if is_resume_attempt {
             let resolved = if let Some(store) = external_sessions.as_deref() {
                 store.resolve_protected(req.resume_token.as_deref(), &pending_key, &out_dir_key)
@@ -3065,13 +3194,23 @@ where
                 protect_existing_on_overwrite = true;
             }
         }
-        let r = extract_universal_with_protected(
+        let dynamic_protected = if let Some(store) = external_sessions.as_deref() {
+            store.active_pending_paths_excluding(&target_exclude_keys)
+        } else {
+            resume_registry()
+                .lock()
+                .ok()
+                .map(|reg| reg.active_pending_paths_excluding(&target_exclude_keys))
+                .unwrap_or_default()
+        };
+        let mut r = extract_universal_with_protected(
             src,
             req,
             settings,
             &engines,
             ordered_passwords,
             &target_protected,
+            &dynamic_protected,
             protect_existing_on_overwrite,
             external_sessions.as_deref_mut(),
             idx + 1,
@@ -3080,6 +3219,19 @@ where
             cancel,
             &mut on_progress,
         );
+        if is_resume_attempt && !r.ok && r.needs_password && !r.inner_paused && !r.cancelled {
+            r.inner_paused = true;
+            r.resume_token = matched_token.clone().or_else(|| req.resume_token.clone());
+            let src_str = src.to_string_lossy().into_owned();
+            if !r
+                .pending_password_paths
+                .iter()
+                .any(|p| norm_file_key(Path::new(p)) == pending_key)
+            {
+                r.pending_password_paths.push(src_str);
+            }
+            r.output_dir = resolved_out_dir.to_string_lossy().into_owned();
+        }
         if r.ok && !r.inner_paused && !r.cancelled && is_resume_attempt {
             if let Some(store) = external_sessions.as_deref_mut() {
                 store.mark_pending_completed(

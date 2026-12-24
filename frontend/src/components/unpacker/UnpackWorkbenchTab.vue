@@ -89,6 +89,21 @@ const expandedLogs = ref<Record<string, boolean>>({});
 const addedExePaths = ref<Record<string, boolean>>({});
 const resumePasswords = ref<Record<string, string>>({});
 
+type ResumeMergeState =
+  | {
+      mode: "resume-card";
+      srcPath: string;
+      pendingPathKeys: string[];
+      fileName: string;
+      outputDir: string;
+    }
+  | {
+      mode: "retry-depth1";
+      targetSrcPaths: string[];
+    };
+
+let activeResumeMerge: ResumeMergeState | null = null;
+
 let unlistenDrag: (() => void) | null = null;
 let unlistenProgress: (() => void) | null = null;
 let unlistenFinished: (() => void) | null = null;
@@ -194,13 +209,16 @@ const hasNeedsPassword = computed(() =>
   Boolean(lastBatch.value?.results.some((r) => r.needsPassword))
 );
 
-async function startExtract(overridePaths?: string[]) {
+async function startExtract(overridePaths?: string[], preserveMerge = false) {
   const targets = overridePaths ?? analyses.value.map((a) => a.path);
   if (targets.length === 0 || running.value) return;
   persistPrefs();
   errorMsg.value = "";
   progress.value = null;
-  lastBatch.value = null;
+  if (!preserveMerge) {
+    activeResumeMerge = null;
+    lastBatch.value = null;
+  }
   running.value = true;
   try {
     await unpackStart({
@@ -215,6 +233,7 @@ async function startExtract(overridePaths?: string[]) {
       allowPackageUnpack: allowPackage.value,
     });
   } catch (err) {
+    activeResumeMerge = null;
     running.value = false;
     errorMsg.value = err instanceof Error ? err.message : String(err);
   }
@@ -227,6 +246,13 @@ async function resumeResultWithPassword(r: BatchExtractResult["results"][number]
   persistPrefs();
   errorMsg.value = "";
   progress.value = null;
+  activeResumeMerge = {
+    mode: "resume-card",
+    srcPath: r.srcPath,
+    pendingPathKeys: r.pendingPasswordPaths.map((p) => p.toLowerCase()),
+    fileName: r.fileName,
+    outputDir: r.outputDir,
+  };
   running.value = true;
   try {
     if (r.innerPaused && r.pendingPasswordPaths.length > 0) {
@@ -258,22 +284,160 @@ async function resumeResultWithPassword(r: BatchExtractResult["results"][number]
       });
     }
   } catch (err) {
+    activeResumeMerge = null;
     running.value = false;
     errorMsg.value = err instanceof Error ? err.message : String(err);
   }
 }
 
 async function retryFailedWithPassword() {
-  if (!lastBatch.value) return;
-  const firstPending = lastBatch.value.results.find((r) => r.needsPassword);
-  if (firstPending && firstPending.innerPaused && firstPending.pendingPasswordPaths.length > 0) {
-    await resumeResultWithPassword(firstPending, manualPassword.value);
+  if (!lastBatch.value || running.value) return;
+  const pausedCards = lastBatch.value.results.filter(
+    (r) => r.needsPassword && r.innerPaused && r.pendingPasswordPaths.length > 0
+  );
+  const depth1Failures = lastBatch.value.results.filter(
+    (r) => r.needsPassword && !r.innerPaused
+  );
+  if (pausedCards.length > 0) {
+    await resumeResultWithPassword(pausedCards[0], manualPassword.value);
     return;
   }
-  const retryPaths = lastBatch.value.results.filter((r) => r.needsPassword).map((r) => r.srcPath);
-  if (retryPaths.length > 0) {
-    await startExtract(retryPaths);
+  if (depth1Failures.length > 0) {
+    const retryPaths = depth1Failures.map((r) => r.srcPath);
+    activeResumeMerge = {
+      mode: "retry-depth1",
+      targetSrcPaths: retryPaths,
+    };
+    await startExtract(retryPaths, true);
   }
+}
+
+function handleUnpackFinished(payload: BatchExtractResult) {
+  const merge = activeResumeMerge;
+  activeResumeMerge = null;
+  if (merge && lastBatch.value) {
+    const nextResults = lastBatch.value.results.map((item) => ({ ...item }));
+    if (merge.mode === "resume-card") {
+      const idx = nextResults.findIndex((item) => item.srcPath === merge.srcPath);
+      if (idx >= 0) {
+        const prev = nextResults[idx];
+        const incoming = payload.results ?? [];
+        if (incoming.length === 0) {
+          nextResults[idx] = {
+            ...prev,
+            cancelled: payload.cancelled,
+          };
+        } else {
+          const resolvedKeys = new Set<string>();
+          for (const res of incoming) {
+            if (res.ok && !res.innerPaused && !res.cancelled) {
+              resolvedKeys.add(res.srcPath.toLowerCase());
+            }
+          }
+          const pendingSeen = new Set<string>();
+          const stillPending: string[] = [];
+          const pushPending = (p: string) => {
+            const key = p.toLowerCase();
+            if (!pendingSeen.has(key)) {
+              pendingSeen.add(key);
+              stillPending.push(p);
+            }
+          };
+          for (const p of prev.pendingPasswordPaths) {
+            if (!resolvedKeys.has(p.toLowerCase())) {
+              pushPending(p);
+            }
+          }
+          for (const res of incoming) {
+            if (res.needsPassword && res.innerPaused) {
+              for (const p of res.pendingPasswordPaths) {
+                pushPending(p);
+              }
+            }
+          }
+          const incomingGames = incoming.flatMap((x) => x.detectedGames ?? []);
+          const seenGames = new Set<string>();
+          const mergedGames = [...(prev.detectedGames ?? []), ...incomingGames].filter((g) => {
+            const gk = g.exePath.toLowerCase();
+            if (seenGames.has(gk)) return false;
+            seenGames.add(gk);
+            return true;
+          });
+          const anyCancelled = incoming.some((x) => x.cancelled);
+          const anyNeedsPw = stillPending.length > 0 || incoming.some((x) => x.needsPassword);
+          const allOk =
+            incoming.every((x) => x.ok) && stillPending.length === 0 && !anyCancelled;
+          const nextInnerPaused =
+            stillPending.length > 0 &&
+            (prev.innerPaused || incoming.some((x) => x.innerPaused));
+          const nextResumeToken =
+            incoming.find((x) => x.resumeToken)?.resumeToken ??
+            (stillPending.length > 0 ? prev.resumeToken : undefined);
+          nextResults[idx] = {
+            ...prev,
+            srcPath: merge.srcPath,
+            fileName: merge.fileName,
+            outputDir: merge.outputDir || prev.outputDir,
+            ok: allOk,
+            cancelled: anyCancelled,
+            needsPassword: anyNeedsPw,
+            innerPaused: nextInnerPaused,
+            pendingPasswordPaths: stillPending,
+            resumeToken: nextResumeToken,
+            blockedPackage: incoming.some((x) => x.blockedPackage),
+            layers: prev.layers + incoming.reduce((acc, x) => acc + x.layers, 0),
+            files: prev.files + incoming.reduce((acc, x) => acc + x.files, 0),
+            skippedConflicts:
+              prev.skippedConflicts + incoming.reduce((acc, x) => acc + x.skippedConflicts, 0),
+            blockedEntries:
+              prev.blockedEntries + incoming.reduce((acc, x) => acc + x.blockedEntries, 0),
+            elapsedSec: Number(
+              (prev.elapsedSec + incoming.reduce((acc, x) => acc + x.elapsedSec, 0)).toFixed(2)
+            ),
+            passwordUsed: incoming.find((x) => x.passwordUsed)?.passwordUsed || prev.passwordUsed,
+            engineUsed: incoming.find((x) => x.engineUsed)?.engineUsed || prev.engineUsed,
+            message: incoming[incoming.length - 1]?.message || prev.message,
+            logs: [...(prev.logs ?? []), ...incoming.flatMap((x) => x.logs ?? [])],
+            detectedGames: mergedGames,
+          };
+        }
+      }
+    } else if (merge.mode === "retry-depth1") {
+      const targetSet = new Set(merge.targetSrcPaths.map((p) => p.toLowerCase()));
+      const incomingByKey = new Map<string, BatchExtractResult["results"][number]>();
+      for (const res of payload.results ?? []) {
+        incomingByKey.set(res.srcPath.toLowerCase(), res);
+      }
+      for (let i = 0; i < nextResults.length; i++) {
+        const key = nextResults[i].srcPath.toLowerCase();
+        if (targetSet.has(key) && incomingByKey.has(key)) {
+          nextResults[i] = incomingByKey.get(key)!;
+        }
+      }
+    }
+    const succeeded = nextResults.filter((r) => r.ok).length;
+    const failed = nextResults.length - succeeded;
+    const cancelled = Boolean(payload.cancelled || nextResults.some((r) => r.cancelled));
+    const warnings = [
+      ...(lastBatch.value.warnings ?? []),
+      ...(payload.warnings ?? []),
+    ];
+    lastBatch.value = {
+      taskId: payload.taskId || lastBatch.value.taskId,
+      succeeded,
+      failed,
+      cancelled,
+      results: nextResults,
+      warnings: warnings.length > 0 ? warnings : undefined,
+    };
+  } else {
+    lastBatch.value = payload;
+  }
+  if (payload.warnings && payload.warnings.length > 0) {
+    errorMsg.value = payload.warnings.join("；");
+  }
+  running.value = false;
+  progress.value = null;
 }
 
 async function handleCancel() {
@@ -302,12 +466,7 @@ onMounted(async () => {
       progress.value = event.payload;
     });
     unlistenFinished = await listen<BatchExtractResult>("unpack:finished", (event) => {
-      lastBatch.value = event.payload;
-      if (event.payload.warnings && event.payload.warnings.length > 0) {
-        errorMsg.value = event.payload.warnings.join("；");
-      }
-      running.value = false;
-      progress.value = null;
+      handleUnpackFinished(event.payload);
     });
   }
 });

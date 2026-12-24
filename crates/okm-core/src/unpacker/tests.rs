@@ -2321,3 +2321,225 @@ fn audit24_resume_protects_pending_sibling_inner_archive() {
     assert!(store.sessions.is_empty(), "session should be removed once all pending paths finish");
     assert_eq!(fs::read(&root).unwrap(), outer);
 }
+
+#[test]
+fn review24_wrong_password_retry_retains_outer_archive() {
+    use super::pipeline::{extract_batch_readonly_with_sessions, ResumeSessionStore};
+    let temp = TempDir::new("retry_outer");
+    let dir = temp.path();
+    let root = dir.join("game.zip");
+    let leaf = build_test_zip(&[("done.txt", b"ok")], None, false);
+    let inner = build_test_zip(&[("game.zip", &leaf)], Some("fixture"), false);
+    let original = build_test_zip(&[("part.zip", &inner)], None, false);
+    fs::write(&root, &original).unwrap();
+    let mut sessions = ResumeSessionStore::default();
+    let mut run = |req: &ExtractRequest| {
+        extract_batch_readonly_with_sessions(
+            req, &UnpackSettings::default(), &[], Some(&mut sessions),
+            "retry", &AtomicBool::new(false), |_| {},
+        ).results.remove(0)
+    };
+    let first = run(&default_req(&root, Some(dir)));
+    assert!(first.inner_paused && first.resume_token.is_some());
+
+    // Mirror resumeResultWithPassword for a custom shared output, subfolder off.
+    let retry = |r: &super::pipeline::SingleExtractResult, password: &str| {
+        let mut req = default_req(Path::new(&r.src_path), Some(dir));
+        req.manual_password = password.into();
+        if r.inner_paused && !r.pending_password_paths.is_empty() {
+            req.paths = r.pending_password_paths.clone();
+            req.out_root = Some(r.output_dir.clone());
+            req.reuse_exact_out_dir = true;
+            req.delete_source_on_success = true;
+            req.resume_token = r.resume_token.clone();
+        }
+        req
+    };
+    let rejected = run(&retry(&first, "wrong"));
+    assert!(rejected.needs_password);
+    assert_eq!(fs::read(&root).unwrap(), original);
+    let last = run(&retry(&rejected, "fixture"));
+    assert!(last.ok && fs::read(dir.join("done.txt")).unwrap() == b"ok");
+    assert!(
+        fs::read(&root).ok().as_ref() == Some(&original),
+        "successful retry lost outer input: exists={}, inner_paused={}, token={:?}",
+        root.exists(), rejected.inner_paused, rejected.resume_token,
+    );
+}
+
+#[test]
+fn review24_two_wrong_passwords_then_right_valid_and_orphaned_session() {
+    use super::pipeline::{extract_batch_readonly_with_sessions, ResumeSessionStore};
+    for clear_session in [false, true] {
+        let temp = TempDir::new(if clear_session { "retry_orphan" } else { "retry_two_wrong" });
+        let dir = temp.path();
+        let root = dir.join("game.zip");
+        let leaf = build_test_zip(&[("done.txt", b"ok")], None, false);
+        let inner = build_test_zip(&[("game.zip", &leaf)], Some("fixture"), false);
+        let original = build_test_zip(&[("part.zip", &inner)], None, false);
+        fs::write(&root, &original).unwrap();
+        let mut sessions = ResumeSessionStore::default();
+        let run = |sessions: &mut ResumeSessionStore, req: &ExtractRequest| {
+            extract_batch_readonly_with_sessions(
+                req,
+                &UnpackSettings::default(),
+                &[],
+                Some(sessions),
+                "retry2",
+                &AtomicBool::new(false),
+                |_| {},
+            )
+            .results
+            .remove(0)
+        };
+        let first = run(&mut sessions, &default_req(&root, Some(dir)));
+        assert!(first.inner_paused && first.resume_token.is_some());
+        if clear_session {
+            sessions.sessions.clear();
+        }
+        let build_retry = |r: &super::pipeline::SingleExtractResult, password: &str| {
+            let mut req = default_req(Path::new(&r.src_path), Some(dir));
+            req.manual_password = password.into();
+            assert!(r.inner_paused && !r.pending_password_paths.is_empty());
+            req.paths = r.pending_password_paths.clone();
+            req.out_root = Some(r.output_dir.clone());
+            req.reuse_exact_out_dir = true;
+            req.delete_source_on_success = true;
+            req.resume_token = r.resume_token.clone();
+            req
+        };
+        let bad1 = run(&mut sessions, &build_retry(&first, "bad1"));
+        assert!(bad1.needs_password && bad1.inner_paused);
+        assert_eq!(bad1.resume_token, first.resume_token);
+        assert_eq!(fs::read(&root).unwrap(), original);
+
+        let bad2 = run(&mut sessions, &build_retry(&bad1, "bad2"));
+        assert!(bad2.needs_password && bad2.inner_paused);
+        assert_eq!(bad2.resume_token, first.resume_token);
+        assert_eq!(fs::read(&root).unwrap(), original);
+
+        let good = run(&mut sessions, &build_retry(&bad2, "fixture"));
+        assert!(good.ok, "clear_session={clear_session}: {}", good.message);
+        assert_eq!(fs::read(dir.join("done.txt")).unwrap(), b"ok");
+        assert_eq!(
+            fs::read(&root).unwrap(),
+            original,
+            "outer archive lost with clear_session={clear_session}"
+        );
+    }
+}
+
+#[test]
+fn review24_resume_preserves_pending_files_from_other_results_in_batch() {
+    use super::pipeline::{extract_batch_readonly_with_sessions, ResumeSessionStore};
+    let temp = TempDir::new("resume_cross_result");
+    let dir = temp.path();
+    let a = dir.join("a.zip");
+    let b = dir.join("b.zip");
+    let nested = build_test_zip(&[("from_a.txt", b"one")], None, false);
+    let part_a = build_test_zip(&[("pending_b.zip", &nested)], Some("fixture"), false);
+    let part_b = build_test_zip(&[("from_b.txt", b"two")], Some("other"), false);
+    fs::write(&a, build_test_zip(&[("pending_a.zip", &part_a)], None, false)).unwrap();
+    fs::write(&b, build_test_zip(&[("pending_b.zip", &part_b)], None, false)).unwrap();
+    let mut sessions = ResumeSessionStore::default();
+    let mut run = |req: &ExtractRequest| {
+        extract_batch_readonly_with_sessions(
+            req, &UnpackSettings::default(), &[], Some(&mut sessions),
+            "cross-result", &AtomicBool::new(false), |_| {},
+        )
+    };
+    let mut req = default_req(&a, Some(dir));
+    req.paths.push(b.display().to_string());
+    let first = run(&req);
+    assert_eq!(first.results.len(), 2);
+    assert!(first.results.iter().all(|r| r.inner_paused));
+    let paused = first.results.iter().find(|r| r.src_path == a.display().to_string()).unwrap();
+    let pending_b = dir.join("pending_b.zip");
+    assert_eq!(fs::read(&pending_b).unwrap(), part_b);
+    let mut resume = default_req(Path::new(&paused.pending_password_paths[0]), Some(dir));
+    resume.manual_password = "fixture".into();
+    resume.reuse_exact_out_dir = true;
+    resume.delete_source_on_success = true;
+    resume.resume_token = paused.resume_token.clone();
+    let last = run(&resume);
+    assert_eq!(last.succeeded, 1);
+    assert!(
+        fs::read(&pending_b).ok().as_ref() == Some(&part_b),
+        "resuming a.zip lost pending_b.zip: exists={}, b.zip still present={}",
+        pending_b.exists(), b.exists(),
+    );
+}
+
+#[test]
+fn review24_fresh_extract_protects_other_session_pending_and_repause_does_not_leak_it() {
+    use super::pipeline::{extract_batch_readonly_with_sessions, norm_file_key, ResumeSessionStore};
+    let temp = TempDir::new("cross_session_dynamic");
+    let dir = temp.path();
+    let b = dir.join("b.zip");
+    let part_b = build_test_zip(&[("from_b.txt", b"two")], Some("pw_b"), false);
+    fs::write(&b, build_test_zip(&[("pending_b.zip", &part_b)], None, false)).unwrap();
+
+    let mut sessions = ResumeSessionStore::default();
+    let run = |sessions: &mut ResumeSessionStore, req: &ExtractRequest| {
+        extract_batch_readonly_with_sessions(
+            req,
+            &UnpackSettings::default(),
+            &[],
+            Some(sessions),
+            "dyn",
+            &AtomicBool::new(false),
+            |_| {},
+        )
+    };
+    let res_b = run(&mut sessions, &default_req(&b, Some(dir)));
+    assert!(res_b.results[0].inner_paused);
+    let pending_b = dir.join("pending_b.zip");
+    let pending_b_key = norm_file_key(&pending_b);
+    assert_eq!(fs::read(&pending_b).unwrap(), part_b);
+
+    // 1) Fresh non-resume extraction containing a file named pending_b.zip must NOT clobber Session B's pending file.
+    let c = dir.join("c.zip");
+    let c_inner = build_test_zip(&[("from_c.txt", b"three")], None, false);
+    fs::write(&c, build_test_zip(&[("pending_b.zip", &c_inner)], None, false)).unwrap();
+    let mut c_req = default_req(&c, Some(dir));
+    c_req.conflict = ConflictPolicy::Overwrite;
+    c_req.reuse_exact_out_dir = false;
+    let res_c = run(&mut sessions, &c_req);
+    assert_eq!(res_c.succeeded, 1);
+    assert_eq!(fs::read(&pending_b).unwrap(), part_b);
+
+    // 2) Multi-layer re-pause of Session A must protect pending_b.zip dynamically,
+    //    WITHOUT baking pending_b.zip into Session A's new child session's protected_paths.
+    let a = dir.join("a.zip");
+    let leaf_a = build_test_zip(&[("done_a.txt", b"ok_a")], Some("pw_a2"), false);
+    let mid_a = build_test_zip(
+        &[("pending_b.zip", &leaf_a)],
+        Some("pw_a1"),
+        false,
+    );
+    fs::write(&a, build_test_zip(&[("pending_a.zip", &mid_a)], None, false)).unwrap();
+    let res_a1 = run(&mut sessions, &default_req(&a, Some(dir)));
+    assert!(res_a1.results[0].inner_paused);
+    let tok_a1 = res_a1.results[0].resume_token.clone().unwrap();
+
+    let mut resume_a1 = default_req(Path::new(&res_a1.results[0].pending_password_paths[0]), Some(dir));
+    resume_a1.manual_password = "pw_a1".into();
+    resume_a1.conflict = ConflictPolicy::Overwrite;
+    resume_a1.reuse_exact_out_dir = true;
+    resume_a1.delete_source_on_success = true;
+    resume_a1.resume_token = Some(tok_a1);
+    let res_a2 = run(&mut sessions, &resume_a1);
+    assert!(res_a2.results[0].inner_paused);
+    let tok_a2 = res_a2.results[0].resume_token.clone().unwrap();
+    assert_eq!(fs::read(&pending_b).unwrap(), part_b);
+
+    let child_sess = sessions
+        .sessions
+        .iter()
+        .find(|s| s.token == tok_a2)
+        .expect("child session registered");
+    assert!(
+        !child_sess.protected_paths.contains(&pending_b_key),
+        "transient cross-session pending_b.zip leaked into child session protected_paths"
+    );
+}

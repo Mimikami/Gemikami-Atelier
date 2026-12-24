@@ -32,7 +32,7 @@ jobs:
           node agents/srpg/srpg-agent.test.mjs
           node agents/krkr/krkr-agent.test.mjs
           python agents/renpy/renpy_agent.test.py
-          node --test frontend/tests/workbench-audit24.test.mjs
+          node --test frontend/tests/workbench-audit24.test.mjs frontend/tests/unpacker-workbench-review24.test.mjs
 
       - name: Setup MSVC x64 environment
         uses: ilammy/msvc-dev-cmd@v1
