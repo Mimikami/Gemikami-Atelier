@@ -2573,7 +2573,8 @@ impl TranslationRuntime {
                                                 )
                                             })
                                             .collect();
-                                        match apply_realtime_batch_items_guarded_in(
+                                        match apply_realtime_batch_and_bump_revisions_in(
+                                            &runtime,
                                             &okm_core::storage::default_data_dir(),
                                             &project_id,
                                             &title,
@@ -2611,10 +2612,6 @@ impl TranslationRuntime {
                                                     }
                                                     delta = saved_delta;
                                                     ai_done_now = saved_done;
-                                                    runtime.bump_entry_revisions(
-                                                        &project_id,
-                                                        delta.keys().map(String::as_str),
-                                                    );
                                                     runtime.emit_project_updated(
                                                         &app_handle,
                                                         &project_id,
@@ -3299,6 +3296,16 @@ impl RealtimeTranslationQueues {
         }
     }
 
+    fn purge_unsent(&mut self, original: &str) {
+        Self::remove_from_vec(&mut self.pending_dialogue, original);
+        Self::remove_from_vec(&mut self.pending_ui, original);
+        Self::remove_from_vec(&mut self.pending_lookahead_near, original);
+        Self::remove_from_vec(&mut self.pending_lookahead_far, original);
+        Self::remove_from_vec(&mut self.pending_preload, original);
+        self.queued_revs.remove(original);
+        self.pending_requeue_after_inflight.remove(original);
+    }
+
     fn has_in_live(&self, original: &str) -> bool {
         self.pending_dialogue.iter().any(|it| it.original == original)
             || self.pending_ui.iter().any(|it| it.original == original)
@@ -3345,10 +3352,10 @@ impl RealtimeTranslationQueues {
                 continue;
             }
             if let Some(&existing_tr) = translated_map.get(orig.as_str()) {
-                self.pending_requeue_after_inflight.remove(orig);
+                self.purge_unsent(orig);
                 instant_hits.insert(orig.clone(), Value::String(existing_tr.to_string()));
             } else if locked_set.contains(orig.as_str()) {
-                self.pending_requeue_after_inflight.remove(orig);
+                self.purge_unsent(orig);
                 continue;
             } else if okm_core::ai_client::is_standalone_speaker_context(ctx)
                 && proj
@@ -3356,7 +3363,7 @@ impl RealtimeTranslationQueues {
                     .get(orig)
                     .is_some_and(|g| !g.trim().is_empty())
             {
-                self.pending_requeue_after_inflight.remove(orig);
+                self.purge_unsent(orig);
                 if let Some(gloss_tr) = proj.term_glossary.get(orig) {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
@@ -3399,17 +3406,26 @@ impl RealtimeTranslationQueues {
                     Self::remove_from_vec(&mut self.pending_lookahead_near, orig);
                     Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
                     Self::remove_from_vec(&mut self.pending_preload, orig);
+                    let cur_key = (capture_gen, get_current_rev(orig));
+                    let want_dialogue = is_realtime_dialogue_priority(orig, ctx);
                     if self.has_in_live(orig) {
-                        continue;
+                        let in_dialogue =
+                            self.pending_dialogue.iter().any(|it| it.original == *orig);
+                        let stale_rev = self.queued_revs.get(orig).copied() != Some(cur_key);
+                        let tier_upgrade = want_dialogue && !in_dialogue;
+                        if !stale_rev && !tier_upgrade {
+                            continue;
+                        }
+                        Self::remove_from_vec(&mut self.pending_dialogue, orig);
+                        Self::remove_from_vec(&mut self.pending_ui, orig);
                     }
                     let item = QueuedRealtimeItem {
                         original: orig.clone(),
                         context: ctx.clone(),
                         allow_insert_on_save: false,
                     };
-                    self.queued_revs
-                        .insert(orig.clone(), (capture_gen, get_current_rev(orig)));
-                    if is_realtime_dialogue_priority(orig, ctx) {
+                    self.queued_revs.insert(orig.clone(), cur_key);
+                    if want_dialogue {
                         self.pending_dialogue.push(item);
                     } else {
                         self.pending_ui.push(item);
@@ -3455,10 +3471,12 @@ impl RealtimeTranslationQueues {
                 continue;
             }
             if let Some(&existing_tr) = translated_map.get(orig.as_str()) {
+                self.purge_unsent(orig);
                 instant_hits.insert(orig.clone(), Value::String(existing_tr.to_string()));
                 continue;
             }
             if locked_set.contains(orig.as_str()) || deleted_originals.contains(orig) {
+                self.purge_unsent(orig);
                 continue;
             }
             if okm_core::ai_client::is_standalone_speaker_context(ctx)
@@ -3467,6 +3485,7 @@ impl RealtimeTranslationQueues {
                     .get(orig)
                     .is_some_and(|g| !g.trim().is_empty())
             {
+                self.purge_unsent(orig);
                 if let Some(gloss_tr) = proj.term_glossary.get(orig) {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
@@ -3475,31 +3494,58 @@ impl RealtimeTranslationQueues {
             if mode != RealtimeMode::LocalPlusAi || ai_paused {
                 continue;
             }
-            if self.dispatched_in_flight.contains(orig) || self.has_in_live(orig) {
+            if self.dispatched_in_flight.contains(orig) {
                 continue;
             }
-            let is_near = *distance <= LOOKAHEAD_NEAR_DISTANCE;
-            if is_near {
-                if self.pending_lookahead_near.iter().any(|it| it.original == *orig) {
+            let cur_key = (capture_gen, get_current_rev(orig));
+            if self.has_in_live(orig) {
+                if self.queued_revs.get(orig).copied() == Some(cur_key) {
                     continue;
                 }
+                // Stale live item must not block a fresh lookahead entry.
+                Self::remove_from_vec(&mut self.pending_dialogue, orig);
+                Self::remove_from_vec(&mut self.pending_ui, orig);
+                self.queued_revs.remove(orig);
+            }
+            let is_near = *distance <= LOOKAHEAD_NEAR_DISTANCE;
+            let allow_insert = !existing_set.contains(orig.as_str());
+            let existing_opt = if is_near {
+                self.pending_lookahead_near
+                    .iter_mut()
+                    .find(|it| it.original == *orig)
+            } else {
+                self.pending_lookahead_near
+                    .iter_mut()
+                    .find(|it| it.original == *orig)
+                    .or_else(|| {
+                        self.pending_lookahead_far
+                            .iter_mut()
+                            .find(|it| it.original == *orig)
+                    })
+            };
+            if let Some(existing) = existing_opt {
+                if self.queued_revs.get(orig).copied() != Some(cur_key)
+                    || existing.allow_insert_on_save != allow_insert
+                    || existing.context != *ctx
+                {
+                    existing.context = ctx.clone();
+                    existing.allow_insert_on_save = allow_insert;
+                    self.queued_revs.insert(orig.clone(), cur_key);
+                }
+                continue;
+            }
+            if is_near {
                 Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
                 Self::remove_from_vec(&mut self.pending_preload, orig);
             } else {
-                if self.pending_lookahead_near.iter().any(|it| it.original == *orig)
-                    || self.pending_lookahead_far.iter().any(|it| it.original == *orig)
-                {
-                    continue;
-                }
                 Self::remove_from_vec(&mut self.pending_preload, orig);
             }
             let item = QueuedRealtimeItem {
                 original: orig.clone(),
                 context: ctx.clone(),
-                allow_insert_on_save: !existing_set.contains(orig.as_str()),
+                allow_insert_on_save: allow_insert,
             };
-            self.queued_revs
-                .insert(orig.clone(), (capture_gen, get_current_rev(orig)));
+            self.queued_revs.insert(orig.clone(), cur_key);
             if is_near {
                 self.pending_lookahead_near.push(item);
             } else {
@@ -3544,10 +3590,12 @@ impl RealtimeTranslationQueues {
                 continue;
             }
             if let Some(&existing_tr) = translated_map.get(orig.as_str()) {
+                self.purge_unsent(orig);
                 instant_hits.insert(orig.clone(), Value::String(existing_tr.to_string()));
                 continue;
             }
             if locked_set.contains(orig.as_str()) || deleted_originals.contains(orig) {
+                self.purge_unsent(orig);
                 continue;
             }
             if okm_core::ai_client::is_standalone_speaker_context(ctx)
@@ -3556,6 +3604,7 @@ impl RealtimeTranslationQueues {
                     .get(orig)
                     .is_some_and(|g| !g.trim().is_empty())
             {
+                self.purge_unsent(orig);
                 if let Some(gloss_tr) = proj.term_glossary.get(orig) {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
@@ -3564,16 +3613,46 @@ impl RealtimeTranslationQueues {
             if mode != RealtimeMode::LocalPlusAi || ai_paused {
                 continue;
             }
-            if self.dispatched_in_flight.contains(orig) || self.has_in_any_pending(orig) {
+            if self.dispatched_in_flight.contains(orig) {
+                continue;
+            }
+            let cur_key = (capture_gen, get_current_rev(orig));
+            if self.has_in_live(orig) {
+                if self.queued_revs.get(orig).copied() == Some(cur_key) {
+                    continue;
+                }
+                Self::remove_from_vec(&mut self.pending_dialogue, orig);
+                Self::remove_from_vec(&mut self.pending_ui, orig);
+                self.queued_revs.remove(orig);
+            }
+            let allow_insert = !existing_set.contains(orig.as_str());
+            if let Some(existing) = self
+                .pending_lookahead_near
+                .iter_mut()
+                .find(|it| it.original == *orig)
+                .or_else(|| {
+                    self.pending_lookahead_far
+                        .iter_mut()
+                        .find(|it| it.original == *orig)
+                })
+                .or_else(|| self.pending_preload.iter_mut().find(|it| it.original == *orig))
+            {
+                if self.queued_revs.get(orig).copied() != Some(cur_key)
+                    || existing.allow_insert_on_save != allow_insert
+                    || existing.context != *ctx
+                {
+                    existing.context = ctx.clone();
+                    existing.allow_insert_on_save = allow_insert;
+                    self.queued_revs.insert(orig.clone(), cur_key);
+                }
                 continue;
             }
             let item = QueuedRealtimeItem {
                 original: orig.clone(),
                 context: ctx.clone(),
-                allow_insert_on_save: !existing_set.contains(orig.as_str()),
+                allow_insert_on_save: allow_insert,
             };
-            self.queued_revs
-                .insert(orig.clone(), (capture_gen, get_current_rev(orig)));
+            self.queued_revs.insert(orig.clone(), cur_key);
             self.pending_preload.push(item);
         }
         instant_hits
@@ -4070,6 +4149,35 @@ fn apply_realtime_batch_guarded_with_revs_in(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn apply_realtime_batch_and_bump_revisions_in(
+    runtime: &TranslationRuntime,
+    base_dir: &std::path::Path,
+    project_id: &str,
+    title: &str,
+    batch_items: &[QueuedRealtimeItem],
+    out: &BatchTranslateOutput,
+    expected_target_lang: Option<(&str, &str, &str)>,
+    entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
+    deleted_originals: Option<&HashSet<String>>,
+) -> Result<(usize, usize, Map<String, Value>, usize), String> {
+    let (added, updated, delta, persisted_keys, total) =
+        apply_realtime_batch_items_guarded_with_persisted_in(
+            base_dir,
+            project_id,
+            title,
+            batch_items,
+            out,
+            expected_target_lang,
+            entry_revs,
+            deleted_originals,
+        )?;
+    if added + updated > 0 {
+        runtime.bump_entry_revisions(project_id, persisted_keys.iter().map(String::as_str));
+    }
+    Ok((added, updated, delta, total))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_realtime_batch_items_guarded_in(
     base_dir: &std::path::Path,
     project_id: &str,
@@ -4080,12 +4188,37 @@ fn apply_realtime_batch_items_guarded_in(
     entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
     deleted_originals: Option<&HashSet<String>>,
 ) -> Result<(usize, usize, Map<String, Value>, usize), String> {
+    let (added, updated, delta, _persisted, total) =
+        apply_realtime_batch_items_guarded_with_persisted_in(
+            base_dir,
+            project_id,
+            title,
+            batch_items,
+            out,
+            expected_target_lang,
+            entry_revs,
+            deleted_originals,
+        )?;
+    Ok((added, updated, delta, total))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_realtime_batch_items_guarded_with_persisted_in(
+    base_dir: &std::path::Path,
+    project_id: &str,
+    title: &str,
+    batch_items: &[QueuedRealtimeItem],
+    out: &BatchTranslateOutput,
+    expected_target_lang: Option<(&str, &str, &str)>,
+    entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
+    deleted_originals: Option<&HashSet<String>>,
+) -> Result<(usize, usize, Map<String, Value>, HashSet<String>, usize), String> {
     let mut proj = load_or_create_project_in(base_dir, project_id, title)
         .map_err(|e| format!("读取翻译项目失败: {e}"))?;
     if let Some((exp_tgt, def_src, def_tgt)) = expected_target_lang {
         let (_, cur_tgt) = resolve_project_langs(&proj, def_src, def_tgt);
         if cur_tgt != exp_tgt {
-            return Ok((0, 0, Map::new(), proj.entries.len()));
+            return Ok((0, 0, Map::new(), HashSet::new(), proj.entries.len()));
         }
     }
     let now = now_unix_secs();
@@ -4212,7 +4345,7 @@ fn apply_realtime_batch_items_guarded_in(
         save_project_atomic_in(base_dir, &proj)
             .map_err(|e| format!("保存实时翻译失败: {e}"))?;
     }
-    Ok((staged_added, staged_updated, staged_delta, proj.entries.len()))
+    Ok((staged_added, staged_updated, staged_delta, explicit_delta_keys, proj.entries.len()))
 }
 
 fn is_realtime_dialogue_priority(orig: &str, ctx: &str) -> bool {
@@ -7565,6 +7698,335 @@ mod tests {
         );
 
         let _ = path;
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn review24_recapture_refreshes_a_queued_but_unsent_live_revision() {
+        let mut proj = TranslationProject::new("pending-live", "Pending");
+        let mut q = RealtimeTranslationQueues::default();
+        let key = "RetryLine";
+        let live = vec![(key.to_string(), "message".to_string())];
+        assert_eq!(merge_extracted_items(&mut proj, &live), 1);
+        q.enqueue_live_captured(&proj, &live, RealtimeMode::LocalPlusAi, false, 0, |_| 0);
+        // All worker slots are busy. Delete and recapture before initial dispatch.
+        proj.entries.clear();
+        assert_eq!(merge_extracted_items(&mut proj, &live), 1);
+        q.enqueue_live_captured(&proj, &live, RealtimeMode::LocalPlusAi, false, 0, |_| 1);
+        let mut dispatched = Vec::new();
+        while let Some((_, raw)) = q.pop_next_batch(true, true, 4, 4) {
+            let (valid, revs) = q.validate_for_dispatch(raw, 0, &HashSet::new(), |_| 1);
+            if !valid.is_empty() {
+                dispatched.push(revs[key]);
+                q.finish_dispatched(&valid);
+            }
+        }
+        assert_eq!(dispatched, vec![1], "live recapture was dropped before dispatch");
+    }
+
+    #[test]
+    fn review24_lookahead_and_preload_refresh_stale_rev_and_allow_insert() {
+        let mut proj = TranslationProject::new("la-refresh", "LARefresh");
+        let mut q = RealtimeTranslationQueues::default();
+        let key = "FutureLine";
+        // Seed as existing (allow_insert=false) in live queue at stale rev=0.
+        proj.entries.push(TranslationEntry {
+            original: key.into(),
+            translated: String::new(),
+            context: "ui".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        q.enqueue_live_captured(&proj, &[(key.into(), "ui".into())], RealtimeMode::LocalPlusAi, false, 0, |_| 0);
+        // Delete from project; fresh lookahead at rev=1 must evict stale live entry and set allow_insert_on_save=true.
+        proj.entries.clear();
+        q.enqueue_lookahead_items(
+            &proj,
+            &[(key.into(), "message".into(), 1)],
+            false,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 1,
+        );
+        let (_, batch) = q.pop_next_batch(true, true, 4, 4).expect("lookahead batch");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].context, "message");
+        assert!(batch[0].allow_insert_on_save);
+        assert_eq!(q.queued_revs.get(key).copied(), Some((0, 1)));
+        q.finish_dispatched(&batch);
+
+        // Preload refresh on stale queued preload item.
+        q.enqueue_preload_items(
+            &proj,
+            &[(key.into(), "ui".into())],
+            false,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 2,
+        );
+        q.enqueue_preload_items(
+            &proj,
+            &[(key.into(), "message".into())],
+            false,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 3,
+        );
+        let (_, pbatch) = q.pop_next_batch(true, true, 4, 4).expect("preload batch");
+        assert_eq!(pbatch.len(), 1);
+        assert_eq!(pbatch[0].context, "message");
+        assert!(pbatch[0].allow_insert_on_save);
+        assert_eq!(q.queued_revs.get(key).copied(), Some((0, 3)));
+    }
+
+    #[test]
+    fn review24_glossary_and_locked_hits_purge_unsent_and_ui_upgrades_to_dialogue() {
+        let mut proj = TranslationProject::new("purge-upgrade", "PurgeUpgrade");
+        let mut q = RealtimeTranslationQueues::default();
+
+        // 1) Locked hit purges previously queued unsent item.
+        let locked_key = "LockedLine";
+        q.enqueue_live_captured(
+            &proj,
+            &[(locked_key.into(), "message".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+        );
+        assert!(q.has_in_live(locked_key));
+        proj.entries.push(TranslationEntry {
+            original: locked_key.into(),
+            translated: String::new(),
+            context: "message".into(),
+            status: TranslationStatus::Untranslated,
+            locked: true,
+            warning: None,
+            updated_at: 1,
+        });
+        q.enqueue_live_captured(
+            &proj,
+            &[(locked_key.into(), "message".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 1,
+        );
+        assert!(!q.has_in_any_pending(locked_key));
+        assert!(!q.queued_revs.contains_key(locked_key));
+
+        // 2) Glossary speaker hit purges previously queued unsent item.
+        let spk = "Alice";
+        q.enqueue_live_captured(
+            &proj,
+            &[(spk.into(), "ui".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+        );
+        assert!(q.has_in_live(spk));
+        proj.term_glossary.insert(spk.into(), "爱丽丝".into());
+        let hits = q.enqueue_live_captured(
+            &proj,
+            &[(spk.into(), "speaker".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+        );
+        assert_eq!(hits.get(spk).and_then(|v| v.as_str()), Some("爱丽丝"));
+        assert!(!q.has_in_any_pending(spk));
+
+        // 3) Same revision promoted from ui -> dialogue upgrades queue tier and context.
+        let line = "PromoteMe";
+        q.enqueue_live_captured(
+            &proj,
+            &[(line.into(), "ui".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+        );
+        assert_eq!(q.pending_ui.len(), 1);
+        assert!(q.pending_dialogue.is_empty());
+        q.enqueue_live_captured(
+            &proj,
+            &[(line.into(), "message".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+        );
+        assert!(q.pending_ui.is_empty());
+        assert_eq!(q.pending_dialogue.len(), 1);
+        assert_eq!(q.pending_dialogue[0].context, "message");
+    }
+
+    #[test]
+    fn review24_multiline_delta_must_not_invalidate_an_inflight_explicit_line() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_cross_batch_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid = "cross-batch";
+        let rt = TranslationRuntime::new_with_path(base.join("ai.json"));
+        let mut p = TranslationProject::new(pid, "CrossBatch");
+        let mut q = RealtimeTranslationQueues::default();
+        let key = "Good morning";
+        let block = "Good morning\nSee you";
+        let live = vec![(key.to_string(), "message".to_string())];
+        q.enqueue_lookahead_items(
+            &p,
+            &[(block.into(), "message".into(), 1)],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+        );
+        let (_, raw) = q.pop_next_batch(true, true, 4, 4).unwrap();
+        let (bg, bg_revs) = q.validate_for_dispatch(raw, 0, &HashSet::new(), |_| 0);
+        // While background translation is running, an independent live request starts.
+        assert_eq!(merge_extracted_items(&mut p, &live), 1);
+        save_project_atomic_in(&base, &p).unwrap();
+        q.enqueue_live_captured(&p, &live, RealtimeMode::LocalPlusAi, false, 0, |_| 0);
+        let (_, raw) = q.pop_next_batch(true, true, 4, 4).unwrap();
+        let (fg, fg_revs) = q.validate_for_dispatch(raw, 0, &HashSet::new(), |_| 0);
+        assert_eq!(fg_revs[key], 0);
+
+        let mut output = BatchTranslateOutput::default();
+        output.translations.insert(0, "早安\n回头见".into());
+        q.finish_dispatched(&bg);
+        let (_, _, delta, _) = apply_realtime_batch_and_bump_revisions_in(
+            &rt,
+            &base,
+            pid,
+            "CrossBatch",
+            &bg,
+            &output,
+            None,
+            Some((&bg_revs, &bg_revs)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rt.current_entry_revision(pid, key), 0, "derived subline must not bump revision");
+        assert_eq!(rt.current_entry_revision(pid, block), 1, "persisted multiline block must bump revision");
+        let current = HashMap::from([(key.to_string(), rt.current_entry_revision(pid, key))]);
+        output.translations.insert(0, "早上好".into());
+        q.finish_dispatched(&fg);
+        let (_, updated, _, _) = apply_realtime_batch_and_bump_revisions_in(
+            &rt,
+            &base,
+            pid,
+            "CrossBatch",
+            &fg,
+            &output,
+            None,
+            Some((&fg_revs, &current)),
+            None,
+        )
+        .unwrap();
+        let loaded = load_or_create_project_in(&base, pid, "CrossBatch").unwrap();
+        let saved = to_dictionary_map(&loaded);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            saved.get(key).map(String::as_str),
+            Some("早上好"),
+            "temporary split={:?}, saved explicit updates={updated}, rev={current:?}",
+            delta.get(key)
+        );
+    }
+
+    #[test]
+    fn review24_multiline_both_orders_and_queued_unsent_fg_survives_bg() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_cross_order_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid_fg_first = "fg-first";
+        let pid_queued = "queued-survives";
+        let rt = TranslationRuntime::new_with_path(base.join("ai.json"));
+        let key = "Good morning";
+        let block = "Good morning\nSee you";
+        let live = vec![(key.to_string(), "message".to_string())];
+
+        // Order: fg -> bg
+        let mut p1 = TranslationProject::new(pid_fg_first, "FgFirst");
+        assert_eq!(merge_extracted_items(&mut p1, &live), 1);
+        save_project_atomic_in(&base, &p1).unwrap();
+        let fg_items = vec![QueuedRealtimeItem {
+            original: key.into(),
+            context: "message".into(),
+            allow_insert_on_save: false,
+        }];
+        let bg_items = vec![QueuedRealtimeItem {
+            original: block.into(),
+            context: "message".into(),
+            allow_insert_on_save: true,
+        }];
+        let mut fg_out = BatchTranslateOutput::default();
+        fg_out.translations.insert(0, "早上好".into());
+        let revs0 = HashMap::from([(key.into(), 0), (block.into(), 0)]);
+        apply_realtime_batch_and_bump_revisions_in(
+            &rt, &base, pid_fg_first, "FgFirst", &fg_items, &fg_out, None, Some((&revs0, &revs0)), None,
+        )
+        .unwrap();
+        let mut bg_out = BatchTranslateOutput::default();
+        bg_out.translations.insert(0, "早安\n回头见".into());
+        let cur_revs = HashMap::from([
+            (key.into(), rt.current_entry_revision(pid_fg_first, key)),
+            (block.into(), rt.current_entry_revision(pid_fg_first, block)),
+        ]);
+        let (_, _, bg_delta, _) = apply_realtime_batch_and_bump_revisions_in(
+            &rt, &base, pid_fg_first, "FgFirst", &bg_items, &bg_out, None, Some((&revs0, &cur_revs)), None,
+        )
+        .unwrap();
+        assert!(!bg_delta.contains_key(key), "derived subline must not override explicit fg");
+        let loaded1 = load_or_create_project_in(&base, pid_fg_first, "FgFirst").unwrap();
+        assert_eq!(to_dictionary_map(&loaded1).get(key).map(String::as_str), Some("早上好"));
+
+        // Queued-unsent fg survives bg completing first (rev stays 0).
+        let mut p2 = TranslationProject::new(pid_queued, "QueuedSurvives");
+        let mut q2 = RealtimeTranslationQueues::default();
+        assert_eq!(merge_extracted_items(&mut p2, &live), 1);
+        save_project_atomic_in(&base, &p2).unwrap();
+        q2.enqueue_live_captured(&p2, &live, RealtimeMode::LocalPlusAi, false, 0, |k| {
+            rt.current_entry_revision(pid_queued, k)
+        });
+        apply_realtime_batch_and_bump_revisions_in(
+            &rt, &base, pid_queued, "QueuedSurvives", &bg_items, &bg_out, None, Some((&revs0, &revs0)), None,
+        )
+        .unwrap();
+        let (_, raw_fg) = q2.pop_next_batch(true, true, 4, 4).expect("queued fg still present");
+        let (valid_fg, fg_revs2) = q2.validate_for_dispatch(raw_fg, 0, &HashSet::new(), |k| {
+            rt.current_entry_revision(pid_queued, k)
+        });
+        assert_eq!(valid_fg.len(), 1);
+        assert_eq!(fg_revs2[key], 0);
+        let cur2 = HashMap::from([(key.into(), rt.current_entry_revision(pid_queued, key))]);
+        apply_realtime_batch_and_bump_revisions_in(
+            &rt, &base, pid_queued, "QueuedSurvives", &valid_fg, &fg_out, None, Some((&fg_revs2, &cur2)), None,
+        )
+        .unwrap();
+        let loaded2 = load_or_create_project_in(&base, pid_queued, "QueuedSurvives").unwrap();
+        assert_eq!(to_dictionary_map(&loaded2).get(key).map(String::as_str), Some("早上好"));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
