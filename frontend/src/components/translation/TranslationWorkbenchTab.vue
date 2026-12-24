@@ -592,9 +592,15 @@ async function handleCancelBatch() {
 }
 
 type DeferredWaiter = { resolve: () => void; reject: (err: unknown) => void };
+type QueuedGlossarySave = {
+  title: string;
+  map: Record<string, string>;
+  version: number;
+  waiters: DeferredWaiter[];
+};
 const glossarySaveStateByProject: Record<
   string,
-  { inFlight: boolean; queued: DeferredWaiter[] }
+  { inFlight: boolean; queued: QueuedGlossarySave | null }
 > = {};
 const rowSaveStateByKey: Record<
   string,
@@ -612,7 +618,7 @@ const rowSaveStateByKey: Record<
 function getGlossarySaveState(pid: string) {
   let state = glossarySaveStateByProject[pid];
   if (!state) {
-    state = { inFlight: false, queued: [] };
+    state = { inFlight: false, queued: null };
     glossarySaveStateByProject[pid] = state;
   }
   return state;
@@ -630,15 +636,6 @@ function getRowSaveState(rowKey: string) {
 function snapshotGlossaryMap(): Record<string, string> {
   const map: Record<string, string> = {};
   for (const r of termRows.value) {
-    if (r.term.trim() && r.target.trim()) map[r.term.trim()] = r.target.trim();
-  }
-  return map;
-}
-
-function snapshotGlossaryMapFromDraft(pid: string): Record<string, string> {
-  const rows = glossaryDraftsByProject.value[pid] ?? [];
-  const map: Record<string, string> = {};
-  for (const r of rows) {
     if (r.term.trim() && r.target.trim()) map[r.term.trim()] = r.target.trim();
   }
   return map;
@@ -823,7 +820,7 @@ async function deleteRow(entry: TranslationEntry) {
 function runGlossarySaveTurn(
   pid: string,
   title: string,
-  state: { inFlight: boolean; queued: DeferredWaiter[] },
+  state: { inFlight: boolean; queued: QueuedGlossarySave | null },
   map: Record<string, string>,
   saveVersion: number,
   waiters: DeferredWaiter[],
@@ -840,16 +837,20 @@ function runGlossarySaveTurn(
   }
   return savePromise.then(
     async () => {
-      if (state.queued.length > 0) {
-        const nextWaiters = state.queued.splice(0);
-        const nextMap =
-          currentProject.value.id === pid
-            ? snapshotGlossaryMap()
-            : snapshotGlossaryMapFromDraft(pid);
-        const nextVersion = glossaryVersionByProject.value[pid] ?? 0;
+      if (state.queued) {
+        const next = state.queued;
+        state.queued = null;
         // Synchronously start next turn BEFORE resolving current turn so callers
-        // that await turn 1 and immediately inspect pending[1] never deadlock.
-        void runGlossarySaveTurn(pid, title, state, nextMap, nextVersion, nextWaiters, false);
+        // awaiting turn 1 and immediately releasing pending[1] never deadlock.
+        void runGlossarySaveTurn(
+          pid,
+          next.title,
+          state,
+          next.map,
+          next.version,
+          next.waiters,
+          false
+        );
         for (const w of waiters) w.resolve();
         return;
       }
@@ -872,14 +873,18 @@ function runGlossarySaveTurn(
       if (currentProject.value.id === pid) {
         errorMsg.value = err instanceof Error ? err.message : String(err);
       }
-      if (state.queued.length > 0) {
-        const nextWaiters = state.queued.splice(0);
-        const nextMap =
-          currentProject.value.id === pid
-            ? snapshotGlossaryMap()
-            : snapshotGlossaryMapFromDraft(pid);
-        const nextVersion = glossaryVersionByProject.value[pid] ?? 0;
-        void runGlossarySaveTurn(pid, title, state, nextMap, nextVersion, nextWaiters, true);
+      if (state.queued) {
+        const next = state.queued;
+        state.queued = null;
+        void runGlossarySaveTurn(
+          pid,
+          next.title,
+          state,
+          next.map,
+          next.version,
+          next.waiters,
+          true
+        );
         for (const w of waiters) w.resolve();
         return;
       }
@@ -892,22 +897,23 @@ function runGlossarySaveTurn(
 function handleSaveGlossaryTerms(): Promise<void> {
   const pid = currentProject.value.id;
   const title = currentProject.value.title;
+  const map = snapshotGlossaryMap();
+  const version = glossaryVersionByProject.value[pid] ?? 0;
   const state = getGlossarySaveState(pid);
   if (state.inFlight) {
     return new Promise<void>((resolve, reject) => {
-      state.queued.push({ resolve, reject });
+      if (state.queued) {
+        state.queued.title = title;
+        state.queued.map = map;
+        state.queued.version = version;
+        state.queued.waiters.push({ resolve, reject });
+      } else {
+        state.queued = { title, map, version, waiters: [{ resolve, reject }] };
+      }
     });
   }
   state.inFlight = true;
-  return runGlossarySaveTurn(
-    pid,
-    title,
-    state,
-    snapshotGlossaryMap(),
-    glossaryVersionByProject.value[pid] ?? 0,
-    [],
-    false
-  );
+  return runGlossarySaveTurn(pid, title, state, map, version, [], false);
 }
 
 async function handleImportFromFile() {

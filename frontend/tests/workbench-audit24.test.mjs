@@ -313,3 +313,62 @@ test("review24 overlapping saveRowTranslation calls on same row serialize and ke
   assert.equal(row.status, "reviewed");
   assert.equal(row.locked, true);
 });
+
+test("recheck24 double save on clean glossary then switch must not erase terms", async () => {
+  const disk = { audit24: { Town: "小镇", Forest: "森林" }, other: { Book: "书" } };
+  const writes = [];
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const ui = setupWorkbench({
+    async queryTranslationEntries(pid) {
+      return { entries: [], totalMatched: 0, termGlossary: { ...disk[pid] } };
+    },
+    async saveTermGlossary(pid, _title, map) {
+      writes.push([pid, { ...map }]);
+      await wait;
+      disk[pid] = { ...map };
+    },
+  });
+  await ui.loadEntries();
+  assert.equal(ui.termRows.value.length, 2);
+  assert.equal(ui.isGlossaryDirty.value, false);
+  const older = ui.handleSaveGlossaryTerms();
+  const newer = ui.handleSaveGlossaryTerms();
+  ui.store.activeTranslationProjectId = "other";
+  await vue.nextTick();
+  await ui.loadEntries();
+  release();
+  await Promise.all([older, newer]);
+  assert.deepEqual(disk.other, { Book: "书" });
+  assert.deepEqual(disk.audit24, { Town: "小镇", Forest: "森林" }, JSON.stringify(writes));
+});
+
+test("recheck24 queued glossary save must not commit a later unsaved edit", async () => {
+  let disk = { Town: "旧值" };
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const ui = setupWorkbench({
+    async queryTranslationEntries() {
+      return { entries: [], totalMatched: 0, termGlossary: { ...disk } };
+    },
+    async saveTermGlossary(_pid, _title, map) {
+      await wait;
+      disk = { ...map };
+    },
+  });
+  await ui.loadEntries();
+  ui.termRows.value[0].target = "城镇";
+  ui.markGlossaryDirty();
+  const older = ui.handleSaveGlossaryTerms();
+  ui.termRows.value[0].target = "小镇";
+  ui.markGlossaryDirty();
+  const newer = ui.handleSaveGlossaryTerms();
+  // Editing the next draft, no third save.
+  ui.termRows.value[0].target = "";
+  ui.markGlossaryDirty();
+  release();
+  await Promise.all([older, newer]);
+  assert.deepEqual({
+    disk, draft: ui.termRows.value[0]?.target, dirty: ui.isGlossaryDirty.value,
+  }, { disk: { Town: "小镇" }, draft: "", dirty: true });
+});
