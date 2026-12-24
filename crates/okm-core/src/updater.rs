@@ -509,9 +509,13 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
     if trimmed.is_empty() {
         return None;
     }
-    let (core, pre) = match trimmed.split_once('-') {
+    let without_build = trimmed
+        .split_once('+')
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed);
+    let (core, pre) = match without_build.split_once('-') {
         Some((c, p)) => (c, Some(p.to_string()).filter(|s| !s.is_empty())),
-        None => (trimmed, None),
+        None => (without_build, None),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
@@ -523,6 +527,37 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
     Some((major, minor, patch, pre))
 }
 
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (Some(pa), Some(pb)) => {
+                let a_num = !pa.is_empty() && pa.bytes().all(|c| c.is_ascii_digit());
+                let b_num = !pb.is_empty() && pb.bytes().all(|c| c.is_ascii_digit());
+                let ord = match (a_num, b_num) {
+                    (true, true) => {
+                        let na = pa.trim_start_matches('0');
+                        let nb = pb.trim_start_matches('0');
+                        let na = if na.is_empty() { "0" } else { na };
+                        let nb = if nb.is_empty() { "0" } else { nb };
+                        na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
+                    }
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => pa.cmp(pb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+        }
+    }
+}
+
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
     match (parse_semver(a), parse_semver(b)) {
         (Some((am, an, ap, apre)), Some((bm, bn, bp, bpre))) => {
@@ -530,7 +565,7 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Greater,
                 (Some(_), None) => Ordering::Less,
-                (Some(pa), Some(pb)) => pa.cmp(&pb),
+                (Some(pa), Some(pb)) => compare_prerelease(&pa, &pb),
             })
         }
         _ => a.trim().cmp(b.trim()),
@@ -2804,5 +2839,42 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&install_dir);
+    }
+
+    #[test]
+    fn audit24_numeric_prerelease_components_are_not_lexicographic() {
+        assert_eq!(
+            compare_versions("v0.3.5-rc.10", "0.3.5-rc.2"),
+            Ordering::Greater,
+        );
+        assert_eq!(
+            compare_versions("0.3.5-rc.02", "0.3.5-rc.2"),
+            Ordering::Equal,
+        );
+        assert_eq!(
+            compare_versions("1.0.0-alpha.1", "1.0.0-alpha.beta"),
+            Ordering::Less,
+        );
+        assert_eq!(
+            compare_versions("1.0.0-alpha", "1.0.0-alpha.1"),
+            Ordering::Less,
+        );
+        assert_eq!(compare_versions("1.0.0-beta", "1.0.0"), Ordering::Less);
+        assert_eq!(
+            compare_versions("1.0.0+build.1", "1.0.0+build.2"),
+            Ordering::Equal,
+        );
+        assert_eq!(
+            compare_versions("1.0.0-rc.1+sha.aaa", "1.0.0-rc.1+sha.bbb"),
+            Ordering::Equal,
+        );
+        assert_eq!(
+            compare_versions(
+                "1.0.0-rc.99999999999999999999999999",
+                "1.0.0-rc.100000000000000000000000000"
+            ),
+            Ordering::Less,
+        );
+        assert!(versions_match("1.0.0+meta1", "v1.0.0+meta2"));
     }
 }
