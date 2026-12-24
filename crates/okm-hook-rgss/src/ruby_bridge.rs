@@ -84,6 +84,9 @@ module OkmRgss
   @custom_names_gen = 0
   @custom_names_built_gen = -1
   @custom_names_ga_oid = nil
+  @custom_names_data_len = -1
+  @custom_names_non_null = -1
+  @custom_names_party_len = -1
   @custom_names_ts = 0.0
   @custom_names_map = {{}}
   @orig_font_default = nil
@@ -213,25 +216,47 @@ module OkmRgss
     (target_tpl || @trans_num_tpl)[okey] = tval
   end
 
+  def self.actor_object_id_safe(actor)
+    return 0 unless actor
+    aid = (actor.instance_variable_get(:@actor_id).to_i rescue 0)
+    return aid if aid > 0
+    if actor.respond_to?(:actor_id)
+      aid = (actor.actor_id.to_i rescue 0)
+      return aid if aid > 0
+    end
+    if actor.respond_to?(:id) && actor.class != Object
+      aid = (actor.id.to_i rescue 0)
+      return aid if aid > 0 && aid < 100000
+    end
+    0
+  rescue Exception
+    0
+  end
+
   def self.custom_actor_names_map
     return nil unless defined?($game_actors) && $game_actors && defined?($data_actors) && $data_actors.is_a?(Array)
     now = Time.now.to_f
     ga_oid = $game_actors.object_id
-    if @custom_names_ga_oid == ga_oid && @custom_names_built_gen == @custom_names_gen && (now - @custom_names_ts) < 0.5
+    data_arr = ($game_actors.instance_variable_get(:@data) rescue nil)
+    data_len = data_arr.is_a?(Array) ? data_arr.length : 0
+    non_null = 0
+    if data_arr.is_a?(Array)
+      data_arr.each {{ |a| non_null += 1 if a }}
+    end
+    mems = party_members
+    party_len = mems.is_a?(Array) ? mems.length : 0
+    if @custom_names_ga_oid == ga_oid && @custom_names_built_gen == @custom_names_gen && @custom_names_data_len == data_len && @custom_names_non_null == non_null && @custom_names_party_len == party_len && (now - @custom_names_ts) < 0.5
       return @custom_names_map
     end
     map = {{}}
     inspect_actor = lambda do |actor|
       next unless actor
-      aid = if actor.respond_to?(:id)
-              actor.id.to_i
-            else
-              (actor.instance_variable_get(:@actor_id).to_i rescue 0)
-            end
+      aid = actor_object_id_safe(actor)
       next if aid <= 0
       db_actor = $data_actors[aid]
       next unless db_actor
-      live_raw = actor.respond_to?(:name) ? (actor.name rescue nil) : (actor.instance_variable_get(:@name) rescue nil)
+      live_raw = (actor.instance_variable_get(:@name) rescue nil)
+      live_raw = (actor.name rescue nil) if !live_raw.is_a?(String) && actor.respond_to?(:name)
       next unless live_raw.is_a?(String)
       live_u8 = utf8_str(live_raw)
       live_trim = live_u8.strip
@@ -243,13 +268,15 @@ module OkmRgss
         map[live_trim] = true
       end
     end
-    data_arr = ($game_actors.instance_variable_get(:@data) rescue nil)
     if data_arr.is_a?(Array)
       data_arr.each {{ |a| inspect_actor.call(a) if a }}
     end
-    party_members.each {{ |a| inspect_actor.call(a) if a }}
+    mems.each {{ |a| inspect_actor.call(a) if a }} if mems.is_a?(Array)
     @custom_names_ga_oid = ga_oid
     @custom_names_built_gen = @custom_names_gen
+    @custom_names_data_len = data_len
+    @custom_names_non_null = non_null
+    @custom_names_party_len = party_len
     @custom_names_ts = now
     @custom_names_map = map
     map
@@ -279,7 +306,8 @@ module OkmRgss
     data_arr = ($game_actors.instance_variable_get(:@data) rescue nil)
     actor = data_arr.is_a?(Array) ? data_arr[id] : nil
     return false unless actor
-    live_raw = actor.respond_to?(:name) ? (actor.name rescue nil) : nil
+    live_raw = (actor.instance_variable_get(:@name) rescue nil)
+    live_raw = (actor.name rescue nil) if !live_raw.is_a?(String) && actor.respond_to?(:name)
     return false unless live_raw.is_a?(String)
     live_trim = utf8_str(live_raw).strip
     !live_trim.empty? && live_trim != db_trim
@@ -287,14 +315,62 @@ module OkmRgss
     false
   end
 
+  def self.has_translatable_chars?(s)
+    return false unless s.is_a?(String) && !s.empty?
+    return true if s =~ /[A-Za-z]/
+    cps = (s.unpack('U*') rescue [])
+    cps.any? {{ |cp| (cp >= 0x00C0 && cp <= 0x024F) || (cp >= 0x0400 && cp <= 0x04FF) || cp >= 0x3040 }}
+  rescue Exception
+    false
+  end
+
   def self.has_translatable_text_outside_escapes?(raw)
     return false unless raw.is_a?(String) && !raw.empty?
     s = utf8_str(raw)
-    s = s.gsub(/(?:\\|\x1b)[A-Za-z_]+(?:\[[^\]]*\]|<[^>]*>)/, '')
+    s = s.gsub(/(?:\\|\x1b)([A-Za-z_]+)(\[[^\]]*\]|<[^>]*>)/) do |m|
+      cmd = ($1 || '').downcase
+      arg = $2 || ''
+      if arg[0, 1] == '<' || cmd == 'name' || cmd == 'ruby' || cmd == 'rb' || cmd == 'r'
+        inner = arg.length >= 2 ? arg[1, arg.length - 2] : ''
+        inner_clean = inner.gsub(/(?:\\|\x1b)[A-Za-z_]+\[[^\]]*\]/, '')
+        has_translatable_chars?(inner_clean) ? (' ' + inner_clean + ' ') : ''
+      else
+        ''
+      end
+    end
     s = s.gsub(/(?:\\|\x1b)[nrgG.!|^<>{{}}$@\\]/, '')
-    !!(s =~ /[A-Za-z]/ || s.unpack('U*').any? {{ |cp| cp >= 0x3040 }})
+    has_translatable_chars?(s)
   rescue Exception
     true
+  end
+
+  def self.known_translated_output?(norm)
+    return false unless norm.is_a?(String) && !norm.empty?
+    return true if @trans_outputs && @trans_outputs[norm]
+    if norm.include?("\n") && @trans_outputs
+      lines = norm.split("\n")
+      non_empty = 0
+      lines.each do |ln|
+        next if ln.strip.empty?
+        non_empty += 1
+        return false unless @trans_outputs[ln]
+      end
+      return non_empty > 0
+    end
+    false
+  rescue Exception
+    false
+  end
+
+  def self.has_any_translated_output_line?(norm)
+    return false unless norm.is_a?(String) && norm.include?("\n") && @trans_outputs
+    norm.split("\n").each do |ln|
+      next if ln.strip.empty?
+      return true if @trans_outputs[ln] && !(@trans_dict && @trans_dict[ln])
+    end
+    false
+  rescue Exception
+    false
   end
 
   def self.translate_str(raw, ctx = 'rgss')
@@ -1025,7 +1101,7 @@ module OkmRgss
     end
     return nil if !lines || lines.empty?
     joined = lines.map {{ |l| utf8_str(l).gsub("\r\n", "\n").gsub("\r", "\n") }}.join("\n")
-    full_hit = @trans_dict[joined]
+    full_hit = lookup_translation_only(joined)
     return full_hit if full_hit && !full_hit.empty?
     changed = false
     out_lines = lines.map do |l|
@@ -1223,16 +1299,29 @@ module OkmRgss
       end
       hooked_any = true
     end
-    if defined?(Game_Actor) && Game_Actor.method_defined?(:name=) && !Game_Actor.method_defined?(:okm_orig_name_eq)
-      Game_Actor.class_eval do
-        alias_method :okm_orig_name_eq, :name=
-        def name=(val)
-          res = okm_orig_name_eq(val)
-          OkmRgss.instance_variable_set(:@custom_names_gen, OkmRgss.instance_variable_get(:@custom_names_gen).to_i + 1)
-          res
+    if defined?(Game_Actor)
+      if Game_Actor.method_defined?(:name=) && !Game_Actor.method_defined?(:okm_orig_name_eq)
+        Game_Actor.class_eval do
+          alias_method :okm_orig_name_eq, :name=
+          def name=(val)
+            res = okm_orig_name_eq(val)
+            OkmRgss.instance_variable_set(:@custom_names_gen, OkmRgss.instance_variable_get(:@custom_names_gen).to_i + 1)
+            res
+          end
         end
+        hooked_any = true
       end
-      hooked_any = true
+      if Game_Actor.method_defined?(:setup) && !Game_Actor.method_defined?(:okm_orig_actor_setup)
+        Game_Actor.class_eval do
+          alias_method :okm_orig_actor_setup, :setup
+          def setup(*args)
+            res = okm_orig_actor_setup(*args)
+            OkmRgss.instance_variable_set(:@custom_names_gen, OkmRgss.instance_variable_get(:@custom_names_gen).to_i + 1)
+            res
+          end
+        end
+        hooked_any = true
+      end
     end
     if defined?(Window_Base)
       if Window_Base.method_defined?(:actor_name) && !Window_Base.method_defined?(:okm_orig_actor_name)
@@ -1263,7 +1352,7 @@ module OkmRgss
             if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && res.is_a?(String) && !res.empty?
               mems = OkmRgss.party_members
               mem = (mems.is_a?(Array) && n.to_i >= 1) ? mems[n.to_i - 1] : nil
-              mid = (mem && mem.respond_to?(:id)) ? mem.id.to_i : 0
+              mid = OkmRgss.actor_object_id_safe(mem)
               unless (mid > 0 && OkmRgss.actor_id_customized?(mid)) || OkmRgss.custom_actor_name?(OkmRgss.utf8_str(res))
                 OkmRgss.instance_variable_set(:@in_trans, true)
                 begin
@@ -1340,8 +1429,9 @@ module OkmRgss
             norm_in = raw_in.is_a?(String) ? OkmRgss.utf8_str(raw_in).gsub("\r\n", "\n").gsub("\r", "\n") : ''
             outputs = OkmRgss.instance_variable_get(:@trans_outputs)
             in_ex = OkmRgss.instance_variable_get(:@in_draw_text_ex).to_i > 0
-            pre_translated = !norm_in.empty? && (!!(outputs && outputs[norm_in]) || (in_ex && OkmRgss.instance_variable_get(:@in_draw_text_ex_translated).to_i > 0))
-            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && !in_ex && !pre_translated && text.is_a?(String)
+            pre_translated = !norm_in.empty? && (OkmRgss.known_translated_output?(norm_in) || (in_ex && OkmRgss.instance_variable_get(:@in_draw_text_ex_translated).to_i > 0))
+            partial_multi = !pre_translated && OkmRgss.has_any_translated_output_line?(norm_in)
+            if OkmRgss.instance_variable_get(:@trans_enabled) && !OkmRgss.instance_variable_get(:@in_trans) && !in_ex && !pre_translated && !partial_multi && text.is_a?(String)
               OkmRgss.instance_variable_set(:@in_trans, true)
               begin
                 text = OkmRgss.translate_str(text, 'Window_Base.escape')
@@ -1356,6 +1446,14 @@ module OkmRgss
               if norm_out != norm_in
                 if pre_translated
                   outputs[norm_out] = true if outputs && !norm_out.empty?
+                elsif partial_multi
+                  OkmRgss.instance_variable_set(:@in_trans, true)
+                  begin
+                    hit = OkmRgss.lookup_translation_only(out)
+                    out = hit if hit && !hit.empty?
+                  ensure
+                    OkmRgss.instance_variable_set(:@in_trans, false)
+                  end
                 elsif !(outputs && outputs[norm_out])
                   OkmRgss.instance_variable_set(:@in_trans, true)
                   begin
@@ -2959,10 +3057,15 @@ mod tests {
             assert!(script.contains("def self.fit_lines_to_count"));
             assert!(script.contains("def self.build_vx_translated_lines"));
             assert!(script.contains("def self.prune_captured_lines"));
+            assert!(script.contains("def self.actor_object_id_safe"));
             assert!(script.contains("def self.custom_actor_name?"));
             assert!(script.contains("def self.actor_id_customized?"));
+            assert!(script.contains("def self.has_translatable_chars?"));
             assert!(script.contains("def self.has_translatable_text_outside_escapes?"));
+            assert!(script.contains("def self.known_translated_output?"));
+            assert!(script.contains("def self.has_any_translated_output_line?"));
             assert!(script.contains("okm_orig_name_eq"));
+            assert!(script.contains("okm_orig_actor_setup"));
             assert!(script.contains("okm_orig_actor_name"));
             assert!(script.contains("okm_orig_party_member_name"));
             assert!(script.contains("@in_draw_text_ex_translated"));

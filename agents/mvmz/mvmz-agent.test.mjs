@@ -1038,10 +1038,76 @@ async function runTest() {
       assert.equal(winInst.actorName(4), "比基尼女仆装", "non-customized default actor name must still translate");
       assert.equal(winInst.partyMemberName(1), "ミミカミ", "customized party leader name must stay verbatim");
       assert.equal(winInst.partyMemberName(2), "比基尼女仆装", "non-customized party member must still translate");
-      assert.equal(sandbox.Bitmap.prototype.drawText("ミミカミ"), "ミミカミ");
+      const customBmp = Object.assign(Object.create(sandbox.Bitmap.prototype), {
+        width: 200,
+        fontSize: 24,
+        _redrawn: [],
+        clearRect() {},
+      });
+      const origCustomBmpDraw = customBmp.drawText;
+      customBmp.drawText = function (text, x, y, mw, lh, al) {
+        const res = origCustomBmpDraw.call(this, text, x, y, mw, lh, al);
+        this._redrawn.push(res);
+        return res;
+      };
+      assert.equal(customBmp.drawText("ミミカミ", 0, 0, 120, 28, "left"), "ミミカミ");
+      const customPixi = new sandbox.PIXI.Text();
+      customPixi.text = "ミミカミ";
+      assert.equal(customPixi.text, "ミミカミ");
       assert.equal(sandbox.Bitmap.prototype.drawText("カスタム名"), "カスタム名");
       assert.equal(winInst.drawTextEx("ミミカミ"), "ミミカミ");
       assert.equal(sandbox.Game_Message.prototype.setSpeakerName("ミミカミ"), "ミミカミ");
+
+      // Trigger non-silent setEntries (refreshOpenWindows): customized player name on Bitmap/PIXI
+      // MUST NOT be overwritten with dict entry ("耳神") during delayed redraw!
+      await rpc(651, "translation.setEntries", {
+        entries: {
+          "別の未訳文字列": "其他译文",
+          "一行目台詞": "第一行译文",
+          "二行目台詞": "第二行译文",
+          "\\n<\\C[2]プラネッタ>彩り挨拶": "\\n<\\C[2]普拉涅塔>彩色问候",
+        },
+        replace: false,
+        silent: false,
+      });
+      assert.equal(customPixi.text, "ミミカミ", "refreshOpenWindows must NEVER overwrite customized PIXI.Text with dict value");
+      assert.ok(
+        !customBmp._redrawn.includes("耳神"),
+        "refreshOpenWindows must NEVER overwrite customized Bitmap drawText with dict value"
+      );
+
+      // Lazily adding a new customized actor into the SAME $gameActors._data array must immediately
+      // invalidate customNameCache without waiting for the 500ms TTL.
+      sandbox.$dataActors[5] = { id: 5, name: "" };
+      const lazyActor5 = Object.assign(Object.create(sandbox.Game_Actor.prototype), {
+        _actorId: 5,
+        _name: "遅延主人公",
+        actorId() { return 5; },
+        name() { return this._name; },
+      });
+      await rpc(652, "translation.setEntries", {
+        entries: { "遅延主人公": "延迟主角" },
+        replace: false,
+        silent: true,
+      });
+      sandbox.$gameActors._data[5] = lazyActor5;
+      assert.equal(sandbox.Bitmap.prototype.drawText("遅延主人公"), "遅延主人公", "lazy actor insertion must immediately invalidate customNameCache");
+
+      // Multi-line Window_Message where each line was individually translated by Game_Message.add
+      // must NOT backflow joined Chinese text in convertEscapeCharacters, and partial translation
+      // must NOT capture mixed Chinese+Japanese Frankenstein string.
+      sandbox.Game_Message.prototype.clear();
+      const l1 = sandbox.Game_Message.prototype.add("一行目台詞");
+      const l2 = sandbox.Game_Message.prototype.add("二行目台詞");
+      assert.equal(l1, "第一行译文");
+      assert.equal(l2, "第二行译文");
+      assert.equal(winInst.convertEscapeCharacters(l1 + "\n" + l2), "第一行译文\n第二行译文");
+      const l3Untrans = sandbox.Game_Message.prototype.add("部分未訳の二行目");
+      assert.equal(l3Untrans, "部分未訳の二行目");
+      assert.equal(winInst.convertEscapeCharacters(l1 + "\n" + l3Untrans), "第一行译文\n部分未訳の二行目");
+
+      // Colored speaker inside \n<\C[2]普拉涅塔> must also be registered in outputs to prevent backflow
+      assert.equal(winInst.drawTextEx("\\C[2]普拉涅塔"), "\x1bC[2]普拉涅塔");
 
       // setName must immediately invalidate custom name cache without waiting for TTL
       customActor3.setName("新カスタム名");
@@ -1137,6 +1203,19 @@ async function runTest() {
       );
       assert.ok(!capOrigs.includes("普拉涅塔"), "translated Lunatlazur speaker must not backflow");
       assert.ok(!capOrigs.includes("你好"), "translated Lunatlazur body must not backflow");
+      assert.ok(!capOrigs.includes("遅延主人公"), "lazily instantiated custom actor name must not be captured");
+      assert.ok(
+        !capOrigs.includes("第一行译文\n第二行译文"),
+        "joined per-line translated message must not backflow in convertEscapeCharacters"
+      );
+      assert.ok(
+        !capOrigs.includes("第一行译文\n部分未訳の二行目"),
+        "partial translated multiline message must not capture mixed Chinese+Japanese hybrid"
+      );
+      assert.ok(
+        !capOrigs.includes("\\C[2]普拉涅塔"),
+        "colored translated speaker name must not backflow"
+      );
 
       console.log("mvmz-agent E2E test passed (67/67 RPCs + custom actor names + escape backflow/Lunatlazur + silent setEntries + lookahead/preload + branch isolation + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
       transport.close();

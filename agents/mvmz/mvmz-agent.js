@@ -181,6 +181,9 @@
       ga: null,
       dataArr: null,
       da: null,
+      dataLen: -1,
+      nonNull: -1,
+      partyLen: -1,
       gen: 0,
       lastBuiltGen: -1,
       ts: 0,
@@ -958,10 +961,10 @@
         var inner = m[1];
         if (typeof inner === "string") {
           var innerTrim = inner.replace(/^\s+|\s+$/g, "");
+          var innerStartsEsc = innerTrim.charAt(0) === "\\" || innerTrim.charAt(0) === "\x1b";
           if (
             innerTrim &&
-            innerTrim.charAt(0) !== "\\" &&
-            innerTrim.charAt(0) !== "\x1b" &&
+            (!innerStartsEsc || hasTranslatableTextOutsideEscapes(innerTrim)) &&
             !dict[innerTrim] &&
             (!orig || orig.indexOf(innerTrim) === -1)
           ) {
@@ -987,12 +990,30 @@
       var da = globalScope.$dataActors;
       if (!ga || !Array.isArray(da)) return null;
       var dataArr = Array.isArray(ga._data) ? ga._data : null;
+      var dataLen = dataArr ? dataArr.length : 0;
+      var nonNull = 0;
+      if (dataArr) {
+        for (var ni = 1; ni < dataArr.length; ni++) {
+          if (dataArr[ni]) nonNull++;
+        }
+      }
+      var partyMems = null;
+      if (globalScope.$gameParty && typeof globalScope.$gameParty.members === "function") {
+        try {
+          var pm = globalScope.$gameParty.members();
+          if (Array.isArray(pm)) partyMems = pm;
+        } catch (_) {}
+      }
+      var partyLen = partyMems ? partyMems.length : 0;
       var now = Date.now();
       var cache = transState.customNameCache;
       if (
         cache.ga === ga &&
         cache.dataArr === dataArr &&
         cache.da === da &&
+        cache.dataLen === dataLen &&
+        cache.nonNull === nonNull &&
+        cache.partyLen === partyLen &&
         cache.gen === cache.lastBuiltGen &&
         now - cache.ts < 500
       ) {
@@ -1025,17 +1046,15 @@
       if (dataArr) {
         for (var ai = 1; ai < dataArr.length; ai++) inspectActor(dataArr[ai]);
       }
-      if (globalScope.$gameParty && typeof globalScope.$gameParty.members === "function") {
-        try {
-          var mems = globalScope.$gameParty.members();
-          if (Array.isArray(mems)) {
-            for (var mi = 0; mi < mems.length; mi++) inspectActor(mems[mi]);
-          }
-        } catch (_) {}
+      if (partyMems) {
+        for (var mi = 0; mi < partyMems.length; mi++) inspectActor(partyMems[mi]);
       }
       cache.ga = ga;
       cache.dataArr = dataArr;
       cache.da = da;
+      cache.dataLen = dataLen;
+      cache.nonNull = nonNull;
+      cache.partyLen = partyLen;
       cache.lastBuiltGen = cache.gen;
       cache.ts = now;
       cache.map = map;
@@ -1100,6 +1119,36 @@
     });
     stripped = stripped.replace(/(?:\\|\x1b)[nrgG.!|^<>{}$@\\]/g, "");
     return /[A-Za-z\u0400-\u04FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(stripped);
+  }
+
+  function isKnownTranslatedOutput(raw) {
+    if (typeof raw !== "string" || !raw) return false;
+    if (transState.outputs[raw]) return true;
+    var norm = raw.indexOf("\r") !== -1 ? raw.replace(/\r\n/g, "\n") : raw;
+    if (norm !== raw && transState.outputs[norm]) return true;
+    if (norm.indexOf("\n") !== -1) {
+      var lines = norm.split("\n");
+      var nonEmpty = 0;
+      for (var i = 0; i < lines.length; i++) {
+        var ln = lines[i];
+        if (!ln.replace(/^\s+|\s+$/g, "")) continue;
+        nonEmpty++;
+        if (!transState.outputs[ln]) return false;
+      }
+      return nonEmpty > 0;
+    }
+    return false;
+  }
+
+  function hasAnyTranslatedOutputLine(raw) {
+    if (typeof raw !== "string" || raw.indexOf("\n") === -1) return false;
+    var lines = raw.split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var ln = lines[i];
+      if (!ln.replace(/^\s+|\s+$/g, "")) continue;
+      if (transState.outputs[ln] && !transState.dict[ln]) return true;
+    }
+    return false;
   }
 
   function lookupDictOnly(raw) {
@@ -1645,6 +1694,7 @@
 
     for (var ci = 0; ci < candidates.length; ci++) {
       var cand = candidates[ci];
+      if (isCustomActorName(cand)) continue;
       var fullTr = transState.dict[cand];
       if (typeof fullTr === "string" && fullTr !== "") {
         return { text: fullTr, joined: cand };
@@ -1661,7 +1711,7 @@
       var anyTr = false;
       for (var li = 0; li < transState.lastMessageLines.length; li++) {
         var line = transState.lastMessageLines[li];
-        var lt = transState.dict[line] || tryNumTemplate(line);
+        var lt = isCustomActorName(line) ? null : (transState.dict[line] || tryNumTemplate(line));
         if (typeof lt === "string" && lt !== "") {
           mapped.push(lt);
           anyTr = true;
@@ -1708,6 +1758,11 @@
             /(?:\\|\x1b)[A-Za-z]{1,6}<[^>]+>/.test(ts.text)
           ) {
             ts.text = win._nameWindow.processActorName(ts.text);
+          } else if (
+            typeof win.processActorName === "function" &&
+            /(?:\\|\x1b)[A-Za-z]{1,6}<[^>]+>/.test(ts.text)
+          ) {
+            ts.text = win.processActorName(ts.text);
           } else if (win._nameWindow.visible !== false && typeof win._nameWindow.refresh === "function") {
             if (win._nameWindow.refresh.length === 0) {
               transState.inHook = false;
@@ -1883,6 +1938,7 @@
       for (var pi = 0; pi < transState.pixiNodes.length; pi++) {
         var entry = transState.pixiNodes[pi];
         if (!entry || !entry.node || entry.node._destroyed) continue;
+        if (isCustomActorName(entry.orig)) continue;
         var pTr = transState.dict[entry.orig] || tryNumTemplate(entry.orig);
         if (typeof pTr === "string" && pTr !== "" && transState.enabled) {
           transState.inHook = true;
@@ -1909,6 +1965,7 @@
         var remainingDraws = [];
         for (var di = 0; di < bmp._okmDraws.length; di++) {
           var d = bmp._okmDraws[di];
+          if (isCustomActorName(d.raw)) continue;
           var bTr = transState.dict[d.raw] || tryNumTemplate(d.raw);
           if (typeof bTr === "string" && bTr !== "" && transState.enabled) {
             transState.inHook = true;
@@ -1967,15 +2024,27 @@
         return origMainFontFace.apply(this, arguments);
       };
     }
-    if (globalScope.Game_Actor && globalScope.Game_Actor.prototype && typeof globalScope.Game_Actor.prototype.setName === "function" && !globalScope.Game_Actor.prototype.setName.__okmWrapped) {
-      var origActorSetName = globalScope.Game_Actor.prototype.setName;
-      var wrappedActorSetName = function () {
-        var res = origActorSetName.apply(this, arguments);
-        transState.customNameCache.gen++;
-        return res;
-      };
-      wrappedActorSetName.__okmWrapped = true;
-      globalScope.Game_Actor.prototype.setName = wrappedActorSetName;
+    if (globalScope.Game_Actor && globalScope.Game_Actor.prototype) {
+      if (typeof globalScope.Game_Actor.prototype.setName === "function" && !globalScope.Game_Actor.prototype.setName.__okmWrapped) {
+        var origActorSetName = globalScope.Game_Actor.prototype.setName;
+        var wrappedActorSetName = function () {
+          var res = origActorSetName.apply(this, arguments);
+          transState.customNameCache.gen++;
+          return res;
+        };
+        wrappedActorSetName.__okmWrapped = true;
+        globalScope.Game_Actor.prototype.setName = wrappedActorSetName;
+      }
+      if (typeof globalScope.Game_Actor.prototype.setup === "function" && !globalScope.Game_Actor.prototype.setup.__okmWrapped) {
+        var origActorSetup = globalScope.Game_Actor.prototype.setup;
+        var wrappedActorSetup = function () {
+          var res = origActorSetup.apply(this, arguments);
+          transState.customNameCache.gen++;
+          return res;
+        };
+        wrappedActorSetup.__okmWrapped = true;
+        globalScope.Game_Actor.prototype.setup = wrappedActorSetup;
+      }
     }
     function translateExpandedEscapeText(out, allowCapture) {
       if (typeof out !== "string" || out === "" || transState.outputs[out]) {
@@ -2089,10 +2158,11 @@
           var rawIn = text;
           var inDrawEx = transState.drawTextExDepth > 0;
           var preTranslated = typeof rawIn === "string" && (
-            Boolean(transState.outputs[rawIn]) ||
+            isKnownTranslatedOutput(rawIn) ||
             (inDrawEx && transState.drawTextExTranslatedDepth > 0)
           );
-          if (transState.enabled && !transState.inHook && !inDrawEx && !preTranslated && typeof text === "string") {
+          var partialTranslatedMulti = !preTranslated && typeof rawIn === "string" && hasAnyTranslatedOutputLine(rawIn);
+          if (transState.enabled && !transState.inHook && !inDrawEx && !preTranslated && !partialTranslatedMulti && typeof text === "string") {
             if (text.indexOf("\n") !== -1 && transState.captured.length > 0) {
               var subLines = text.split(/\r?\n/);
               if (subLines.length > 1) {
@@ -2113,13 +2183,15 @@
           }
           var out = origConv.call(this, text);
           if (transState.enabled && !transState.inHook && typeof out === "string" && out !== rawIn) {
-            if (preTranslated) {
+            if (preTranslated || partialTranslatedMulti) {
               transState.inHook = true;
               try {
                 if (out.indexOf("\x1b") !== -1) {
                   out = translateExpandedEscapeText(out, false);
                 }
-                registerTranslatedOutput(rawIn, out, transState.outputs, transState.dict);
+                if (preTranslated) {
+                  registerTranslatedOutput(rawIn, out, transState.outputs, transState.dict);
+                }
               } finally {
                 transState.inHook = false;
               }
@@ -2181,7 +2253,12 @@
             var origBmpText = text;
             transState.inHook = true;
             try { text = translateStr(text, "drawText", false); } finally { transState.inHook = false; }
-            if (text === origBmpText && origBmpText.replace(/^\s+|\s+$/g, "").length > 1 && !/^\d+$/.test(origBmpText.replace(/^\s+|\s+$/g, ""))) {
+            if (
+              text === origBmpText &&
+              origBmpText.replace(/^\s+|\s+$/g, "").length > 1 &&
+              !/^\d+$/.test(origBmpText.replace(/^\s+|\s+$/g, "")) &&
+              !isCustomActorName(origBmpText)
+            ) {
               if (!Array.isArray(this._okmDraws)) this._okmDraws = [];
               if (this._okmDraws.length < 16) {
                 this._okmDraws.push({
@@ -2319,7 +2396,11 @@
                 } finally {
                   transState.inHook = false;
                 }
-                if (value === origPixiVal && origPixiVal.replace(/^\s+|\s+$/g, "").length > 1) {
+                if (
+                  value === origPixiVal &&
+                  origPixiVal.replace(/^\s+|\s+$/g, "").length > 1 &&
+                  !isCustomActorName(origPixiVal)
+                ) {
                   var foundPixi = false;
                   for (var pni = 0; pni < transState.pixiNodes.length; pni++) {
                     if (transState.pixiNodes[pni].node === this) {
