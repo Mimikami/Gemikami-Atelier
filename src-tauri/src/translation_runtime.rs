@@ -3083,7 +3083,9 @@ fn push_recent_dialogue_context(
 #[derive(Debug, Default)]
 struct RealtimeTranslationQueues {
     dispatched_in_flight: HashSet<String>,
+    inflight_revs: HashMap<String, (u64, u64)>,
     live_waiting_inflight: HashSet<String>,
+    pending_requeue_after_inflight: HashMap<String, (String, u64, u64)>,
     queued_revs: HashMap<String, (u64, u64)>,
     pending_dialogue: Vec<QueuedRealtimeItem>,
     pending_ui: Vec<QueuedRealtimeItem>,
@@ -3095,7 +3097,9 @@ struct RealtimeTranslationQueues {
 impl RealtimeTranslationQueues {
     fn clear_all(&mut self) {
         self.dispatched_in_flight.clear();
+        self.inflight_revs.clear();
         self.live_waiting_inflight.clear();
+        self.pending_requeue_after_inflight.clear();
         self.queued_revs.clear();
         self.pending_dialogue.clear();
         self.pending_ui.clear();
@@ -3123,6 +3127,7 @@ impl RealtimeTranslationQueues {
         let mut caught_up_live = HashSet::new();
         for item in batch {
             self.dispatched_in_flight.remove(&item.original);
+            self.inflight_revs.remove(&item.original);
             if self.live_waiting_inflight.remove(&item.original) {
                 caught_up_live.insert(item.original.clone());
             }
@@ -3130,6 +3135,29 @@ impl RealtimeTranslationQueues {
                 for ln in item.original.lines() {
                     if self.live_waiting_inflight.remove(ln) {
                         caught_up_live.insert(ln.to_string());
+                    }
+                }
+            }
+            if let Some((ctx, cap_gen, rev)) =
+                self.pending_requeue_after_inflight.remove(&item.original)
+            {
+                if !self.dispatched_in_flight.contains(&item.original)
+                    && !self.has_in_live(&item.original)
+                {
+                    Self::remove_from_vec(&mut self.pending_lookahead_near, &item.original);
+                    Self::remove_from_vec(&mut self.pending_lookahead_far, &item.original);
+                    Self::remove_from_vec(&mut self.pending_preload, &item.original);
+                    let requeued = QueuedRealtimeItem {
+                        original: item.original.clone(),
+                        context: ctx.clone(),
+                        allow_insert_on_save: false,
+                    };
+                    self.queued_revs
+                        .insert(item.original.clone(), (cap_gen, rev));
+                    if is_realtime_dialogue_priority(&item.original, &ctx) {
+                        self.pending_dialogue.push(requeued);
+                    } else {
+                        self.pending_ui.push(requeued);
                     }
                 }
             }
@@ -3205,9 +3233,19 @@ impl RealtimeTranslationQueues {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
             } else if self.dispatched_in_flight.contains(orig) {
-                // Live gameplay caught up to an item currently in-flight (e.g. background lookahead/preload).
-                // Record it so that when the batch returns, setEntries refreshes live UI (silent=false).
-                self.live_waiting_inflight.insert(orig.clone());
+                let cur_key = (capture_gen, get_current_rev(orig));
+                if self.inflight_revs.get(orig).copied() != Some(cur_key) {
+                    // The in-flight request belongs to an older generation/revision whose result
+                    // will be rejected; remember the fresh capture so it re-queues once it ends.
+                    if mode == RealtimeMode::LocalPlusAi && !ai_paused {
+                        self.pending_requeue_after_inflight
+                            .insert(orig.clone(), (ctx.clone(), cur_key.0, cur_key.1));
+                    }
+                } else {
+                    // Live gameplay caught up to the same revision currently in-flight.
+                    // Record it so that when the batch returns, setEntries refreshes live UI.
+                    self.live_waiting_inflight.insert(orig.clone());
+                }
                 continue;
             } else {
                 if !orig.contains('\n')
@@ -3520,6 +3558,8 @@ impl RealtimeTranslationQueues {
             if !self.dispatched_in_flight.insert(item.original.clone()) {
                 continue;
             }
+            self.inflight_revs
+                .insert(item.original.clone(), (expected_gen, expected_rev));
             expected_revs.insert(item.original.clone(), expected_rev);
             valid.push(item);
         }
@@ -3938,8 +3978,11 @@ fn apply_realtime_batch_items_guarded_in(
         .collect();
 
     let mut staged_delta = Map::new();
+    let mut explicit_delta_keys: HashSet<String> = HashSet::new();
+    let mut accepted_multiline: Vec<(&str, &str, &str)> = Vec::new();
     let mut staged_added = 0usize;
     let mut staged_updated = 0usize;
+    // Pass 1: apply all accepted explicit batch items before deriving multiline sublines.
     for (idx, item) in batch_items.iter().enumerate() {
         let orig = &item.original;
         let Some(tr) = out.translations.get(&idx) else {
@@ -4003,23 +4046,31 @@ fn apply_realtime_batch_items_guarded_in(
         if !accepted {
             continue;
         }
+        explicit_delta_keys.insert(orig.clone());
         staged_delta.insert(orig.clone(), Value::String(tr.clone()));
         if orig.contains('\n') {
-            let o_lines: Vec<&str> = orig.lines().collect();
-            let t_lines: Vec<&str> = tr.lines().collect();
-            if o_lines.len() == t_lines.len() {
-                for (ol, tl) in o_lines.into_iter().zip(t_lines.into_iter()) {
-                    if !ol.trim().is_empty()
-                        && !tl.trim().is_empty()
-                        && !locked_set.contains(ol)
-                        && !protected_nonempty_set.contains(ol)
-                        && !deleted_originals.is_some_and(|ds| ds.contains(ol))
-                        && check_critical_control_code_corruption(ol, tl).is_none()
-                        && check_renpy_markup_safety(ol, tl, is_renpy_context(&item.context))
-                            .is_none()
-                    {
-                        staged_delta.insert(ol.to_string(), Value::String(tl.to_string()));
-                    }
+            accepted_multiline.push((orig.as_str(), tr.as_str(), item.context.as_str()));
+        }
+    }
+
+    // Pass 2: derive multiline subline splits only for keys without explicit or protected entries.
+    for (orig, tr, ctx) in accepted_multiline {
+        let o_lines: Vec<&str> = orig.lines().collect();
+        let t_lines: Vec<&str> = tr.lines().collect();
+        if o_lines.len() == t_lines.len() {
+            for (ol, tl) in o_lines.into_iter().zip(t_lines.into_iter()) {
+                if !ol.trim().is_empty()
+                    && !tl.trim().is_empty()
+                    && !locked_set.contains(ol)
+                    && !protected_nonempty_set.contains(ol)
+                    && !explicit_delta_keys.contains(ol)
+                    && !deleted_originals.is_some_and(|ds| ds.contains(ol))
+                    && check_critical_control_code_corruption(ol, tl).is_none()
+                    && check_renpy_markup_safety(ol, tl, is_renpy_context(ctx)).is_none()
+                {
+                    staged_delta
+                        .entry(ol.to_string())
+                        .or_insert_with(|| Value::String(tl.to_string()));
                 }
             }
         }
@@ -7138,5 +7189,141 @@ mod tests {
         assert_eq!(r_delta.get("待って\\|！").and_then(|v| v.as_str()), Some("等等！"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit24_realtime_delta_keeps_the_explicit_translation_for_a_subline() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_audit24_delta_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid = "audit24";
+        let proj = TranslationProject::new(pid, "Delta");
+        let single = "Good morning";
+        let block = "Good morning\nSee you";
+        let mut q = RealtimeTranslationQueues::default();
+        q.enqueue_lookahead_items(
+            &proj,
+            &[(single.into(), "message".into(), 1), (block.into(), "message".into(), 2)],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+        );
+        let (_, raw) = q.pop_next_batch(true, true, 4, 4).unwrap();
+        let (batch, revs) = q.validate_for_dispatch(raw, 0, &HashSet::new(), |_| 0);
+        let mut output = BatchTranslateOutput::default();
+        for (i, item) in batch.iter().enumerate() {
+            let tr = if item.original == single { "早上好" } else { "早安\n回头见" };
+            output.translations.insert(i, tr.into());
+        }
+        let (_, _, delta, _) = apply_realtime_batch_items_guarded_in(
+            &base, pid, "Delta", &batch, &output, None, Some((&revs, &revs)), None,
+        )
+        .unwrap();
+        let saved = load_or_create_project_in(&base, pid, "Delta").unwrap();
+        let dictionary = to_dictionary_map(&saved);
+        assert_eq!(
+            delta.get(single).and_then(Value::as_str),
+            dictionary.get(single).map(String::as_str),
+            "live setEntries disagrees with saved explicit entry",
+        );
+
+        // Reverse order (multiline before single line) + locked subline
+        let mut proj2 = TranslationProject::new("audit24_rev", "DeltaRev");
+        let locked_line = "Locked subline";
+        proj2.entries.push(TranslationEntry {
+            original: locked_line.into(),
+            translated: String::new(),
+            context: "message".into(),
+            status: TranslationStatus::Untranslated,
+            locked: true,
+            warning: None,
+            updated_at: 1,
+        });
+        save_project_atomic_in(&base, &proj2).unwrap();
+        let rev_batch = vec![
+            QueuedRealtimeItem {
+                original: "Good morning\nLocked subline".into(),
+                context: "message".into(),
+                allow_insert_on_save: true,
+            },
+            QueuedRealtimeItem {
+                original: single.into(),
+                context: "message".into(),
+                allow_insert_on_save: true,
+            },
+        ];
+        let mut rev_out = BatchTranslateOutput::default();
+        rev_out.translations.insert(0, "早安\n不应该写入".into());
+        rev_out.translations.insert(1, "早上好".into());
+        let (_, _, rev_delta, _) = apply_realtime_batch_items_guarded_in(
+            &base, "audit24_rev", "DeltaRev", &rev_batch, &rev_out, None, None, None,
+        )
+        .unwrap();
+        assert_eq!(rev_delta.get(single).and_then(Value::as_str), Some("早上好"));
+        assert!(!rev_delta.contains_key(locked_line));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audit24_live_recapture_is_not_lost_while_a_stale_request_is_in_flight() {
+        let mut proj = TranslationProject::new("audit24", "Recapture");
+        let key = "RetryLine";
+        let live = vec![(key.to_string(), "message".to_string())];
+        let mut q = RealtimeTranslationQueues::default();
+        merge_extracted_items(&mut proj, &live);
+        q.enqueue_lookahead_items(
+            &proj,
+            &[(key.into(), "message".into(), 1)],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+        );
+        let (_, raw) = q.pop_next_batch(false, true, 5, 5).unwrap();
+        let (old, old_revs) = q.validate_for_dispatch(raw, 0, &HashSet::new(), |_| 0);
+        assert_eq!(old_revs[key], 0);
+        // A workbench deletion increments the revision. Live capture restores the entry
+        // and clears the deletion marker before the earlier request returns.
+        proj.entries.clear();
+        assert_eq!(merge_extracted_items(&mut proj, &live), 1);
+        q.enqueue_live_captured(&proj, &live, RealtimeMode::LocalPlusAi, false, 0, |_| 1);
+        let caught = q.finish_dispatched(&old);
+        // The old response cannot be persisted because its expected revision is 0.
+        let fresh = q.pop_next_batch(true, true, 5, 5).map(|(_, raw)| {
+            q.validate_for_dispatch(raw, 0, &HashSet::new(), |_| 1).1
+        });
+        assert_eq!(
+            fresh.as_ref().and_then(|revs| revs.get(key)).copied(),
+            Some(1),
+            "stale response cannot be used; live capture has no replacement: {caught:?}",
+        );
+
+        // Post-requeue deletion (rev=2), session clear, and locked entry suppression
+        q.clear_all();
+        merge_extracted_items(&mut proj, &live);
+        q.enqueue_lookahead_items(
+            &proj, &[(key.into(), "message".into(), 1)], true, RealtimeMode::LocalPlusAi, false, 0, &HashSet::new(), |_| 0,
+        );
+        let (_, raw2) = q.pop_next_batch(false, true, 5, 5).unwrap();
+        let (old2, _) = q.validate_for_dispatch(raw2, 0, &HashSet::new(), |_| 0);
+        q.enqueue_live_captured(&proj, &live, RealtimeMode::LocalPlusAi, false, 0, |_| 1);
+        q.finish_dispatched(&old2);
+        // Simulate deletion bumping rev to 2 before requeued rev 1 dispatches
+        let rejected = q.pop_next_batch(true, true, 5, 5).map(|(_, r)| {
+            q.validate_for_dispatch(r, 0, &HashSet::new(), |_| 2).0
+        });
+        assert!(rejected.unwrap_or_default().is_empty(), "post-requeue stale rev must be rejected");
+        // Session clear discards pending requeues
+        q.clear_all();
+        assert!(q.pop_next_batch(true, true, 5, 5).is_none());
     }
 }
