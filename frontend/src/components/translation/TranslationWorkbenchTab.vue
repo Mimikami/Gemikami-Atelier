@@ -591,36 +591,178 @@ async function handleCancelBatch() {
   await cancelBatchTranslation(currentProject.value.id);
 }
 
-async function saveRowTranslation(entry: TranslationEntry) {
+type DeferredWaiter = { resolve: () => void; reject: (err: unknown) => void };
+const glossarySaveStateByProject: Record<
+  string,
+  { inFlight: boolean; queued: DeferredWaiter[] }
+> = {};
+const rowSaveStateByKey: Record<
+  string,
+  {
+    inFlight: boolean;
+    queued: {
+      entry: TranslationEntry;
+      title: string;
+      savedText: string;
+      waiters: DeferredWaiter[];
+    } | null;
+  }
+> = {};
+
+function getGlossarySaveState(pid: string) {
+  let state = glossarySaveStateByProject[pid];
+  if (!state) {
+    state = { inFlight: false, queued: [] };
+    glossarySaveStateByProject[pid] = state;
+  }
+  return state;
+}
+
+function getRowSaveState(rowKey: string) {
+  let state = rowSaveStateByKey[rowKey];
+  if (!state) {
+    state = { inFlight: false, queued: null };
+    rowSaveStateByKey[rowKey] = state;
+  }
+  return state;
+}
+
+function snapshotGlossaryMap(): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const r of termRows.value) {
+    if (r.term.trim() && r.target.trim()) map[r.term.trim()] = r.target.trim();
+  }
+  return map;
+}
+
+function snapshotGlossaryMapFromDraft(pid: string): Record<string, string> {
+  const rows = glossaryDraftsByProject.value[pid] ?? [];
+  const map: Record<string, string> = {};
+  for (const r of rows) {
+    if (r.term.trim() && r.target.trim()) map[r.term.trim()] = r.target.trim();
+  }
+  return map;
+}
+
+function runRowSaveTurn(
+  targetPid: string,
+  title: string,
+  entry: TranslationEntry,
+  savedText: string,
+  key: string,
+  state: {
+    inFlight: boolean;
+    queued: {
+      entry: TranslationEntry;
+      title: string;
+      savedText: string;
+      waiters: DeferredWaiter[];
+    } | null;
+  },
+  waiters: DeferredWaiter[]
+): Promise<void> {
+  rowBusy.value[entry.original] = true;
+  const nextLocked = savedText.trim() ? true : entry.locked;
+  let savePromise: Promise<TranslationEntry>;
+  try {
+    savePromise = Promise.resolve(
+      upsertTranslationEntry(
+        targetPid,
+        title,
+        entry.original,
+        savedText,
+        entry.context,
+        nextLocked,
+        savedText.trim() ? "reviewed" : "untranslated"
+      )
+    );
+  } catch (syncErr) {
+    savePromise = Promise.reject(syncErr);
+  }
+  return savePromise.then(
+    (saved) => {
+      entry.status = saved.status;
+      entry.locked = saved.locked;
+      entry.warning = saved.warning;
+      if (
+        Object.prototype.hasOwnProperty.call(rowDrafts.value, key) &&
+        rowDrafts.value[key] === savedText
+      ) {
+        const next = { ...rowDrafts.value };
+        delete next[key];
+        rowDrafts.value = next;
+      }
+      if (state.queued) {
+        const nextTurn = state.queued;
+        state.queued = null;
+        void runRowSaveTurn(
+          targetPid,
+          nextTurn.title,
+          nextTurn.entry,
+          nextTurn.savedText,
+          key,
+          state,
+          nextTurn.waiters
+        );
+        for (const w of waiters) w.resolve();
+        return;
+      }
+      state.inFlight = false;
+      rowBusy.value[entry.original] = false;
+      for (const w of waiters) w.resolve();
+    },
+    (err) => {
+      if (currentProject.value.id === targetPid) {
+        errorMsg.value = err instanceof Error ? err.message : String(err);
+      }
+      if (state.queued) {
+        const nextTurn = state.queued;
+        state.queued = null;
+        void runRowSaveTurn(
+          targetPid,
+          nextTurn.title,
+          nextTurn.entry,
+          nextTurn.savedText,
+          key,
+          state,
+          nextTurn.waiters
+        );
+        for (const w of waiters) w.resolve();
+        return;
+      }
+      state.inFlight = false;
+      rowBusy.value[entry.original] = false;
+      for (const w of waiters) w.resolve();
+    }
+  );
+}
+
+function saveRowTranslation(entry: TranslationEntry): Promise<void> {
   const targetPid = loadedProjectId.value;
-  if (!targetPid || targetPid !== currentProject.value.id) return;
+  if (!targetPid || targetPid !== currentProject.value.id) return Promise.resolve();
+  const title = currentProject.value.title;
   const savedText = entry.translated;
   const key = draftKey(targetPid, entry.original);
-  rowBusy.value[entry.original] = true;
-  try {
-    const nextLocked = savedText.trim() ? true : entry.locked;
-    const saved = await upsertTranslationEntry(
-      targetPid,
-      currentProject.value.title,
-      entry.original,
-      savedText,
-      entry.context,
-      nextLocked,
-      savedText.trim() ? "reviewed" : "untranslated"
-    );
-    entry.status = saved.status;
-    entry.locked = saved.locked;
-    entry.warning = saved.warning;
-    if (Object.prototype.hasOwnProperty.call(rowDrafts.value, key) && rowDrafts.value[key] === savedText) {
-      const next = { ...rowDrafts.value };
-      delete next[key];
-      rowDrafts.value = next;
-    }
-  } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    rowBusy.value[entry.original] = false;
+  const state = getRowSaveState(key);
+  if (state.inFlight) {
+    return new Promise<void>((resolve, reject) => {
+      if (state.queued) {
+        state.queued.entry = entry;
+        state.queued.title = title;
+        state.queued.savedText = savedText;
+        state.queued.waiters.push({ resolve, reject });
+      } else {
+        state.queued = {
+          entry,
+          title,
+          savedText,
+          waiters: [{ resolve, reject }],
+        };
+      }
+    });
   }
+  state.inFlight = true;
+  return runRowSaveTurn(targetPid, title, entry, savedText, key, state, []);
 }
 
 async function toggleLockRow(entry: TranslationEntry) {
@@ -678,35 +820,94 @@ async function deleteRow(entry: TranslationEntry) {
   }
 }
 
-async function handleSaveGlossaryTerms() {
-  const pid = currentProject.value.id;
-  const saveVersion = glossaryVersionByProject.value[pid] ?? 0;
-  const map: Record<string, string> = {};
-  for (const r of termRows.value) {
-    if (r.term.trim() && r.target.trim()) map[r.term.trim()] = r.target.trim();
+function runGlossarySaveTurn(
+  pid: string,
+  title: string,
+  state: { inFlight: boolean; queued: DeferredWaiter[] },
+  map: Record<string, string>,
+  saveVersion: number,
+  waiters: DeferredWaiter[],
+  preserveError = false
+): Promise<void> {
+  if (!preserveError && currentProject.value.id === pid) {
+    errorMsg.value = null;
   }
-  errorMsg.value = null;
+  let savePromise: Promise<unknown>;
   try {
-    await saveTermGlossary(pid, currentProject.value.title, map);
-  } catch (err) {
-    if (currentProject.value.id === pid) {
-      errorMsg.value = err instanceof Error ? err.message : String(err);
+    savePromise = Promise.resolve(saveTermGlossary(pid, title, map));
+  } catch (syncErr) {
+    savePromise = Promise.reject(syncErr);
+  }
+  return savePromise.then(
+    async () => {
+      if (state.queued.length > 0) {
+        const nextWaiters = state.queued.splice(0);
+        const nextMap =
+          currentProject.value.id === pid
+            ? snapshotGlossaryMap()
+            : snapshotGlossaryMapFromDraft(pid);
+        const nextVersion = glossaryVersionByProject.value[pid] ?? 0;
+        // Synchronously start next turn BEFORE resolving current turn so callers
+        // that await turn 1 and immediately inspect pending[1] never deadlock.
+        void runGlossarySaveTurn(pid, title, state, nextMap, nextVersion, nextWaiters, false);
+        for (const w of waiters) w.resolve();
+        return;
+      }
+      state.inFlight = false;
+      if ((glossaryVersionByProject.value[pid] ?? 0) === saveVersion) {
+        const nextDirty = { ...glossaryDirtyByProject.value };
+        delete nextDirty[pid];
+        glossaryDirtyByProject.value = nextDirty;
+        const nextDrafts = { ...glossaryDraftsByProject.value };
+        delete nextDrafts[pid];
+        glossaryDraftsByProject.value = nextDrafts;
+      }
+      if (currentProject.value.id === pid) {
+        noticeMsg.value = t("translation.termsSaved", { count: Object.keys(map).length });
+        await loadEntries();
+      }
+      for (const w of waiters) w.resolve();
+    },
+    (err) => {
+      if (currentProject.value.id === pid) {
+        errorMsg.value = err instanceof Error ? err.message : String(err);
+      }
+      if (state.queued.length > 0) {
+        const nextWaiters = state.queued.splice(0);
+        const nextMap =
+          currentProject.value.id === pid
+            ? snapshotGlossaryMap()
+            : snapshotGlossaryMapFromDraft(pid);
+        const nextVersion = glossaryVersionByProject.value[pid] ?? 0;
+        void runGlossarySaveTurn(pid, title, state, nextMap, nextVersion, nextWaiters, true);
+        for (const w of waiters) w.resolve();
+        return;
+      }
+      state.inFlight = false;
+      for (const w of waiters) w.resolve();
     }
-    return;
+  );
+}
+
+function handleSaveGlossaryTerms(): Promise<void> {
+  const pid = currentProject.value.id;
+  const title = currentProject.value.title;
+  const state = getGlossarySaveState(pid);
+  if (state.inFlight) {
+    return new Promise<void>((resolve, reject) => {
+      state.queued.push({ resolve, reject });
+    });
   }
-  if ((glossaryVersionByProject.value[pid] ?? 0) === saveVersion) {
-    const nextDirty = { ...glossaryDirtyByProject.value };
-    delete nextDirty[pid];
-    glossaryDirtyByProject.value = nextDirty;
-    const nextDrafts = { ...glossaryDraftsByProject.value };
-    delete nextDrafts[pid];
-    glossaryDraftsByProject.value = nextDrafts;
-  }
-  if (currentProject.value.id !== pid) {
-    return;
-  }
-  noticeMsg.value = t("translation.termsSaved", { count: Object.keys(map).length });
-  await loadEntries();
+  state.inFlight = true;
+  return runGlossarySaveTurn(
+    pid,
+    title,
+    state,
+    snapshotGlossaryMap(),
+    glossaryVersionByProject.value[pid] ?? 0,
+    [],
+    false
+  );
 }
 
 async function handleImportFromFile() {
