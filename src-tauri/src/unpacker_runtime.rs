@@ -99,6 +99,7 @@ impl UnpackerRuntime {
         )
     }
 
+    #[allow(dead_code)]
     pub fn new_with_paths(
         passwords_path: PathBuf,
         settings_path: PathBuf,

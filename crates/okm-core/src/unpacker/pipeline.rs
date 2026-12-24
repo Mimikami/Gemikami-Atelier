@@ -91,7 +91,7 @@ impl ResumeSessionStore {
         });
         if self.sessions.len() > MAX_RESUME_SESSIONS {
             self.sessions
-                .sort_by(|a, b| b.created_at_secs.cmp(&a.created_at_secs));
+                .sort_by_key(|s| std::cmp::Reverse(s.created_at_secs));
             self.sessions.truncate(MAX_RESUME_SESSIONS);
         }
     }
@@ -683,6 +683,7 @@ pub(super) struct CommitStats {
 /// - strictly blocks symlinks/reparse points and any path escaping `stage_dir` / `out_dir`
 /// - applies conflict policy (`overwrite` / `skip` / `rename`)
 /// - clears read-only attribute before overwriting
+#[allow(dead_code)]
 pub(super) fn commit_staged_files(
     stage_dir: &Path,
     out_dir: &Path,
