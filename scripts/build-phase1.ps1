@@ -18,22 +18,34 @@ if ($Release) {
     $ProfileDir = "release"
 }
 
-Write-Host "[1/5] Building Vue 3 frontend..."
+$RuntimeCargoFlags = @("-p", "okm-hook-runtime")
+if ($Offline) {
+    $RuntimeCargoFlags += "--offline"
+}
+if ($Release) {
+    $RuntimeCargoFlags += "--release"
+}
+
+Write-Host "[1/6] Building Vue 3 frontend..."
 pnpm --dir "$Root\frontend" run build
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[2/5] Building x64 Rust workspace ($ProfileDir)..."
-cargo build @CargoFlags
+Write-Host "[2/6] Building x64 okm-hook-runtime ($ProfileDir)..."
+cargo build @RuntimeCargoFlags
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[3/5] Building x64 C++20 native hooks..."
+Write-Host "[3/6] Building x64 C++20 native hooks..."
 $RuntimeLib64 = Join-Path $Root "target\$ProfileDir\okm_hook_runtime.lib"
 cmake -S "$Root\native" -B "$Root\native\build-x64" -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release "-DCMAKE_CXX_FLAGS_DEBUG=/Z7 /Ob0 /Od /RTC1" "-DOKM_RUNTIME_LIB=$RuntimeLib64"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 cmake --build "$Root\native\build-x64"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "[4/5] Staging dual-arch artifacts..."
+Write-Host "[4/6] Building x64 Rust workspace ($ProfileDir)..."
+cargo build @CargoFlags
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+Write-Host "[5/6] Staging dual-arch artifacts..."
 $Stage = Join-Path $Root "dist-desktop"
 New-Item -ItemType Directory -Force -Path "$Stage\hooks", "$Stage\agents\mvmz", "$Stage\agents\tyrano", "$Stage\agents\renpy", "$Stage\agents\krkr", "$Stage\agents\srpg", "$Stage\signatures\wolf" | Out-Null
 
@@ -106,4 +118,4 @@ Copy-Item -Force "$Root\agents\krkr\krkr-agent.tjs" "$Stage\agents\krkr\"
 Copy-Item -Force "$Root\agents\srpg\srpg-agent.js" "$Stage\agents\srpg\"
 Copy-Item -Force "$Root\signatures\wolf\*.json" "$Stage\signatures\wolf\"
 
-Write-Host "[5/5] Done. Artifacts staged at $Stage"
+Write-Host "[6/6] Done. Artifacts staged at $Stage"

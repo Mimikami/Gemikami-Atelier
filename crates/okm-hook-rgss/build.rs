@@ -15,9 +15,15 @@ fn main() {
         manifest_dir.join("../../native/build-x64")
     };
 
-    if lib_dir.join("minhook.lib").is_file() {
-        println!("cargo:rustc-link-search=native={}", lib_dir.display());
-        println!("cargo:rustc-link-lib=static=minhook");
-    }
+    let minhook_lib = lib_dir.join("minhook.lib");
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    println!("cargo:rustc-link-lib=static=minhook");
+    println!("cargo:rerun-if-changed={}", minhook_lib.display());
     println!("cargo:rerun-if-changed=build.rs");
+    if !minhook_lib.is_file() {
+        println!(
+            "cargo:warning=Missing MinHook library at {}. Build okm-hook-runtime and native CMake target before building okm-hook-rgss.",
+            minhook_lib.display()
+        );
+    }
 }

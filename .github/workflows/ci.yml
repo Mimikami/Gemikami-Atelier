@@ -84,10 +84,25 @@ jobs:
             if (-not (Test-Path $item)) { throw "Missing required CI artifact: $item" }
           }
           $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/build-phase1.ps1"), [ref]$null, [ref]$errors) | Out-Null
+          $ast = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/build-phase1.ps1"), [ref]$null, [ref]$errors)
           if ($errors.Count -gt 0) {
             $errors | ForEach-Object { Write-Error $_.ToString() }
             exit 1
+          }
+          $cmds = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
+          $runtimeIdx = -1; $cmakeCfgIdx = -1; $cmakeBuildIdx = -1; $workspaceIdx = -1
+          for ($i = 0; $i -lt $cmds.Count; $i++) {
+            $txt = $cmds[$i].Extent.Text
+            if ($runtimeIdx -lt 0 -and $txt -match 'cargo build\s+@RuntimeCargoFlags') { $runtimeIdx = $i }
+            if ($cmakeCfgIdx -lt 0 -and $txt -match 'cmake\s+-S\s+') { $cmakeCfgIdx = $i }
+            if ($cmakeBuildIdx -lt 0 -and $txt -match 'cmake\s+--build\s+') { $cmakeBuildIdx = $i }
+            if ($workspaceIdx -lt 0 -and $txt -match 'cargo build\s+@CargoFlags') { $workspaceIdx = $i }
+          }
+          if ($runtimeIdx -lt 0 -or $cmakeCfgIdx -lt 0 -or $cmakeBuildIdx -lt 0 -or $workspaceIdx -lt 0) {
+            throw "build-phase1.ps1 missing expected build step commands (runtime=$runtimeIdx, cmakeCfg=$cmakeCfgIdx, cmakeBuild=$cmakeBuildIdx, workspace=$workspaceIdx)"
+          }
+          if (-not ($runtimeIdx -lt $cmakeCfgIdx -and $cmakeCfgIdx -lt $cmakeBuildIdx -and $cmakeBuildIdx -lt $workspaceIdx)) {
+            throw "build-phase1.ps1 build order invalid: expected okm-hook-runtime -> cmake configure -> cmake --build -> workspace cargo build (got $runtimeIdx, $cmakeCfgIdx, $cmakeBuildIdx, $workspaceIdx)"
           }
 
   windows-x86-build:
