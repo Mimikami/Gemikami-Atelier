@@ -304,3 +304,102 @@ test("review24 retryFailedWithPassword never funnels depth-2 innerPaused card in
   assert.equal(ui.lastBatch.value.succeeded, 2);
   assert.equal(ui.lastBatch.value.failed, 0);
 });
+
+test("review24 deeper re-pause replaces consumed pending archive with child pending archive", async () => {
+  const { ui, calls } = setupUnpackWorkbench();
+  ui.lastBatch.value = {
+    taskId: "t1",
+    succeeded: 0,
+    failed: 1,
+    cancelled: false,
+    results: [
+      makeResult({
+        srcPath: "C:/out/game.zip",
+        fileName: "game.zip",
+        needsPassword: true,
+        innerPaused: true,
+        pendingPasswordPaths: ["C:/out/part.zip"],
+        resumeToken: "tok-1",
+      }),
+    ],
+  };
+
+  await ui.resumeResultWithPassword(ui.lastBatch.value.results[0], "pw1");
+  ui.handleUnpackFinished({
+    taskId: "t2",
+    succeeded: 0,
+    failed: 1,
+    cancelled: false,
+    results: [
+      makeResult({
+        srcPath: "C:\\out\\part.zip",
+        fileName: "part.zip",
+        needsPassword: true,
+        innerPaused: true,
+        pendingPasswordPaths: ["C:\\out\\deep.zip"],
+        resumeToken: "tok-2",
+      }),
+    ],
+  });
+
+  const card = ui.lastBatch.value.results[0];
+  assert.equal(card.srcPath, "C:/out/game.zip");
+  assert.equal(card.innerPaused, true);
+  assert.equal(card.resumeToken, "tok-2");
+  assert.deepEqual(card.pendingPasswordPaths, ["C:\\out\\deep.zip"]);
+
+  await ui.resumeResultWithPassword(card, "pw2");
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].paths, ["C:\\out\\deep.zip"]);
+  assert.equal(calls[1].resumeToken, "tok-2");
+});
+
+test("review24 multi-pending resume retains only still-failing path across slash formats", async () => {
+  const { ui } = setupUnpackWorkbench();
+  ui.lastBatch.value = {
+    taskId: "t1",
+    succeeded: 0,
+    failed: 1,
+    cancelled: false,
+    results: [
+      makeResult({
+        srcPath: "C:/out/bundle.zip",
+        fileName: "bundle.zip",
+        needsPassword: true,
+        innerPaused: true,
+        pendingPasswordPaths: ["C:/out/p1.zip", "C:/out/p2.zip"],
+        resumeToken: "tok-m",
+      }),
+    ],
+  };
+
+  await ui.resumeResultWithPassword(ui.lastBatch.value.results[0], "pw1");
+  ui.handleUnpackFinished({
+    taskId: "t2",
+    succeeded: 1,
+    failed: 1,
+    cancelled: false,
+    results: [
+      makeResult({
+        srcPath: "C:\\out\\p1.zip",
+        fileName: "p1.zip",
+        ok: true,
+      }),
+      makeResult({
+        srcPath: "C:\\out\\p2.zip",
+        fileName: "p2.zip",
+        ok: false,
+        needsPassword: true,
+        innerPaused: true,
+        pendingPasswordPaths: ["C:\\out\\p2.zip"],
+        resumeToken: "tok-m",
+      }),
+    ],
+  });
+
+  const card = ui.lastBatch.value.results[0];
+  assert.equal(card.ok, false);
+  assert.equal(card.innerPaused, true);
+  assert.equal(card.resumeToken, "tok-m");
+  assert.deepEqual(card.pendingPasswordPaths, ["C:/out/p2.zip"]);
+});

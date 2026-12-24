@@ -102,6 +102,8 @@ type ResumeMergeState =
       targetSrcPaths: string[];
     };
 
+const normalizePathKey = (p: string) => p.replace(/\\/g, "/").toLowerCase();
+
 let activeResumeMerge: ResumeMergeState | null = null;
 
 let unlistenDrag: (() => void) | null = null;
@@ -249,7 +251,7 @@ async function resumeResultWithPassword(r: BatchExtractResult["results"][number]
   activeResumeMerge = {
     mode: "resume-card",
     srcPath: r.srcPath,
-    pendingPathKeys: r.pendingPasswordPaths.map((p) => p.toLowerCase()),
+    pendingPathKeys: r.pendingPasswordPaths.map(normalizePathKey),
     fileName: r.fileName,
     outputDir: r.outputDir,
   };
@@ -330,21 +332,31 @@ function handleUnpackFinished(payload: BatchExtractResult) {
         } else {
           const resolvedKeys = new Set<string>();
           for (const res of incoming) {
+            const srcKey = normalizePathKey(res.srcPath);
             if (res.ok && !res.innerPaused && !res.cancelled) {
-              resolvedKeys.add(res.srcPath.toLowerCase());
+              resolvedKeys.add(srcKey);
+            } else if (
+              res.needsPassword &&
+              res.innerPaused &&
+              !res.cancelled &&
+              res.pendingPasswordPaths.length > 0 &&
+              !res.pendingPasswordPaths.some((p) => normalizePathKey(p) === srcKey)
+            ) {
+              // This pending archive finished extracting and re-paused on deeper child archive(s).
+              resolvedKeys.add(srcKey);
             }
           }
           const pendingSeen = new Set<string>();
           const stillPending: string[] = [];
           const pushPending = (p: string) => {
-            const key = p.toLowerCase();
+            const key = normalizePathKey(p);
             if (!pendingSeen.has(key)) {
               pendingSeen.add(key);
               stillPending.push(p);
             }
           };
           for (const p of prev.pendingPasswordPaths) {
-            if (!resolvedKeys.has(p.toLowerCase())) {
+            if (!resolvedKeys.has(normalizePathKey(p))) {
               pushPending(p);
             }
           }
@@ -403,13 +415,13 @@ function handleUnpackFinished(payload: BatchExtractResult) {
         }
       }
     } else if (merge.mode === "retry-depth1") {
-      const targetSet = new Set(merge.targetSrcPaths.map((p) => p.toLowerCase()));
+      const targetSet = new Set(merge.targetSrcPaths.map(normalizePathKey));
       const incomingByKey = new Map<string, BatchExtractResult["results"][number]>();
       for (const res of payload.results ?? []) {
-        incomingByKey.set(res.srcPath.toLowerCase(), res);
+        incomingByKey.set(normalizePathKey(res.srcPath), res);
       }
       for (let i = 0; i < nextResults.length; i++) {
-        const key = nextResults[i].srcPath.toLowerCase();
+        const key = normalizePathKey(nextResults[i].srcPath);
         if (targetSet.has(key) && incomingByKey.has(key)) {
           nextResults[i] = incomingByKey.get(key)!;
         }

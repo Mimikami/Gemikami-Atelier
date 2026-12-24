@@ -2122,11 +2122,7 @@ fn summarize_engine_error(output: &str) -> String {
                     if e.is_folder || e.is_link {
                         continue;
                     }
-                    let key = e
-                        .path
-                        .replace('/', "\\")
-                        .trim_matches('\\')
-                        .to_lowercase();
+                    let key = crate::unpacker::zip_fast::norm_member_rel_key(&e.path);
                     if !key.is_empty() && !seen_paths.insert(key) {
                         non_zip_dup_count += 1;
                     }

@@ -2727,3 +2727,70 @@ fn review24_seven_zip_tech_list_counts_regular_files_excluding_links() {
     assert!(summary.entries.iter().find(|e| e.path == "dir/sym.txt").unwrap().is_link);
     assert!(summary.entries.iter().find(|e| e.path == "dir/hard.txt").unwrap().is_link);
 }
+
+#[cfg(windows)]
+#[test]
+fn review24_zip_dir_vs_file_unicode_collision_rename_skip_overwrite() {
+    use super::zip_fast::extract_zip_builtin_with_policy;
+    let temp = TempDir::new("dir_file_unicode");
+    let dir = temp.path();
+    let src = dir.join("df.zip");
+    let data = build_test_zip(&[("École/", b""), ("école", b"payload")], None, false);
+    fs::write(&src, &data).unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let stage_ren = dir.join("stage_ren");
+    let rep_ren =
+        extract_zip_builtin_with_policy(&src, &stage_ren, "", ConflictPolicy::Rename, &cancel)
+            .expect("Rename should rename file colliding with existing Unicode dir");
+    assert_eq!(rep_ren.files_extracted, 1);
+    assert_eq!(rep_ren.internal_duplicate_names, 1);
+    assert_eq!(fs::read(stage_ren.join("école_2")).unwrap(), b"payload");
+
+    let stage_skip = dir.join("stage_skip");
+    let rep_skip =
+        extract_zip_builtin_with_policy(&src, &stage_skip, "", ConflictPolicy::Skip, &cancel)
+            .expect("Skip should skip file colliding with existing Unicode dir");
+    assert_eq!(rep_skip.files_extracted, 0);
+    assert_eq!(rep_skip.skipped_conflicts, 1);
+    assert_eq!(rep_skip.internal_duplicate_names, 1);
+
+    let stage_ow = dir.join("stage_ow");
+    let err_ow =
+        extract_zip_builtin_with_policy(&src, &stage_ow, "", ConflictPolicy::Overwrite, &cancel);
+    assert!(err_ow.is_err(), "Overwrite must refuse replacing a directory with a file");
+}
+
+#[test]
+fn review24_zip_overwrite_exact_dup_logs_once() {
+    use super::zip_fast::extract_zip_builtin_with_policy;
+    let temp = TempDir::new("ow_log_once");
+    let src = temp.path().join("dup.zip");
+    let data = build_test_zip(&[("a.txt", b"first"), ("a.txt", b"second")], None, false);
+    fs::write(&src, &data).unwrap();
+    let stage = temp.path().join("stage");
+    let rep = extract_zip_builtin_with_policy(
+        &src,
+        &stage,
+        "",
+        ConflictPolicy::Overwrite,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!(rep.internal_duplicate_names, 1);
+    assert_eq!(rep.duplicate_logs.len(), 1, "expected single overwrite warning, got {:?}", rep.duplicate_logs);
+    assert_eq!(fs::read(stage.join("a.txt")).unwrap(), b"second");
+}
+
+#[test]
+fn review24_norm_member_rel_key_matches_trailing_dot_space_and_unicode() {
+    use super::zip_fast::norm_member_rel_key;
+    assert_eq!(
+        norm_member_rel_key("dir./École.txt. "),
+        norm_member_rel_key("dir/école.txt")
+    );
+    assert_eq!(
+        norm_member_rel_key("a\\b . \\c.txt."),
+        norm_member_rel_key("a/b/c.txt")
+    );
+}

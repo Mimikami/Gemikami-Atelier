@@ -591,7 +591,7 @@ fn safe_join_inside(root: &Path, raw_name: &str) -> Option<PathBuf> {
     Some(out)
 }
 
-fn norm_member_rel_key(raw: &str) -> String {
+pub(super) fn norm_member_rel_key(raw: &str) -> String {
     let mut parts = Vec::new();
     for part in raw.replace('/', "\\").split('\\') {
         let trimmed = part.trim_end_matches(['.', ' ']);
@@ -871,18 +871,21 @@ pub fn extract_zip_builtin_with_policy(
             raw_comp
         };
 
+        let is_collision_err = |e: &std::io::Error, path: &Path| {
+            e.kind() == std::io::ErrorKind::AlreadyExists
+                || (e.kind() == std::io::ErrorKind::PermissionDenied && path.is_dir())
+        };
         let mut actual_target = target;
-        let mut already_counted_dup = is_dup;
+        let already_counted_dup = is_dup;
         let mut dst = match OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&actual_target)
         {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(e) if is_collision_err(&e, &actual_target) => {
                 if !already_counted_dup {
                     report.internal_duplicate_names += 1;
-                    already_counted_dup = true;
                 }
                 match policy {
                     ConflictPolicy::Skip => {
@@ -917,7 +920,7 @@ pub fn extract_zip_builtin_with_policy(
                                     opened = Some(file);
                                     break;
                                 }
-                                Err(re) if re.kind() == std::io::ErrorKind::AlreadyExists => {
+                                Err(re) if is_collision_err(&re, &renamed_path) => {
                                     continue;
                                 }
                                 Err(re) => return Err(re.into()),
@@ -940,17 +943,18 @@ pub fn extract_zip_builtin_with_policy(
                                 entry.name
                             )));
                         }
-                        report.duplicate_logs.push(format!(
-                            "检测到归档内存在文件系统重名成员（{}），已按覆盖策略保留后者，并禁止自动删除源压缩包",
-                            entry.name
-                        ));
+                        if !already_counted_dup {
+                            report.duplicate_logs.push(format!(
+                                "检测到归档内存在文件系统重名成员（{}），已按覆盖策略保留后者，并禁止自动删除源压缩包",
+                                entry.name
+                            ));
+                        }
                         File::create(&actual_target)?
                     }
                 }
             }
             Err(e) => return Err(e.into()),
         };
-        let _ = already_counted_dup;
         let mut written = 0u64;
         let mut crc_state = 0xFFFF_FFFFu32;
         match actual_method {
