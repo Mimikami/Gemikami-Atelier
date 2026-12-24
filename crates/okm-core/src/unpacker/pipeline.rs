@@ -534,14 +534,127 @@ fn compute_volume_group_relocations(
     )
 }
 
-fn clear_readonly(path: &Path) {
+fn set_readonly(path: &Path, readonly: bool) {
     if let Ok(meta) = fs::symlink_metadata(path) {
         let mut perms = meta.permissions();
-        if perms.readonly() {
-            perms.set_readonly(false);
+        if perms.readonly() != readonly {
+            perms.set_readonly(readonly);
             let _ = fs::set_permissions(path, perms);
         }
     }
+}
+
+fn is_cross_device_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ERROR_NOT_SAME_DEVICE = 17
+        err.raw_os_error() == Some(17)
+    }
+    #[cfg(not(windows))]
+    {
+        // EXDEV = 18 on Linux/macOS
+        err.raw_os_error() == Some(18)
+            || err.kind() == std::io::ErrorKind::CrossesDevices
+    }
+}
+
+pub(super) fn copy_file_to_temp_and_replace(
+    src: &Path,
+    dst: &Path,
+    overwrite_existing: bool,
+) -> std::io::Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".okm_replace_{}_{}.tmp",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut reader = fs::File::open(src)?;
+        let expected_len = reader.metadata()?.len();
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        let copied = std::io::copy(&mut reader, &mut writer)?;
+        if copied != expected_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("cross-volume copy size mismatch: expected {expected_len}, copied {copied}"),
+            ));
+        }
+        writer.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    let replace_res = if overwrite_existing {
+        #[cfg(windows)]
+        {
+            crate::storage::replace_file_windows(&tmp, dst)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(&tmp, dst)
+        }
+    } else {
+        fs::rename(&tmp, dst)
+    };
+    if let Err(e) = replace_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let _ = fs::remove_file(src);
+    Ok(())
+}
+
+pub(super) fn move_file_preserving_destination(
+    src: &Path,
+    dst: &Path,
+    overwrite_existing: bool,
+) -> std::io::Result<()> {
+    let dst_exists = dst.exists();
+    let was_readonly = if overwrite_existing && dst_exists {
+        fs::symlink_metadata(dst)
+            .map(|m| m.permissions().readonly())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    if was_readonly {
+        set_readonly(dst, false);
+    }
+
+    let move_res = if overwrite_existing {
+        #[cfg(windows)]
+        {
+            crate::storage::replace_file_windows(src, dst)
+        }
+        #[cfg(not(windows))]
+        {
+            fs::rename(src, dst)
+        }
+    } else {
+        fs::rename(src, dst)
+    };
+
+    let final_res = match move_res {
+        Ok(()) => Ok(()),
+        Err(e) if is_cross_device_error(&e) => {
+            copy_file_to_temp_and_replace(src, dst, overwrite_existing)
+        }
+        Err(e) => Err(e),
+    };
+
+    if final_res.is_err() && was_readonly {
+        set_readonly(dst, true);
+    }
+    final_res
 }
 
 fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
@@ -829,14 +942,11 @@ pub(super) fn commit_staged_files_with_options(
             if let Some(msg) = item.log {
                 logs.push(msg);
             }
-            if item.overwrite_existing && item.dst_path.exists() {
-                clear_readonly(&item.dst_path);
-                let _ = fs::remove_file(&item.dst_path);
-            }
-            if fs::rename(&item.src_path, &item.dst_path).is_err() {
-                fs::copy(&item.src_path, &item.dst_path)?;
-                let _ = fs::remove_file(&item.src_path);
-            }
+            move_file_preserving_destination(
+                &item.src_path,
+                &item.dst_path,
+                item.overwrite_existing,
+            )?;
             if item.dst_path.is_file() {
                 committed_by_key.insert(norm_file_key(&item.dst_path), item.dst_path);
             }

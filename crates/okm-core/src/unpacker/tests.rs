@@ -2075,3 +2075,71 @@ fn audit24_reverse_recursive_zip_ignores_preexisting_z01() {
     assert_eq!(fs::read(&old_part).unwrap(), old_bytes, "pre-existing .z01 must remain untouched");
     assert_eq!(fs::read(out.join("fresh.txt")).unwrap(), b"fresh payload");
 }
+
+#[cfg(windows)]
+#[test]
+fn audit24_failed_overwrite_keeps_the_existing_destination() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let td = TempDir::new("locked_stage");
+    let stage = td.path().join("stage");
+    let out = td.path().join("out");
+    fs::create_dir_all(&stage).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::write(stage.join("data.txt"), b"new").unwrap();
+    fs::write(out.join("data.txt"), b"previous").unwrap();
+    let _locked = fs::OpenOptions::new().read(true).share_mode(0)
+        .open(stage.join("data.txt")).unwrap();
+    let result = super::pipeline::commit_staged_files(
+        &stage, &out, ConflictPolicy::Overwrite, 1024, &Default::default(), &mut Vec::new(),
+    );
+    let bytes = fs::read(out.join("data.txt")).ok();
+    assert_eq!(bytes.as_deref(), Some(b"previous".as_slice()),
+               "failed write lost previous file, error={:?}", result.err());
+}
+
+#[cfg(windows)]
+#[test]
+fn audit24_readonly_overwrite_and_temp_copy_cleanup() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let td = TempDir::new("readonly_overwrite");
+    let stage = td.path().join("stage");
+    let out = td.path().join("out");
+    fs::create_dir_all(&stage).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    let dst = out.join("data.txt");
+    let src = stage.join("data.txt");
+    fs::write(&dst, b"previous-ro").unwrap();
+    let mut perms = fs::metadata(&dst).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&dst, perms).unwrap();
+    fs::write(&src, b"replacement").unwrap();
+
+    // 1) Locked stage file: both content and readonly attribute must be preserved
+    {
+        let _locked = fs::OpenOptions::new().read(true).share_mode(0)
+            .open(&src).unwrap();
+        let res = super::pipeline::commit_staged_files(
+            &stage, &out, ConflictPolicy::Overwrite, 1024, &Default::default(), &mut Vec::new(),
+        );
+        assert!(res.is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"previous-ro");
+        assert!(fs::metadata(&dst).unwrap().permissions().readonly(), "readonly attribute must be restored on failure");
+    }
+
+    // 2) Unlocked stage file: atomic replacement succeeds even over readonly destination
+    let res = super::pipeline::commit_staged_files(
+        &stage, &out, ConflictPolicy::Overwrite, 1024, &Default::default(), &mut Vec::new(),
+    );
+    assert!(res.is_ok(), "{:?}", res.err());
+    assert_eq!(fs::read(&dst).unwrap(), b"replacement");
+
+    // 3) Temp-copy failure cleans up temp file and preserves destination
+    let missing_src = stage.join("missing.txt");
+    let copy_err = super::pipeline::copy_file_to_temp_and_replace(&missing_src, &dst, true);
+    assert!(copy_err.is_err());
+    assert_eq!(fs::read(&dst).unwrap(), b"replacement");
+    let leftover_temps: Vec<_> = fs::read_dir(&out).unwrap().flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".okm_replace_"))
+        .collect();
+    assert!(leftover_temps.is_empty(), "temp file leaked on copy failure: {leftover_temps:?}");
+}

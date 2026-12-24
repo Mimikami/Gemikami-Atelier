@@ -297,7 +297,7 @@ pub fn write_bytes_atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<
 }
 
 #[cfg(windows)]
-fn replace_file_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file_windows(src: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
