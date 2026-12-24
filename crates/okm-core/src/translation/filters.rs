@@ -267,6 +267,8 @@ pub fn heal_corrupted_renpy_markup_entries(project: &mut TranslationProject) -> 
     (repaired_count, cleared_count)
 }
 
+pub const HEAL_VALIDATOR_VERSION: u32 = 2;
+
 /// Self-heals existing unlocked machine-translated entries whose critical parameterized
 /// control codes (e.g. `\n[1]`, `\N[1]`, `\P[1]`, `\V[1]`, `\n<...>`, `\FF[...]`, `%1`, `%s`)
 /// were corrupted so they cleanly re-translate on the next batch/realtime pass.

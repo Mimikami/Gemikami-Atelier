@@ -13,10 +13,10 @@ use okm_core::session::SessionManager;
 use okm_core::translation::{
     heal_corrupted_control_code_entries, is_already_target_chinese, is_translatable_text,
     load_or_create_project, load_or_create_project_in, merge_extracted_items, now_unix_secs,
-    project_has_japanese_source, project_targets_chinese_with_default,
+    project_has_japanese_source, project_path_in, project_targets_chinese_with_default,
     prune_polluted_single_char_entries, save_project_atomic, save_project_atomic_in,
     to_dictionary_map, TranslationBackflowMatcher, TranslationEntry, TranslationProject,
-    TranslationStatus,
+    TranslationStatus, HEAL_VALIDATOR_VERSION,
 };
 use okm_protocol::LookaheadPreset;
 use serde::{Deserialize, Serialize};
@@ -160,6 +160,28 @@ impl LookaheadRuntimeConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealedFingerprint {
+    pub file_mtime_nanos: u128,
+    pub file_len: u64,
+    pub updated_at: u64,
+    pub project_gen: u64,
+    pub validator_version: u32,
+}
+
+fn file_mtime_and_len(path: &std::path::Path) -> (u128, u64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (mtime_nanos, meta.len())
+}
+
 pub struct TranslationRuntime {
     ai_path: PathBuf,
     ai_store: Arc<Mutex<AiProviderStore>>,
@@ -176,6 +198,7 @@ pub struct TranslationRuntime {
     project_generations: Arc<Mutex<HashMap<String, u64>>>,
     entry_revisions: Arc<Mutex<HashMap<(String, String), u64>>>,
     deleted_originals: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    healed_cache: Arc<Mutex<HashMap<String, HealedFingerprint>>>,
 }
 
 impl TranslationRuntime {
@@ -219,6 +242,7 @@ impl TranslationRuntime {
             project_generations: Arc::new(Mutex::new(HashMap::new())),
             entry_revisions: Arc::new(Mutex::new(HashMap::new())),
             deleted_originals: Arc::new(Mutex::new(HashMap::new())),
+            healed_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -300,9 +324,105 @@ impl TranslationRuntime {
             if let Ok(mut revs) = self.entry_revisions.lock() {
                 revs.retain(|(pid, _), _| pid != project_id);
             }
+            if let Ok(mut hc) = self.healed_cache.lock() {
+                hc.remove(project_id);
+            }
             next
         } else {
             0
+        }
+    }
+
+    pub fn invalidate_healed_cache(&self, project_id: &str) {
+        if let Ok(mut hc) = self.healed_cache.lock() {
+            hc.remove(project_id);
+        }
+    }
+
+    pub fn heal_project_if_needed(
+        &self,
+        project_id: &str,
+        proj: &mut TranslationProject,
+        log_tag: &str,
+        context_label: &str,
+    ) -> Result<usize, String> {
+        self.heal_project_if_needed_in(
+            &okm_core::storage::default_data_dir(),
+            project_id,
+            proj,
+            log_tag,
+            context_label,
+        )
+    }
+
+    pub fn heal_project_if_needed_in(
+        &self,
+        base_dir: &std::path::Path,
+        project_id: &str,
+        proj: &mut TranslationProject,
+        log_tag: &str,
+        context_label: &str,
+    ) -> Result<usize, String> {
+        let proj_path = project_path_in(base_dir, project_id);
+        let project_gen = self.current_project_generation(project_id);
+        let (file_mtime_nanos, file_len) = file_mtime_and_len(&proj_path);
+        let fp = HealedFingerprint {
+            file_mtime_nanos,
+            file_len,
+            updated_at: proj.updated_at,
+            project_gen,
+            validator_version: HEAL_VALIDATOR_VERSION,
+        };
+        if self
+            .healed_cache
+            .lock()
+            .ok()
+            .and_then(|g| g.get(project_id).copied())
+            == Some(fp)
+        {
+            return Ok(0);
+        }
+
+        let healed = heal_corrupted_control_code_entries(proj);
+        if healed == 0 {
+            if let Ok(mut hc) = self.healed_cache.lock() {
+                hc.insert(project_id.to_string(), fp);
+            }
+            return Ok(0);
+        }
+
+        match save_project_atomic_in(base_dir, proj) {
+            Ok(_) => {
+                let (new_mtime, new_len) = file_mtime_and_len(&proj_path);
+                let saved_fp = HealedFingerprint {
+                    file_mtime_nanos: new_mtime,
+                    file_len: new_len,
+                    updated_at: proj.updated_at,
+                    project_gen,
+                    validator_version: HEAL_VALIDATOR_VERSION,
+                };
+                if let Ok(mut hc) = self.healed_cache.lock() {
+                    hc.insert(project_id.to_string(), saved_fp);
+                }
+                okm_core::logging::append_default_log(
+                    "info",
+                    log_tag,
+                    &format!(
+                        "Self-healed {healed} corrupted control-code entries {context_label} for project={project_id}"
+                    ),
+                );
+                Ok(healed)
+            }
+            Err(e) => {
+                okm_core::logging::append_default_log(
+                    "error",
+                    log_tag,
+                    &format!(
+                        "Failed to persist {healed} self-healed entries {context_label} for project={project_id}: {e}"
+                    ),
+                );
+                Err(format!("保存自愈结果失败: {e}"))
+            }
         }
     }
 
@@ -447,7 +567,15 @@ impl TranslationRuntime {
             let mut proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
             let pruned = prune_polluted_single_char_entries(&mut proj);
             if pruned > 0 {
-                let _ = save_project_atomic(&proj);
+                if let Err(e) = save_project_atomic(&proj) {
+                    okm_core::logging::append_default_log(
+                        "error",
+                        "ai-trans",
+                        &format!("Failed to save {pruned} pruned entries for project={project_id}: {e}"),
+                    );
+                    return Err(format!("保存词典清理结果失败: {e}"));
+                }
+                self.invalidate_healed_cache(project_id);
                 okm_core::logging::append_default_log(
                     "info",
                     "ai-trans",
@@ -1019,14 +1147,11 @@ impl TranslationRuntime {
                     return Err(e.to_string());
                 }
             };
-            let healed = heal_corrupted_control_code_entries(&mut proj);
-            if healed > 0 {
-                let _ = save_project_atomic(&proj);
-                okm_core::logging::append_default_log(
-                    "info",
-                    "ai-batch",
-                    &format!("Self-healed {healed} corrupted control-code entries before batch for project={project_id}"),
-                );
+            if let Err(e) =
+                self.heal_project_if_needed(&project_id, &mut proj, "ai-batch", "before batch")
+            {
+                self.release_batch_job_if_matches(&project_id, job_id).await;
+                return Err(e);
             }
             let selected_set: HashSet<String> = selected_originals.into_iter().collect();
             let mut items = Vec::new();
@@ -4497,6 +4622,7 @@ mod tests {
             project_generations: Arc::new(Mutex::new(HashMap::new())),
             entry_revisions: Arc::new(Mutex::new(HashMap::new())),
             deleted_originals: Arc::new(Mutex::new(HashMap::new())),
+            healed_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         let err = rt.resolve_provider_and_key(Some("deleted_local")).unwrap_err();
         assert!(err.contains("deleted_local"));
@@ -7325,5 +7451,79 @@ mod tests {
         // Session clear discards pending requeues
         q.clear_all();
         assert!(q.pop_next_batch(true, true, 5, 5).is_none());
+    }
+
+    #[test]
+    fn audit24_healed_cache_hit_invalidation_and_save_failure() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_audit24_heal_cache_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid = "heal_cache_proj";
+        let rt = TranslationRuntime::new_with_path(base.join("ai.json"));
+        let mut proj = TranslationProject::new(pid, "HealCache");
+        proj.entries.push(TranslationEntry {
+            original: r"\N[1] hello".into(),
+            translated: r"\N[1] 你好".into(),
+            context: "message".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 10,
+        });
+        let path = save_project_atomic_in(&base, &proj).unwrap();
+
+        // 1) First pass scans & caches fingerprint (0 healed)
+        assert_eq!(
+            rt.heal_project_if_needed_in(&base, pid, &mut proj, "test", "load")
+                .unwrap(),
+            0
+        );
+        assert!(rt.healed_cache.lock().unwrap().contains_key(pid));
+
+        // 2) Mutate entry in-memory without changing disk/gen/updated_at -> cache hit skips scan
+        proj.entries[0].translated = "坏掉了".into();
+        assert_eq!(
+            rt.heal_project_if_needed_in(&base, pid, &mut proj, "test", "load")
+                .unwrap(),
+            0
+        );
+        assert_eq!(proj.entries[0].translated, "坏掉了");
+
+        // 3) Bump project generation -> invalidates cache and heals entry
+        rt.bump_project_generation(pid);
+        assert_eq!(
+            rt.heal_project_if_needed_in(&base, pid, &mut proj, "test", "load")
+                .unwrap(),
+            1
+        );
+        assert!(proj.entries[0].translated.is_empty());
+
+        // 4) Save failure must NOT cache fingerprint or claim success
+        let pid_fail = "heal_fail_proj";
+        let mut bad_proj = TranslationProject::new(pid_fail, "HealFail");
+        bad_proj.entries.push(TranslationEntry {
+            original: r"\V[1] gold".into(),
+            translated: "金币".into(),
+            context: "message".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        let fail_path = project_path_in(&base, pid_fail);
+        std::fs::create_dir_all(&fail_path).unwrap();
+        let err = rt.heal_project_if_needed_in(&base, pid_fail, &mut bad_proj, "test", "load");
+        assert!(err.is_err(), "save failure must return Err");
+        assert!(
+            !rt.healed_cache.lock().unwrap().contains_key(pid_fail),
+            "save failure must not populate healed_cache"
+        );
+
+        let _ = path;
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
