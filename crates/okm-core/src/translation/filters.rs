@@ -267,11 +267,12 @@ pub fn heal_corrupted_renpy_markup_entries(project: &mut TranslationProject) -> 
     (repaired_count, cleared_count)
 }
 
-pub const HEAL_VALIDATOR_VERSION: u32 = 2;
+pub const HEAL_VALIDATOR_VERSION: u32 = 3;
 
 /// Self-heals existing unlocked machine-translated entries whose critical parameterized
 /// control codes (e.g. `\n[1]`, `\N[1]`, `\P[1]`, `\V[1]`, `\n<...>`, `\FF[...]`, `%1`, `%s`)
-/// were corrupted so they cleanly re-translate on the next batch/realtime pass.
+/// or strict Ren'Py markup counts were corrupted so they cleanly repair or re-translate
+/// on the next batch/realtime pass.
 /// Intentionally does NOT touch locked/reviewed entries, warning-only pause-code entries,
 /// or existing English-name translations like `Planetta`.
 pub fn heal_corrupted_control_code_entries(project: &mut TranslationProject) -> usize {
@@ -293,6 +294,26 @@ pub fn heal_corrupted_control_code_entries(project: &mut TranslationProject) -> 
             e.warning = None;
             e.updated_at = now;
             cleared_count += 1;
+        } else if crate::ai_client::is_renpy_context(&e.context)
+            && crate::ai_client::check_renpy_markup_safety(&e.original, &e.translated, true)
+                .is_some()
+        {
+            if let Some(repaired) = crate::ai_client::try_repair_renpy_markup_for_mode(
+                &e.original,
+                &e.translated,
+                true,
+            ) {
+                e.translated = repaired;
+                e.warning = None;
+                e.updated_at = now;
+                cleared_count += 1;
+            } else {
+                e.translated.clear();
+                e.status = TranslationStatus::Untranslated;
+                e.warning = None;
+                e.updated_at = now;
+                cleared_count += 1;
+            }
         }
     }
 

@@ -630,6 +630,42 @@ fn dedup_missing_and_extra(orig: &[String], trans: &[String]) -> (Vec<String>, V
     (missing, extra)
 }
 
+fn multiset_missing_and_extra(
+    expected: &[String],
+    actual: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let mut remaining: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for tok in actual {
+        *remaining.entry(tok.as_str()).or_insert(0) += 1;
+    }
+    let mut missing = Vec::new();
+    for tok in expected {
+        if let Some(cnt) = remaining.get_mut(tok.as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                continue;
+            }
+        }
+        missing.push(tok.clone());
+    }
+
+    let mut needed: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for tok in expected {
+        *needed.entry(tok.as_str()).or_insert(0) += 1;
+    }
+    let mut extra = Vec::new();
+    for tok in actual {
+        if let Some(cnt) = needed.get_mut(tok.as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                continue;
+            }
+        }
+        extra.push(tok.clone());
+    }
+    (missing, extra)
+}
+
 pub fn check_renpy_markup_safety(
     original: &str,
     translated: &str,
@@ -677,7 +713,11 @@ pub fn check_renpy_markup_safety(
         if t.unbalanced_brackets && !o.unbalanced_brackets {
             return Some("方括号未闭合".into());
         }
-        let (missing_br, extra_br) = dedup_missing_and_extra(&o_brackets, &t_brackets);
+        let (missing_br, extra_br) = if strict_no_extra {
+            multiset_missing_and_extra(&o_brackets, &t_brackets)
+        } else {
+            dedup_missing_and_extra(&o_brackets, &t_brackets)
+        };
         if !extra_br.is_empty() {
             return Some(format!("非法变量插值: {}", extra_br.join(", ")));
         }
@@ -693,7 +733,11 @@ pub fn check_renpy_markup_safety(
         if t.unbalanced_braces && !o.unbalanced_braces {
             return Some("花括号标签未闭合".into());
         }
-        let (missing_tg, extra_tg) = dedup_missing_and_extra(&o_tags, &t_tags);
+        let (missing_tg, extra_tg) = if strict_no_extra {
+            multiset_missing_and_extra(&o_tags, &t_tags)
+        } else {
+            dedup_missing_and_extra(&o_tags, &t_tags)
+        };
         if !extra_tg.is_empty() {
             return Some(format!("非法文本标签: {}", extra_tg.join(", ")));
         }
@@ -773,10 +817,16 @@ pub fn try_repair_renpy_markup_for_mode(
                 .collect()
         }
     };
-    let (missing_br, extra_br) =
-        dedup_missing_and_extra(&filter_brackets(&o.brackets), &filter_brackets(&t.brackets));
-    let (missing_tg, extra_tg) =
-        dedup_missing_and_extra(&filter_tags(&o.tags), &filter_tags(&t.tags));
+    let (missing_br, extra_br) = if strict {
+        multiset_missing_and_extra(&filter_brackets(&o.brackets), &filter_brackets(&t.brackets))
+    } else {
+        dedup_missing_and_extra(&filter_brackets(&o.brackets), &filter_brackets(&t.brackets))
+    };
+    let (missing_tg, extra_tg) = if strict {
+        multiset_missing_and_extra(&filter_tags(&o.tags), &filter_tags(&t.tags))
+    } else {
+        dedup_missing_and_extra(&filter_tags(&o.tags), &filter_tags(&t.tags))
+    };
 
     let mut repaired = translated.to_string();
     let mut changed = false;
@@ -4347,5 +4397,94 @@ mod tests {
         assert!(check_renpy_markup_safety(brace_orig, brace_tr, false).is_none());
         assert!(check_renpy_markup_safety(brace_orig, brace_tr, true).is_some());
         assert!(try_repair_renpy_markup_for_mode(original, translated, false).is_none());
+    }
+
+    #[test]
+    fn review24_strict_renpy_interpolations_preserve_counts_even_for_uppercase_names() {
+        let original = "Hello [Name]";
+        let translated = "你好 [Name] [Name]";
+        assert!(check_renpy_markup_safety(original, "你好 [Name]", true).is_none());
+        let quality = check_translation_quality_issue(
+            original, translated, "zh-CN", "renpy.say", false,
+        );
+        assert!(
+            quality.is_some(),
+            "duplicated Ren'Py interpolation accepted, strict={:?}, critical={:?}",
+            check_renpy_markup_safety(original, translated, true),
+            check_critical_control_code_corruption(original, translated),
+        );
+    }
+
+    #[test]
+    fn review24_strict_renpy_counts_reorder_nested_tags_repair_and_heal() {
+        // Dropped duplicate
+        assert!(check_renpy_markup_safety("[Name] met [Name]", "[Name] 见到了", true).is_some());
+        // Valid reorder
+        assert!(check_renpy_markup_safety("[First] met [Second]", "[Second] 见到了 [First]", true).is_none());
+        // Nested bracket and >32-char bracket mismatch
+        assert!(check_renpy_markup_safety("Got [items[0]]", "获得了 [items[0]] [items[0]]", true).is_some());
+        let long_orig = "Value [very_long_variable_name_exceeding_32_chars]";
+        let long_dup = "值 [very_long_variable_name_exceeding_32_chars] [very_long_variable_name_exceeding_32_chars]";
+        assert!(check_renpy_markup_safety(long_orig, long_dup, true).is_some());
+        // Tag count mismatch
+        assert!(
+            check_renpy_markup_safety("{color=#f00}Hi{/color}", "{color=#f00}{color=#f00}嗨{/color}", true)
+                .is_some()
+        );
+        // Count-aware repair
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("[Name] and [Name]", "[Name] 和 [名字]", true).as_deref(),
+            Some("[Name] 和 [Name]")
+        );
+        // Self-heal checks unlocked Machine Ren'Py entries while preserving locked & non-Ren'Py `[任务] [player]`.
+        use crate::translation::{
+            heal_corrupted_control_code_entries, TranslationEntry, TranslationProject,
+            TranslationStatus,
+        };
+        let mut proj = TranslationProject::new("heal-r6", "HealR6");
+        proj.entries.push(TranslationEntry {
+            original: "Hello [Name]".into(),
+            translated: "你好 [Name] [Name]".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "[Name] and [Name]".into(),
+            translated: "[Name] 和 [名字]".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Locked [Name]".into(),
+            translated: "锁定 [Name] [Name]".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: true,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "[Quest] Welcome, [player]".into(),
+            translated: "[任务] 欢迎，[player]".into(),
+            context: "drawText".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        let healed = heal_corrupted_control_code_entries(&mut proj);
+        assert_eq!(healed, 2);
+        assert_eq!(proj.entries[0].translated, "");
+        assert_eq!(proj.entries[0].status, TranslationStatus::Untranslated);
+        assert_eq!(proj.entries[1].translated, "[Name] 和 [Name]");
+        assert_eq!(proj.entries[1].status, TranslationStatus::Machine);
+        assert_eq!(proj.entries[2].translated, "锁定 [Name] [Name]");
+        assert_eq!(proj.entries[3].translated, "[任务] 欢迎，[player]");
     }
 }
