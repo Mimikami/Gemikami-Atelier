@@ -639,25 +639,45 @@ pub fn check_renpy_markup_safety(
     let o = parse_renpy_markup(original, skip_bs);
     let t = parse_renpy_markup(translated, skip_bs);
 
-    let o_brackets: Vec<String> = if strict_no_extra {
-        o.brackets.clone()
-    } else {
-        o.brackets
-            .iter()
-            .filter(|b| {
-                b.strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .is_some_and(is_non_renpy_control_bracket_inner)
-            })
-            .cloned()
-            .collect()
+    let filter_non_renpy_brackets = |items: &[String]| -> Vec<String> {
+        if strict_no_extra {
+            items.to_vec()
+        } else {
+            items
+                .iter()
+                .filter(|b| {
+                    b.strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .is_some_and(is_non_renpy_control_bracket_inner)
+                })
+                .cloned()
+                .collect()
+        }
     };
+    let filter_non_renpy_tags = |items: &[String]| -> Vec<String> {
+        if strict_no_extra {
+            items.to_vec()
+        } else {
+            items
+                .iter()
+                .filter(|tg| {
+                    tg.strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .is_some_and(is_control_brace_inner)
+                })
+                .cloned()
+                .collect()
+        }
+    };
+
+    let o_brackets = filter_non_renpy_brackets(&o.brackets);
+    let t_brackets = filter_non_renpy_brackets(&t.brackets);
 
     if strict_no_extra || !o_brackets.is_empty() {
         if t.unbalanced_brackets && !o.unbalanced_brackets {
             return Some("方括号未闭合".into());
         }
-        let (missing_br, extra_br) = dedup_missing_and_extra(&o_brackets, &t.brackets);
+        let (missing_br, extra_br) = dedup_missing_and_extra(&o_brackets, &t_brackets);
         if !extra_br.is_empty() {
             return Some(format!("非法变量插值: {}", extra_br.join(", ")));
         }
@@ -666,21 +686,24 @@ pub fn check_renpy_markup_safety(
         }
     }
 
-    if strict_no_extra || !o.tags.is_empty() {
+    let o_tags = filter_non_renpy_tags(&o.tags);
+    let t_tags = filter_non_renpy_tags(&t.tags);
+
+    if strict_no_extra || !o_tags.is_empty() {
         if t.unbalanced_braces && !o.unbalanced_braces {
             return Some("花括号标签未闭合".into());
         }
-        let (missing_tg, extra_tg) = dedup_missing_and_extra(&o.tags, &t.tags);
+        let (missing_tg, extra_tg) = dedup_missing_and_extra(&o_tags, &t_tags);
         if !extra_tg.is_empty() {
             return Some(format!("非法文本标签: {}", extra_tg.join(", ")));
         }
         if !missing_tg.is_empty() {
             return Some(format!("缺少文本标签: {}", missing_tg.join(", ")));
         }
-        let paired = paired_tag_names(&o.tags);
+        let paired = paired_tag_names(&o_tags);
         if !paired.is_empty() {
             let mut stack: Vec<String> = Vec::new();
-            for tok in &t.tags {
+            for tok in &t_tags {
                 if let Some((is_close, name)) = parse_tag_name(tok) {
                     if !paired.contains(&name) {
                         continue;
@@ -706,13 +729,54 @@ pub fn check_renpy_markup_safety(
 }
 
 pub fn try_repair_renpy_markup(original: &str, translated: &str) -> Option<String> {
-    let o = parse_renpy_markup(original, false);
-    let t = parse_renpy_markup(translated, false);
+    try_repair_renpy_markup_for_mode(original, translated, true)
+}
+
+pub fn try_repair_renpy_markup_for_mode(
+    original: &str,
+    translated: &str,
+    strict: bool,
+) -> Option<String> {
+    let skip_bs = !strict;
+    let o = parse_renpy_markup(original, skip_bs);
+    let t = parse_renpy_markup(translated, skip_bs);
     if (t.unbalanced_brackets && !o.unbalanced_brackets) || (t.unbalanced_braces && !o.unbalanced_braces) {
         return None;
     }
-    let (missing_br, extra_br) = dedup_missing_and_extra(&o.brackets, &t.brackets);
-    let (missing_tg, extra_tg) = dedup_missing_and_extra(&o.tags, &t.tags);
+    let filter_brackets = |items: &[String]| -> Vec<String> {
+        if strict {
+            items.to_vec()
+        } else {
+            items
+                .iter()
+                .filter(|b| {
+                    b.strip_prefix('[')
+                        .and_then(|s| s.strip_suffix(']'))
+                        .is_some_and(is_non_renpy_control_bracket_inner)
+                })
+                .cloned()
+                .collect()
+        }
+    };
+    let filter_tags = |items: &[String]| -> Vec<String> {
+        if strict {
+            items.to_vec()
+        } else {
+            items
+                .iter()
+                .filter(|tg| {
+                    tg.strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .is_some_and(is_control_brace_inner)
+                })
+                .cloned()
+                .collect()
+        }
+    };
+    let (missing_br, extra_br) =
+        dedup_missing_and_extra(&filter_brackets(&o.brackets), &filter_brackets(&t.brackets));
+    let (missing_tg, extra_tg) =
+        dedup_missing_and_extra(&filter_tags(&o.tags), &filter_tags(&t.tags));
 
     let mut repaired = translated.to_string();
     let mut changed = false;
@@ -745,7 +809,7 @@ pub fn try_repair_renpy_markup(original: &str, translated: &str) -> Option<Strin
         }
     }
 
-    if changed && check_renpy_markup_safety(original, &repaired, true).is_none() {
+    if changed && check_renpy_markup_safety(original, &repaired, strict).is_none() {
         Some(repaired)
     } else {
         None
@@ -909,21 +973,29 @@ pub fn check_critical_control_code_corruption(original: &str, translated: &str) 
         return Some(format!("关键控制符丢失或损坏: {}", missing.join(", ")));
     }
 
-    // Reject hallucinated extra backslash/printf critical control codes not present in original.
+    // Reject extra/hallucinated critical control codes and wrappers (bidirectional count check).
     let mut extra = Vec::new();
     for tok in &trans_parsed {
         match tok {
             ParsedControlToken::CriticalExact(s) => {
-                if !s.starts_with('\\') && !s.starts_with('%') {
-                    continue;
-                }
                 let key = normalize_critical_token_key(s);
-                if !orig_exact_counts.contains_key(&key) && !extra.contains(s) {
+                let need = orig_exact_counts.get(&key).map(|v| v.0).unwrap_or(0);
+                let have = trans_exact_counts.get(&key).map(|v| v.0).unwrap_or(0);
+                let is_bs_or_pct = s.starts_with('\\') || s.starts_with('%');
+                let too_many = if is_bs_or_pct {
+                    have > need
+                } else {
+                    need > 0 && have > need
+                };
+                if too_many && !extra.contains(s) {
                     extra.push(s.clone());
                 }
             }
             ParsedControlToken::CriticalWrapper(prefix, close) => {
-                if !orig_wrapper_counts.contains_key(&normalize_wrapper_key(prefix, *close)) {
+                let wkey = normalize_wrapper_key(prefix, *close);
+                let need = orig_wrapper_counts.get(&wkey).copied().unwrap_or(0);
+                let have = trans_wrapper_counts.get(&wkey).copied().unwrap_or(0);
+                if have > need {
                     let label = format!("{prefix}...{close}");
                     if !extra.contains(&label) {
                         extra.push(label);
@@ -3051,8 +3123,11 @@ pub async fn translate_batch_with_context(
                     Some(term_glossary),
                 ) {
                     if issue == "markup_corruption" {
-                        if let Some(repaired) = try_repair_renpy_markup(&item.original, &existing_tr)
-                        {
+                        if let Some(repaired) = try_repair_renpy_markup_for_mode(
+                            &item.original,
+                            &existing_tr,
+                            is_renpy_context(&item.context),
+                        ) {
                             if check_critical_control_code_corruption(&item.original, &repaired)
                                 .is_none()
                             {
@@ -4182,5 +4257,95 @@ mod tests {
             ),
             Some("critical_control_code_corruption")
         );
+    }
+
+    #[test]
+    fn audit24_extra_occurrence_of_an_existing_placeholder_is_corruption() {
+        let original = r"%s found \V[1] items";
+        let duplicate = r"%s 找到了 %s 个物品，数量为 \V[1]";
+        assert!(check_critical_control_code_corruption(original, r"%s 找到了 \V[1] 个物品").is_none());
+        assert!(
+            check_critical_control_code_corruption(original, duplicate).is_some(),
+            "extra placeholder accepted, quality={:?}, warning={:?}",
+            check_translation_quality_issue(original, duplicate, "zh-CN", "message", false),
+            check_control_token_mismatch(original, duplicate),
+        );
+    }
+
+    #[test]
+    fn audit24_bidirectional_control_code_counts_and_nested_codes() {
+        // Valid reordering passes
+        assert!(check_critical_control_code_corruption(
+            r"%s has \V[1] and \N[\V[2]]",
+            r"\N[\V[2]] 拥有 \V[1] 个 %s"
+        )
+        .is_none());
+        // Case-insensitive match on standard codes passes
+        assert!(check_critical_control_code_corruption(r"\n[1]!", r"\N[1]！").is_none());
+        // Extra \V[1] rejected
+        assert!(check_critical_control_code_corruption(
+            r"\V[1] items",
+            r"\V[1] and \v[1] items"
+        )
+        .is_some());
+        // Extra nested \V[1] rejected
+        assert!(check_critical_control_code_corruption(
+            r"\N[\V[1]]",
+            r"\N[\V[1]] \V[1]"
+        )
+        .is_some());
+        // Extra \name[...] wrapper rejected
+        assert!(check_critical_control_code_corruption(
+            r"\name[Alice] hi",
+            r"\name[Alice] \name[Bob] 你好"
+        )
+        .is_some());
+        // Extra {0} and [player] rejected when present in original
+        assert!(check_critical_control_code_corruption(
+            "Hello {0}",
+            "{0} 你好 {0}"
+        )
+        .is_some());
+        assert!(check_critical_control_code_corruption(
+            "Hello [player]",
+            "[player] 你好 [player]"
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn audit24_non_renpy_ui_label_next_to_variable_survives_dictionary_cleanup() {
+        use crate::translation::{
+            prune_polluted_single_char_entries, TranslationEntry, TranslationProject,
+            TranslationStatus,
+        };
+        let original = "[Quest] Welcome, [player]";
+        let translated = "[任务] 欢迎，[player]";
+        let mut proj = TranslationProject::new("audit24", "Mixed");
+        proj.entries.push(TranslationEntry {
+            original: original.into(),
+            translated: translated.into(),
+            context: "drawText".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        let changes = prune_polluted_single_char_entries(&mut proj);
+        let current = proj.entries.first().map(|e| e.translated.as_str());
+        assert_eq!(
+            current,
+            Some(translated),
+            "cleanup changed {changes} entries, markup check={:?}",
+            check_renpy_markup_safety(original, translated, false),
+        );
+        assert!(check_renpy_markup_safety(original, translated, true).is_some());
+
+        // Non-Ren'Py `{任务} {0}` survives cleanup symmetrically
+        let brace_orig = "Notice {0}";
+        let brace_tr = "{任务} {0} 通知";
+        assert!(check_renpy_markup_safety(brace_orig, brace_tr, false).is_none());
+        assert!(check_renpy_markup_safety(brace_orig, brace_tr, true).is_some());
+        assert!(try_repair_renpy_markup_for_mode(original, translated, false).is_none());
     }
 }

@@ -242,7 +242,7 @@ pub fn heal_corrupted_renpy_markup_entries(project: &mut TranslationProject) -> 
         if crate::ai_client::check_renpy_markup_safety(&e.original, &e.translated, strict).is_some()
         {
             if let Some(repaired) =
-                crate::ai_client::try_repair_renpy_markup(&e.original, &e.translated)
+                crate::ai_client::try_repair_renpy_markup_for_mode(&e.original, &e.translated, strict)
             {
                 e.translated = repaired;
                 e.warning = crate::ai_client::check_control_token_mismatch(
