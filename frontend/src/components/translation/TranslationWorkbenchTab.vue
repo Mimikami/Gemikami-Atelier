@@ -83,6 +83,7 @@ const showGlossaryPanel = ref(false);
 const termRows = ref<{ term: string; target: string }[]>([]);
 const glossaryDirtyByProject = ref<Record<string, boolean>>({});
 const glossaryDraftsByProject = ref<Record<string, { term: string; target: string }[]>>({});
+const glossaryVersionByProject = ref<Record<string, number>>({});
 
 // Unsaved per-project row drafts keyed by `${projectId}\0${original}`
 const rowDrafts = ref<Record<string, string>>({});
@@ -107,6 +108,10 @@ function onRowDraftInput(entry: TranslationEntry) {
 
 function markGlossaryDirty() {
   const pid = currentProject.value.id;
+  glossaryVersionByProject.value = {
+    ...glossaryVersionByProject.value,
+    [pid]: (glossaryVersionByProject.value[pid] ?? 0) + 1,
+  };
   glossaryDirtyByProject.value = { ...glossaryDirtyByProject.value, [pid]: true };
   glossaryDraftsByProject.value = {
     ...glossaryDraftsByProject.value,
@@ -244,7 +249,7 @@ watch(transCapableSessions, (list) => {
 
 const batchStatus = computed(() => store.batchProgressMap[currentProject.value.id] ?? null);
 
-async function loadEntries(silent = false) {
+async function loadEntries(silent = false, clampedRetry = false) {
   if (!silent) loading.value = true;
   errorMsg.value = null;
   const seq = ++loadSeq;
@@ -261,6 +266,20 @@ async function loadEntries(silent = false) {
     );
     if (seq !== loadSeq || reqPid !== currentProject.value.id) {
       return;
+    }
+    if (
+      !clampedRetry &&
+      offset.value > 0 &&
+      res.entries.length === 0 &&
+      offset.value >= res.totalMatched
+    ) {
+      const nextOffset =
+        res.totalMatched === 0 ? 0 : Math.floor((res.totalMatched - 1) / limit) * limit;
+      if (nextOffset !== offset.value) {
+        offset.value = nextOffset;
+        await loadEntries(silent, true);
+        return;
+      }
     }
     const mergedEntries = res.entries.map((entry) => {
       const key = draftKey(reqPid, entry.original);
@@ -608,16 +627,21 @@ async function toggleLockRow(entry: TranslationEntry) {
   const targetPid = loadedProjectId.value;
   if (!targetPid || targetPid !== currentProject.value.id) return;
   const nextLocked = !entry.locked;
-  const saved = await upsertTranslationEntry(
-    targetPid,
-    currentProject.value.title,
-    entry.original,
-    entry.translated,
-    entry.context,
-    nextLocked,
-    entry.status
-  );
-  entry.locked = saved.locked;
+  errorMsg.value = null;
+  try {
+    const saved = await upsertTranslationEntry(
+      targetPid,
+      currentProject.value.title,
+      entry.original,
+      entry.translated,
+      entry.context,
+      nextLocked,
+      entry.status
+    );
+    entry.locked = saved.locked;
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  }
 }
 
 async function translateOneRow(entry: TranslationEntry) {
@@ -645,23 +669,42 @@ async function translateOneRow(entry: TranslationEntry) {
 async function deleteRow(entry: TranslationEntry) {
   const targetPid = loadedProjectId.value;
   if (!targetPid || targetPid !== currentProject.value.id) return;
-  await deleteTranslationEntries(targetPid, currentProject.value.title, [entry.original]);
-  await loadEntries();
+  errorMsg.value = null;
+  try {
+    await deleteTranslationEntries(targetPid, currentProject.value.title, [entry.original]);
+    await loadEntries();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  }
 }
 
 async function handleSaveGlossaryTerms() {
   const pid = currentProject.value.id;
+  const saveVersion = glossaryVersionByProject.value[pid] ?? 0;
   const map: Record<string, string> = {};
   for (const r of termRows.value) {
     if (r.term.trim() && r.target.trim()) map[r.term.trim()] = r.target.trim();
   }
-  await saveTermGlossary(pid, currentProject.value.title, map);
-  const nextDirty = { ...glossaryDirtyByProject.value };
-  delete nextDirty[pid];
-  glossaryDirtyByProject.value = nextDirty;
-  const nextDrafts = { ...glossaryDraftsByProject.value };
-  delete nextDrafts[pid];
-  glossaryDraftsByProject.value = nextDrafts;
+  errorMsg.value = null;
+  try {
+    await saveTermGlossary(pid, currentProject.value.title, map);
+  } catch (err) {
+    if (currentProject.value.id === pid) {
+      errorMsg.value = err instanceof Error ? err.message : String(err);
+    }
+    return;
+  }
+  if ((glossaryVersionByProject.value[pid] ?? 0) === saveVersion) {
+    const nextDirty = { ...glossaryDirtyByProject.value };
+    delete nextDirty[pid];
+    glossaryDirtyByProject.value = nextDirty;
+    const nextDrafts = { ...glossaryDraftsByProject.value };
+    delete nextDrafts[pid];
+    glossaryDraftsByProject.value = nextDrafts;
+  }
+  if (currentProject.value.id !== pid) {
+    return;
+  }
   noticeMsg.value = t("translation.termsSaved", { count: Object.keys(map).length });
   await loadEntries();
 }
@@ -1381,7 +1424,7 @@ async function handlePushToRunningGame() {
     </div>
 
     <!-- Pagination -->
-    <div v-if="pageData && pageData.totalMatched > limit" class="flex items-center justify-between text-xs text-slate-400">
+    <div v-if="pageData && (pageData.totalMatched > limit || offset > 0)" class="flex items-center justify-between text-xs text-slate-400">
       <span>
         {{ offset + 1 }} - {{ Math.min(offset + limit, pageData.totalMatched) }} / {{ pageData.totalMatched }}
       </span>
