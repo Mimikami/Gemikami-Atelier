@@ -3277,7 +3277,17 @@ where
             }
             r.output_dir = resolved_out_dir.to_string_lossy().into_owned();
         }
-        if r.ok && !r.inner_paused && !r.cancelled && is_resume_attempt {
+        let transitioned_to_child_pause = r.inner_paused
+            && !r.cancelled
+            && r.layers > 0
+            && r.resume_token.as_deref() != matched_token.as_deref()
+            && !r
+                .pending_password_paths
+                .iter()
+                .any(|p| norm_file_key(Path::new(p)) == pending_key);
+        let release_parent_pending = is_resume_attempt
+            && ((r.ok && !r.inner_paused && !r.cancelled) || transitioned_to_child_pause);
+        if release_parent_pending {
             if let Some(store) = external_sessions.as_deref_mut() {
                 store.mark_pending_completed(
                     matched_token.as_deref(),

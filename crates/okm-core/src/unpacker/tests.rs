@@ -2866,3 +2866,74 @@ fn recheck24_paused_branch_stays_protected_while_sibling_branch_recurses() {
     assert!(resumed.ok);
     assert_eq!(fs::read(dir.join("locked.txt")).unwrap(), b"secret");
 }
+
+#[test]
+fn recheck24_success_after_deeper_pause_releases_old_session() {
+    let temp = TempDir::new("resume_deeper_cleanup");
+    let dir = temp.path();
+    let root = dir.join("game.zip");
+    let leaf = build_test_zip(&[("done.txt", b"done")], Some("second"), false);
+    let middle = build_test_zip(&[("leaf.zip", &leaf)], Some("first"), false);
+    fs::write(&root, build_test_zip(&[("middle.zip", &middle)], None, false)).unwrap();
+    let mut sessions = super::pipeline::ResumeSessionStore::default();
+    let first = recheck24_run(&mut sessions, &default_req(&root, Some(dir))).remove(0);
+    let second = recheck24_run(&mut sessions, &recheck24_resume(&first, "first")).remove(0);
+    let last = recheck24_run(&mut sessions, &recheck24_resume(&second, "second")).remove(0);
+    assert!(last.ok);
+    assert_eq!(fs::read(dir.join("done.txt")).unwrap(), b"done");
+    let active = sessions.active_pending_paths_excluding(&std::collections::HashSet::new());
+    assert!(active.is_empty(), "finished card still protects {active:?}");
+}
+
+#[test]
+fn recheck24_deeper_pause_releases_parent_while_keeping_unfinished_sibling() {
+    let temp = TempDir::new("resume_deeper_sibling");
+    let dir = temp.path();
+    let root = dir.join("game.zip");
+    let leaf = build_test_zip(&[("done.txt", b"done")], Some("second"), false);
+    let middle = build_test_zip(&[("leaf.zip", &leaf)], Some("first"), false);
+    let sibling = build_test_zip(&[("sib.txt", b"sib")], Some("third"), false);
+    fs::write(
+        &root,
+        build_test_zip(&[("middle.zip", &middle), ("sibling.zip", &sibling)], None, false),
+    )
+    .unwrap();
+    let mut sessions = super::pipeline::ResumeSessionStore::default();
+    let first = recheck24_run(&mut sessions, &default_req(&root, Some(dir))).remove(0);
+    assert!(first.inner_paused);
+    let middle_path = dir.join("middle.zip");
+    let leaf_path = dir.join("leaf.zip");
+    let sibling_path = dir.join("sibling.zip");
+
+    let mut resume_middle = default_req(&middle_path, dir.into());
+    resume_middle.manual_password = "first".into();
+    resume_middle.reuse_exact_out_dir = true;
+    resume_middle.delete_source_on_success = true;
+    resume_middle.resume_token = first.resume_token.clone();
+    let mid_res = recheck24_run(&mut sessions, &resume_middle).remove(0);
+    assert!(mid_res.inner_paused && mid_res.resume_token != first.resume_token);
+
+    let active_mid = sessions.active_pending_paths_excluding(&std::collections::HashSet::new());
+    assert!(!active_mid.contains(&super::pipeline::norm_file_key(&middle_path)));
+    assert!(active_mid.contains(&super::pipeline::norm_file_key(&leaf_path)));
+    assert!(active_mid.contains(&super::pipeline::norm_file_key(&sibling_path)));
+
+    let leaf_res = recheck24_run(&mut sessions, &recheck24_resume(&mid_res, "second")).remove(0);
+    assert!(leaf_res.ok);
+    let active_after_leaf =
+        sessions.active_pending_paths_excluding(&std::collections::HashSet::new());
+    assert!(!active_after_leaf.contains(&super::pipeline::norm_file_key(&leaf_path)));
+    assert!(active_after_leaf.contains(&super::pipeline::norm_file_key(&sibling_path)));
+
+    let mut resume_sibling = default_req(&sibling_path, dir.into());
+    resume_sibling.manual_password = "third".into();
+    resume_sibling.reuse_exact_out_dir = true;
+    resume_sibling.delete_source_on_success = true;
+    resume_sibling.resume_token = first.resume_token.clone();
+    let sib_res = recheck24_run(&mut sessions, &resume_sibling).remove(0);
+    assert!(sib_res.ok);
+    assert_eq!(fs::read(dir.join("done.txt")).unwrap(), b"done");
+    assert_eq!(fs::read(dir.join("sib.txt")).unwrap(), b"sib");
+    let active_done = sessions.active_pending_paths_excluding(&std::collections::HashSet::new());
+    assert!(active_done.is_empty(), "leftover active pending: {active_done:?}");
+}
