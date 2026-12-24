@@ -39,6 +39,7 @@ pub struct VolumeSet {
     pub entries: Vec<(u32, PathBuf)>,
     pub missing_indices: Vec<u32>,
     pub missing_message: Option<String>,
+    pub has_external_siblings: bool,
 }
 
 /// RAII wrapper keeping zero-copy hard-linked canonical volumes alive until extraction finishes.
@@ -132,19 +133,26 @@ pub fn parse_volume_name(path: &Path) -> Option<ParsedVolumeName> {
 }
 
 /// Checks if a `.rar` or `.zip` file is actually the head volume of an old-style `.r00`/`.z01` set.
-fn detect_old_head_family(path: &Path) -> Option<(VolumeFamily, String)> {
+fn detect_old_head_family(path: &Path, allowed_keys: Option<&HashSet<String>>) -> Option<(VolumeFamily, String)> {
     let name = path.file_name()?.to_str()?;
     let lower = name.to_ascii_lowercase();
     let dir = path.parent()?;
+    let sibling_allowed = |cand: &Path| -> bool {
+        cand.is_file() && allowed_keys.is_none_or(|allowed| allowed.contains(&norm_path_key(cand)))
+    };
     if let Some(stem_lower) = lower.strip_suffix(".rar") {
         let stem = &name[..stem_lower.len()];
-        if dir.join(format!("{stem}.r00")).is_file() || dir.join(format!("{stem}.R00")).is_file() {
+        if sibling_allowed(&dir.join(format!("{stem}.r00")))
+            || sibling_allowed(&dir.join(format!("{stem}.R00")))
+        {
             return Some((VolumeFamily::RarOld, stem.to_string()));
         }
     }
     if let Some(stem_lower) = lower.strip_suffix(".zip") {
         let stem = &name[..stem_lower.len()];
-        if dir.join(format!("{stem}.z01")).is_file() || dir.join(format!("{stem}.Z01")).is_file() {
+        if sibling_allowed(&dir.join(format!("{stem}.z01")))
+            || sibling_allowed(&dir.join(format!("{stem}.Z01")))
+        {
             return Some((VolumeFamily::ZipOld, stem.to_string()));
         }
     }
@@ -165,9 +173,16 @@ pub fn volume_stem(path: &Path) -> Option<String> {
 }
 
 pub fn discover_volumes(path: &Path) -> Option<VolumeSet> {
+    discover_volumes_in_set(path, None)
+}
+
+pub fn discover_volumes_in_set(
+    path: &Path,
+    allowed_keys: Option<&HashSet<String>>,
+) -> Option<VolumeSet> {
     let (family, stem, first_index) = if let Some(p) = parse_volume_name(path) {
         (p.family, p.stem, p.first_index)
-    } else if let Some((fam, st)) = detect_old_head_family(path) {
+    } else if let Some((fam, st)) = detect_old_head_family(path, allowed_keys) {
         (fam, st, 0)
     } else {
         return None;
@@ -175,31 +190,42 @@ pub fn discover_volumes(path: &Path) -> Option<VolumeSet> {
     let dir = path.parent()?;
     let stem_lower = stem.to_ascii_lowercase();
     let mut found: BTreeMap<u32, PathBuf> = BTreeMap::new();
+    let mut has_external_siblings = false;
 
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let p = entry.path();
         if !p.is_file() {
             continue;
         }
-        if let Some(info) = parse_volume_name(&p) {
+        let matched_idx = if let Some(info) = parse_volume_name(&p) {
             if info.family == family && info.stem.to_ascii_lowercase() == stem_lower {
-                found.insert(info.index, p);
+                Some(info.index)
+            } else {
+                None
+            }
+        } else if family == VolumeFamily::RarOld {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .filter(|n| n.eq_ignore_ascii_case(&format!("{stem}.rar")))
+                .map(|_| 0)
+        } else if family == VolumeFamily::ZipOld {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .filter(|n| n.eq_ignore_ascii_case(&format!("{stem}.zip")))
+                .map(|_| 0)
+        } else {
+            None
+        };
+        let Some(idx) = matched_idx else {
+            continue;
+        };
+        if let Some(allowed) = allowed_keys {
+            if !allowed.contains(&norm_path_key(&p)) {
+                has_external_siblings = true;
                 continue;
             }
         }
-        if family == VolumeFamily::RarOld {
-            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                if n.eq_ignore_ascii_case(&format!("{stem}.rar")) {
-                    found.insert(0, p);
-                }
-            }
-        } else if family == VolumeFamily::ZipOld {
-            if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
-                if n.eq_ignore_ascii_case(&format!("{stem}.zip")) {
-                    found.insert(0, p);
-                }
-            }
-        }
+        found.insert(idx, p);
     }
 
     if found.is_empty() {
@@ -217,18 +243,22 @@ pub fn discover_volumes(path: &Path) -> Option<VolumeSet> {
         }
     }
 
-    let missing_message = if missing.is_empty() {
-        None
-    } else if family == VolumeFamily::RarOld && !idx_set.contains(&0) {
-        Some("分卷包不完整：缺少首卷 (.rar/.exe)".to_string())
-    } else if family == VolumeFamily::ZipOld && !idx_set.contains(&0) {
-        Some("分卷包不完整：缺少主卷 (.zip)".to_string())
+    let missing_message = if !missing.is_empty() {
+        if family == VolumeFamily::RarOld && !idx_set.contains(&0) {
+            Some("分卷包不完整：缺少首卷 (.rar/.exe)".to_string())
+        } else if family == VolumeFamily::ZipOld && !idx_set.contains(&0) {
+            Some("分卷包不完整：缺少主卷 (.zip)".to_string())
+        } else {
+            let nums: Vec<String> = missing.iter().map(|n| n.to_string()).collect();
+            Some(format!(
+                "分卷包不完整：缺少第 {} 分卷，请确认全部网盘分卷已下载",
+                nums.join("、")
+            ))
+        }
+    } else if has_external_siblings {
+        Some("检测到目录中存在未由当前层产出的同名分卷，已跳过自动组卷".to_string())
     } else {
-        let nums: Vec<String> = missing.iter().map(|n| n.to_string()).collect();
-        Some(format!(
-            "分卷包不完整：缺少第 {} 分卷，请确认全部网盘分卷已下载",
-            nums.join("、")
-        ))
+        None
     };
 
     Some(VolumeSet {
@@ -238,6 +268,7 @@ pub fn discover_volumes(path: &Path) -> Option<VolumeSet> {
         entries,
         missing_indices: missing,
         missing_message,
+        has_external_siblings,
     })
 }
 
@@ -255,7 +286,7 @@ impl VolumeSet {
                 .iter()
                 .map(|(_, p)| p.to_string_lossy().into_owned())
                 .collect(),
-            is_complete: self.missing_indices.is_empty(),
+            is_complete: self.missing_indices.is_empty() && !self.has_external_siblings,
         }
     }
 }
@@ -527,6 +558,7 @@ pub fn probe_renamed_encrypted_volumes(
         entries,
         missing_indices: Vec::new(),
         missing_message: None,
+        has_external_siblings: false,
     };
     let assembled = assemble_volumes_zero_copy(&vset).ok()?;
     Some((assembled, pw))

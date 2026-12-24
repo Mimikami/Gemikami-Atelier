@@ -6,7 +6,8 @@ use crate::unpacker::dictionary::UnpackSettings;
 use crate::unpacker::engines::{
     list_archive_7z_summary, EngineInfo, EngineKind, MAX_TECH_LIST_ENTRIES,
 };
-use crate::unpacker::volumes::{discover_volumes, VolumeInfo};
+use crate::unpacker::volumes::{discover_volumes_in_set, VolumeInfo};
+use std::collections::HashSet;
 use crate::unpacker::zip_fast::{find_zip_eocd, parse_zip_entries};
 use crate::CoreError;
 use serde::{Deserialize, Serialize};
@@ -282,6 +283,15 @@ pub fn analyze_file(
     settings: &UnpackSettings,
     engines: &[EngineInfo],
 ) -> Result<AnalysisReport, CoreError> {
+    analyze_file_with_allowed_volumes(path, settings, engines, None)
+}
+
+pub fn analyze_file_with_allowed_volumes(
+    path: &Path,
+    settings: &UnpackSettings,
+    engines: &[EngineInfo],
+    allowed_volume_keys: Option<&HashSet<String>>,
+) -> Result<AnalysisReport, CoreError> {
     let meta = std::fs::metadata(path)?;
     let size = meta.len();
     let file_name = path
@@ -340,7 +350,7 @@ pub fn analyze_file(
     }
 
     // 2. Split volume discovery
-    if let Some(vset) = discover_volumes(path) {
+    if let Some(vset) = discover_volumes_in_set(path, allowed_volume_keys) {
         let info = vset.to_info();
         report.volume_info = Some(info.clone());
         report.preps.push(PrepStep::SplitAssemble);

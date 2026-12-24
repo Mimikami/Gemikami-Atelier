@@ -4,7 +4,9 @@ use crate::unpacker::carve::{
     apate_restore, carve_tail, detect_mkv_attachments, detect_xor_obfuscation, find_apate_payload,
     find_appended_payload, find_pe_overlay_payload, logical_end,
 };
-use crate::unpacker::detect::{analyze_file, sniff_container_head, AnalysisReport, PrepStep};
+use crate::unpacker::detect::{
+    analyze_file_with_allowed_volumes, sniff_container_head, AnalysisReport, PrepStep,
+};
 use crate::unpacker::dictionary::{
     ConflictPolicy, FolderNamingMode, UnpackPasswordStore, UnpackSettings,
 };
@@ -15,8 +17,8 @@ use crate::unpacker::engines::{
     EngineProbeResult,
 };
 use crate::unpacker::volumes::{
-    aggregate_input_paths, assemble_volumes_zero_copy, discover_volumes, parse_volume_name,
-    probe_renamed_encrypted_volumes, volume_stem, VolumeFamily,
+    aggregate_input_paths, assemble_volumes_zero_copy, discover_volumes_in_set,
+    parse_volume_name, probe_renamed_encrypted_volumes, volume_stem, VolumeFamily,
 };
 use crate::unpacker::zip_fast::{
     extract_zip_builtin, is_unsafe_archive_path, probe_zip_password_parallel, ZipProbeResult,
@@ -918,6 +920,7 @@ fn find_inner_archives_in_files(
 ) -> Vec<PathBuf> {
     let exclude_canon = fs::canonicalize(exclude).ok();
     let small_batch = candidates.len() <= 10;
+    let allowed_volume_keys: HashSet<String> = candidates.iter().map(|p| norm_file_key(p)).collect();
     let mut found = Vec::new();
     let mut seen_vol_sets = HashSet::new();
 
@@ -971,7 +974,7 @@ fn find_inner_archives_in_files(
         ) {
             continue;
         }
-        if let Some(vset) = discover_volumes(p) {
+        if let Some(vset) = discover_volumes_in_set(p, Some(&allowed_volume_keys)) {
             if vset
                 .entries
                 .iter()
@@ -984,7 +987,10 @@ fn find_inner_archives_in_files(
                 .map(|d| d.to_string_lossy().to_ascii_lowercase())
                 .unwrap_or_default();
             let key = format!("{dir_key}|{:?}|{}", vset.family, vset.stem.to_ascii_lowercase());
-            if vset.missing_indices.is_empty() && seen_vol_sets.insert(key) {
+            if vset.missing_indices.is_empty()
+                && !vset.has_external_siblings
+                && seen_vol_sets.insert(key)
+            {
                 if let Some((_, first)) = vset.entries.first() {
                     found.push(first.clone());
                 }
@@ -1095,7 +1101,14 @@ pub(super) fn norm_file_key(path: &Path) -> String {
 }
 
 fn collect_input_paths_with_volumes(path: &Path) -> Vec<PathBuf> {
-    if let Some(vset) = discover_volumes(path) {
+    collect_input_paths_with_allowed_volumes(path, None)
+}
+
+fn collect_input_paths_with_allowed_volumes(
+    path: &Path,
+    allowed_volume_keys: Option<&HashSet<String>>,
+) -> Vec<PathBuf> {
+    if let Some(vset) = discover_volumes_in_set(path, allowed_volume_keys) {
         let mut out: Vec<PathBuf> = vset.entries.into_iter().map(|(_, p)| p).collect();
         let key = norm_file_key(path);
         if !out.iter().any(|p| norm_file_key(p) == key) {
@@ -1252,6 +1265,7 @@ fn extract_one_layer<F>(
     conflict: ConflictPolicy,
     protected_paths: &HashSet<String>,
     protect_existing_on_overwrite: bool,
+    allowed_volume_keys: Option<&HashSet<String>>,
     depth: usize,
     item_index: usize,
     item_total: usize,
@@ -1289,7 +1303,8 @@ where
         return out;
     }
 
-    let analysis: AnalysisReport = match analyze_file(src, settings, engines) {
+    let analysis: AnalysisReport =
+        match analyze_file_with_allowed_volumes(src, settings, engines, allowed_volume_keys) {
         Ok(a) => a,
         Err(e) => {
             if cancel.load(Ordering::Relaxed) {
@@ -1345,7 +1360,13 @@ where
             mark_layer_cancelled(&mut out);
             return out;
         }
-        if let Some(vset) = discover_volumes(src) {
+        if let Some(vset) = discover_volumes_in_set(src, allowed_volume_keys) {
+            if !vset.missing_indices.is_empty() || vset.has_external_siblings {
+                out.message = vset
+                    .missing_message
+                    .unwrap_or_else(|| "分卷包不完整或包含未选中的外部分卷".into());
+                return out;
+            }
             for (_, vp) in &vset.entries {
                 effective_protected.insert(norm_file_key(vp));
                 out.consumed_volumes.push(vp.clone());
@@ -2250,6 +2271,7 @@ where
         root_protected_keys.insert(norm_file_key(p));
     }
     let mut current = vec![src.to_path_buf()];
+    let mut current_allowed_volumes: Option<HashSet<String>> = None;
     let mut layer_dict: Vec<String> = dict_passwords.to_vec();
     let mut seen_fingerprints: HashSet<(u64, String)> = HashSet::new();
     let mut committed_final: HashMap<String, PathBuf> = HashMap::new();
@@ -2271,7 +2293,10 @@ where
         let mut layer_protected_keys: HashSet<String> = root_protected_keys.clone();
         let mut layer_input_fps: HashMap<String, (u64, String)> = HashMap::new();
         for item in &current {
-            for p in collect_input_paths_with_volumes(item) {
+            for p in collect_input_paths_with_allowed_volumes(
+                item,
+                current_allowed_volumes.as_ref(),
+            ) {
                 let k = norm_file_key(&p);
                 layer_protected_keys.insert(k.clone());
                 if let Some(fp) = file_fingerprint(&p) {
@@ -2296,6 +2321,7 @@ where
                 req.conflict,
                 &layer_protected_keys,
                 protect_existing_on_overwrite,
+                current_allowed_volumes.as_ref(),
                 depth,
                 item_index,
                 item_total,
@@ -2477,6 +2503,7 @@ where
                 seen_fingerprints.insert(fp);
             }
         }
+        current_allowed_volumes = Some(layer_committed_keys);
         current = next_round;
     }
 

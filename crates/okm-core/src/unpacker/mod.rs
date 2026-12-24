@@ -11,7 +11,10 @@ pub mod zip_fast;
 #[cfg(test)]
 mod tests;
 
-pub use detect::{analyze_file, AnalysisReport, ArchiveEntryPreview, PrepStep, XrayZone};
+pub use detect::{
+    analyze_file, analyze_file_with_allowed_volumes, AnalysisReport, ArchiveEntryPreview,
+    PrepStep, XrayZone,
+};
 pub use dictionary::{
     default_unpack_history_path, default_unpack_passwords_path,
     default_unpack_resume_sessions_path, default_unpack_settings_path, ConflictPolicy,
@@ -24,4 +27,6 @@ pub use pipeline::{
     extract_universal, scan_games_in_dir, BatchExtractResult, DetectedGameCandidate,
     ExtractRequest, ResumeSession, ResumeSessionStore, SingleExtractResult, UnpackProgressEvent,
 };
-pub use volumes::{aggregate_input_paths, discover_volumes, VolumeFamily, VolumeInfo};
+pub use volumes::{
+    aggregate_input_paths, discover_volumes, discover_volumes_in_set, VolumeFamily, VolumeInfo,
+};

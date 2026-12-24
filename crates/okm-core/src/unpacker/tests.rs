@@ -984,6 +984,7 @@ fn audit_renamed_volumes_default_output_survives_assembled_drop() {
         entries: vec![(1, part1.clone()), (2, part2.clone())],
         missing_indices: Vec::new(),
         missing_message: None,
+        has_external_siblings: false,
     };
     let assembled = assemble_volumes_zero_copy(&vset).unwrap();
     let req = default_req(&part1, None);
@@ -2018,4 +2019,59 @@ fn audit24_resume_token_chains_multi_layer_and_orphaned_overwrite_preserves_exis
     assert_eq!(orphan_res.succeeded, 1);
     assert_eq!(fs::read(&existing).unwrap(), orig_bytes, "orphaned resume must not overwrite existing file");
     assert_eq!(fs::read(dir2.join("mystery_blob_2")).unwrap(), b"replacement");
+}
+
+#[cfg(windows)]
+#[test]
+fn audit24_recursive_cleanup_never_consumes_an_unselected_volume_head() {
+    use super::engines::EngineKind;
+    let td = TempDir::new("old_head");
+    let dir = td.path();
+    let src = dir.join("bundle.zip");
+    let out = dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let head = out.join("chapter.zip");
+    let original = build_test_zip(&[("old.txt", b"old content")], None, false);
+    fs::write(&head, &original).unwrap();
+    fs::write(&src, build_test_zip(&[("chapter.z01", b"new part")], None, false)).unwrap();
+    let settings = UnpackSettings::default();
+    let engines: Vec<_> = resolve_engines(&settings).into_iter()
+        .filter(|e| matches!(e.kind, EngineKind::Bsdtar | EngineKind::BuiltinZip))
+        .collect();
+    assert!(engines.iter().any(|e| e.available && e.kind == EngineKind::Bsdtar),
+            "requires Windows bsdtar");
+    let mut req = default_req(&src, Some(&out));
+    req.conflict = ConflictPolicy::Skip;
+    let result = extract_universal(
+        &src, &req, &settings, &engines, &[], 1, 1, "audit24", &AtomicBool::new(false), |_| {},
+    );
+    assert!(result.ok, "{}", result.message);
+    assert!(
+        fs::read(&head).ok().as_ref() == Some(&original) && !out.join("old.txt").exists(),
+        "pre-existing archive joined recursion: exists={}, extracted={}, layers={}",
+        head.exists(), out.join("old.txt").exists(), result.layers,
+    );
+}
+
+#[test]
+fn audit24_reverse_recursive_zip_ignores_preexisting_z01() {
+    let td = TempDir::new("reverse_z01");
+    let dir = td.path();
+    let src = dir.join("bundle.zip");
+    let out = dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let old_part = out.join("chapter.z01");
+    let old_bytes = b"pre-existing-split-part";
+    fs::write(&old_part, old_bytes).unwrap();
+    let inner_zip = build_test_zip(&[("fresh.txt", b"fresh payload")], None, false);
+    fs::write(&src, build_test_zip(&[("chapter.zip", &inner_zip)], None, false)).unwrap();
+    let mut req = default_req(&src, Some(&out));
+    req.conflict = ConflictPolicy::Skip;
+    let result = extract_universal(
+        &src, &req, &UnpackSettings::default(), &audit_zip_engines(), &[],
+        1, 1, "audit24_rev", &AtomicBool::new(false), |_| {},
+    );
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(fs::read(&old_part).unwrap(), old_bytes, "pre-existing .z01 must remain untouched");
+    assert_eq!(fs::read(out.join("fresh.txt")).unwrap(), b"fresh payload");
 }
