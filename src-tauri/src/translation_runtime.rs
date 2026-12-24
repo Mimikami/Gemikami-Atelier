@@ -3311,6 +3311,7 @@ impl RealtimeTranslationQueues {
             || self.pending_ui.iter().any(|it| it.original == original)
     }
 
+    #[cfg(test)]
     fn has_in_any_pending(&self, original: &str) -> bool {
         self.has_in_live(original)
             || self.pending_lookahead_near.iter().any(|it| it.original == original)
@@ -4148,7 +4149,7 @@ fn apply_realtime_batch_guarded_with_revs_in(
     Ok((added + updated, delta, total))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_realtime_batch_and_bump_revisions_in(
     runtime: &TranslationRuntime,
     base_dir: &std::path::Path,
@@ -4177,7 +4178,8 @@ fn apply_realtime_batch_and_bump_revisions_in(
     Ok((added, updated, delta, total))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_realtime_batch_items_guarded_in(
     base_dir: &std::path::Path,
     project_id: &str,
@@ -4202,7 +4204,7 @@ fn apply_realtime_batch_items_guarded_in(
     Ok((added, updated, delta, total))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_realtime_batch_items_guarded_with_persisted_in(
     base_dir: &std::path::Path,
     project_id: &str,
