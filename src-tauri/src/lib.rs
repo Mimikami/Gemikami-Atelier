@@ -1771,6 +1771,7 @@ async fn extract_game_text(
     }
     let added = okm_core::translation::merge_extracted_items(&mut proj, &all_items);
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    state.translation.invalidate_healed_cache(&project_id);
     let mutated = collect_mutated_entry_originals(&before_entries, &proj.entries);
     if !mutated.is_empty() {
         state
@@ -1859,6 +1860,7 @@ async fn upsert_translation_entry(
     };
     proj.updated_at = now;
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    state.translation.invalidate_healed_cache(&project_id);
     state
         .translation
         .unmark_deleted_originals(&project_id, [updated.original.as_str()]);
@@ -1889,6 +1891,7 @@ async fn delete_translation_entries(
     if removed > 0 {
         proj.updated_at = okm_core::translation::now_unix_secs();
         okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+        state.translation.invalidate_healed_cache(&project_id);
         state
             .translation
             .mark_deleted_originals(&project_id, del_set.iter().map(String::as_str));
@@ -2007,6 +2010,7 @@ async fn import_translation_file(
     .map_err(|e| e.to_string())?;
     let pruned = okm_core::translation::prune_polluted_single_char_entries(&mut proj);
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    state.translation.invalidate_healed_cache(&project_id);
     let mutated = collect_mutated_entry_originals(&before_entries, &proj.entries);
     if !mutated.is_empty() {
         state
@@ -2053,6 +2057,7 @@ async fn import_translation_raw(
     .map_err(|e| e.to_string())?;
     let pruned = okm_core::translation::prune_polluted_single_char_entries(&mut proj);
     okm_core::translation::save_project_atomic(&proj).map_err(|e| e.to_string())?;
+    state.translation.invalidate_healed_cache(&project_id);
     let mutated = collect_mutated_entry_originals(&before_entries, &proj.entries);
     if !mutated.is_empty() {
         state

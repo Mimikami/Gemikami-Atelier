@@ -3345,8 +3345,10 @@ impl RealtimeTranslationQueues {
                 continue;
             }
             if let Some(&existing_tr) = translated_map.get(orig.as_str()) {
+                self.pending_requeue_after_inflight.remove(orig);
                 instant_hits.insert(orig.clone(), Value::String(existing_tr.to_string()));
             } else if locked_set.contains(orig.as_str()) {
+                self.pending_requeue_after_inflight.remove(orig);
                 continue;
             } else if okm_core::ai_client::is_standalone_speaker_context(ctx)
                 && proj
@@ -3354,6 +3356,7 @@ impl RealtimeTranslationQueues {
                     .get(orig)
                     .is_some_and(|g| !g.trim().is_empty())
             {
+                self.pending_requeue_after_inflight.remove(orig);
                 if let Some(gloss_tr) = proj.term_glossary.get(orig) {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
@@ -3365,10 +3368,13 @@ impl RealtimeTranslationQueues {
                     if mode == RealtimeMode::LocalPlusAi && !ai_paused {
                         self.pending_requeue_after_inflight
                             .insert(orig.clone(), (ctx.clone(), cur_key.0, cur_key.1));
+                    } else {
+                        self.pending_requeue_after_inflight.remove(orig);
                     }
                 } else {
                     // Live gameplay caught up to the same revision currently in-flight.
                     // Record it so that when the batch returns, setEntries refreshes live UI.
+                    self.pending_requeue_after_inflight.remove(orig);
                     self.live_waiting_inflight.insert(orig.clone());
                 }
                 continue;
@@ -7451,6 +7457,41 @@ mod tests {
         // Session clear discards pending requeues
         q.clear_all();
         assert!(q.pop_next_batch(true, true, 5, 5).is_none());
+
+        // Locking, translating, or pausing AI before stale inflight finishes suppresses pending requeue
+        for suppress_kind in ["locked", "translated", "ai_paused"] {
+            let mut p_sup = TranslationProject::new("audit24_sup", "Suppress");
+            merge_extracted_items(&mut p_sup, &live);
+            q.enqueue_lookahead_items(
+                &p_sup,
+                &[(key.into(), "message".into(), 1)],
+                true,
+                RealtimeMode::LocalPlusAi,
+                false,
+                0,
+                &HashSet::new(),
+                |_| 0,
+            );
+            let (_, r_sup) = q.pop_next_batch(false, true, 5, 5).unwrap();
+            let (old_sup, _) = q.validate_for_dispatch(r_sup, 0, &HashSet::new(), |_| 0);
+            // Recapture at rev=1 schedules a pending requeue
+            q.enqueue_live_captured(&p_sup, &live, RealtimeMode::LocalPlusAi, false, 0, |_| 1);
+            // Before stale inflight returns, entry becomes locked / translated / AI paused
+            let paused = suppress_kind == "ai_paused";
+            if suppress_kind == "locked" {
+                p_sup.entries[0].locked = true;
+            } else if suppress_kind == "translated" {
+                p_sup.entries[0].translated = "已有译文".into();
+                p_sup.entries[0].status = TranslationStatus::Reviewed;
+            }
+            q.enqueue_live_captured(&p_sup, &live, RealtimeMode::LocalPlusAi, paused, 0, |_| 1);
+            q.finish_dispatched(&old_sup);
+            assert!(
+                q.pop_next_batch(true, true, 5, 5).is_none(),
+                "pending requeue must be suppressed when {suppress_kind}"
+            );
+            q.clear_all();
+        }
     }
 
     #[test]
