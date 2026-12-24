@@ -2234,4 +2234,90 @@ fn audit24_duplicate_zip_members_rename_skip_and_overwrite_semantics() {
     assert_eq!(fs::read(out3.join("note.txt")).unwrap(), b"second");
     assert_eq!(fs::read(&src3).unwrap(), data3, "source must be preserved on Overwrite duplicate");
     assert!(r3.logs.iter().any(|l| l.contains("重名")), "logs should warn about duplicate: {:?}", r3.logs);
+    assert!(
+        r3.message.contains("重名"),
+        "result message should mention duplicate retention reason: {}",
+        r3.message
+    );
+}
+
+#[test]
+fn audit24_resume_protects_pending_sibling_inner_archive() {
+    use super::pipeline::{extract_batch_readonly_with_sessions, ResumeSessionStore};
+    let td = TempDir::new("resume_sibling_pending");
+    let dir = td.path();
+    let root = dir.join("game.zip");
+    let fake_p2 = build_test_zip(&[("bad.txt", b"bad")], None, false);
+    let p1 = build_test_zip(&[("part2.zip", &fake_p2), ("p1.txt", b"ok1")], Some("pw1"), false);
+    let p2 = build_test_zip(&[("p2.txt", b"ok2")], Some("pw2"), false);
+    let outer = build_test_zip(&[("part1.zip", &p1), ("part2.zip", &p2)], None, false);
+    fs::write(&root, &outer).unwrap();
+
+    let mut store = ResumeSessionStore::default();
+    let start = extract_batch_readonly_with_sessions(
+        &default_req(&root, Some(dir)),
+        &UnpackSettings::default(),
+        &[],
+        Some(&mut store),
+        "sib0",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    let paused = &start.results[0];
+    assert!(paused.inner_paused && paused.pending_password_paths.len() == 2);
+    let tok = paused.resume_token.clone().expect("token");
+    let p1_path = paused
+        .pending_password_paths
+        .iter()
+        .find(|p| p.ends_with("part1.zip"))
+        .cloned()
+        .expect("part1 pending");
+    let p2_path = paused
+        .pending_password_paths
+        .iter()
+        .find(|p| p.ends_with("part2.zip"))
+        .cloned()
+        .expect("part2 pending");
+    let orig_p2_bytes = fs::read(&p2_path).unwrap();
+
+    // Resume ONLY part1.zip while part2.zip is still pending.
+    let mut r1_req = default_req(Path::new(&p1_path), Some(dir));
+    r1_req.manual_password = "pw1".into();
+    r1_req.conflict = ConflictPolicy::Overwrite;
+    r1_req.reuse_exact_out_dir = true;
+    r1_req.delete_source_on_success = true;
+    r1_req.resume_token = Some(tok.clone());
+    let r1 = extract_batch_readonly_with_sessions(
+        &r1_req,
+        &UnpackSettings::default(),
+        &[],
+        Some(&mut store),
+        "sib1",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(r1.succeeded, 1);
+    assert_eq!(fs::read(&p2_path).unwrap(), orig_p2_bytes, "still-pending sibling part2.zip must survive part1 resume");
+    assert_eq!(fs::read(dir.join("p1.txt")).unwrap(), b"ok1");
+
+    // Resume part2.zip afterwards with the same token; session should now complete cleanly.
+    let mut r2_req = default_req(Path::new(&p2_path), Some(dir));
+    r2_req.manual_password = "pw2".into();
+    r2_req.conflict = ConflictPolicy::Overwrite;
+    r2_req.reuse_exact_out_dir = true;
+    r2_req.delete_source_on_success = true;
+    r2_req.resume_token = Some(tok);
+    let r2 = extract_batch_readonly_with_sessions(
+        &r2_req,
+        &UnpackSettings::default(),
+        &[],
+        Some(&mut store),
+        "sib2",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(r2.succeeded, 1);
+    assert_eq!(fs::read(dir.join("p2.txt")).unwrap(), b"ok2");
+    assert!(store.sessions.is_empty(), "session should be removed once all pending paths finish");
+    assert_eq!(fs::read(&root).unwrap(), outer);
 }

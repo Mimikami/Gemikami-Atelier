@@ -129,7 +129,13 @@ impl ResumeSessionStore {
             if let Some(s) = self.sessions.iter().rev().find(|s| {
                 s.token == tok && now.saturating_sub(s.created_at_secs) <= RESUME_SESSION_TTL_SECS
             }) {
-                return Some((s.token.clone(), s.protected_paths.clone()));
+                let mut protected = s.protected_paths.clone();
+                for other_pending in &s.pending_paths {
+                    if other_pending != pending_key {
+                        protected.insert(other_pending.clone());
+                    }
+                }
+                return Some((s.token.clone(), protected));
             }
         }
         self.sessions
@@ -141,7 +147,15 @@ impl ResumeSessionStore {
                     && s.pending_paths.contains(pending_key)
             })
             .max_by_key(|s| s.created_at_secs)
-            .map(|s| (s.token.clone(), s.protected_paths.clone()))
+            .map(|s| {
+                let mut protected = s.protected_paths.clone();
+                for other_pending in &s.pending_paths {
+                    if other_pending != pending_key {
+                        protected.insert(other_pending.clone());
+                    }
+                }
+                (s.token.clone(), protected)
+            })
     }
 
     pub fn mark_pending_completed(
@@ -2027,6 +2041,14 @@ fn summarize_engine_error(output: &str) -> String {
                 &current_kind,
                 Duration::from_secs(10),
             ) {
+                if listing.truncated {
+                    out.logs.push(format!(
+                        "提示：归档条目超过 {} 项，重名成员预检仅扫描前 {} 项（总计 {} 项）",
+                        crate::unpacker::engines::MAX_TECH_LIST_ENTRIES,
+                        listing.entries.len(),
+                        listing.total_entries
+                    ));
+                }
                 let mut seen_paths = HashSet::new();
                 for e in &listing.entries {
                     if e.is_folder {
@@ -2636,10 +2658,11 @@ where
                     }
                 } else {
                     result.logs.push(format!(
-                        "保留内层原包（{}）：跳过冲突 {} 项，拦截 {} 项",
+                        "保留内层原包（{}）：跳过冲突 {} 项，拦截 {} 项，重名成员 {} 项",
                         item.display(),
                         one.skipped_conflicts,
-                        one.blocked_entries
+                        one.blocked_entries,
+                        one.internal_duplicate_names
                     ));
                 }
             }
@@ -2800,10 +2823,11 @@ where
                 }
             } else {
                 result.logs.push(format!(
-                    "已保留原压缩包（{}）：跳过冲突 {} 项，拦截 {} 项",
+                    "已保留原压缩包（{}）：跳过冲突 {} 项，拦截 {} 项，重名成员 {} 项",
                     src.display(),
                     result.skipped_conflicts,
-                    result.blocked_entries
+                    result.blocked_entries,
+                    total_internal_duplicates
                 ));
             }
         }
@@ -2834,7 +2858,7 @@ where
                 result.files,
                 result.elapsed_sec,
                 if req.delete_source_on_success && !can_delete_source {
-                    "（存在跳过冲突或拦截项，已保留原压缩包）"
+                    "（存在跳过冲突、拦截项或重名成员，已保留原压缩包）"
                 } else {
                     ""
                 }
