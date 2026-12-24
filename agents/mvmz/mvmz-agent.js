@@ -175,6 +175,18 @@
     missCount: 0,
     hooksInstalled: false,
     inHook: false,
+    drawTextExDepth: 0,
+    drawTextExTranslatedDepth: 0,
+    customNameCache: {
+      ga: null,
+      dataArr: null,
+      da: null,
+      gen: 0,
+      lastBuiltGen: -1,
+      ts: 0,
+      map: Object.create(null),
+      byId: Object.create(null),
+    },
     lookaheadPreset: "balanced",
     lookaheadDepth: 12,
     lookaheadBranchPeek: 2,
@@ -929,10 +941,196 @@
     return out;
   }
 
+  function registerTranslatedOutput(orig, tr, targetOutputs, targetDict) {
+    if (typeof tr !== "string" || !tr) return;
+    var outs = targetOutputs || transState.outputs;
+    var dict = targetDict || transState.dict;
+    outs[tr] = true;
+    // Also mark inner speaker name and body stripped of \n<...> / \x1bn<...> wrappers
+    // so plugins like Lunatlazur_ActorNameWindow / YEP_MessageCore drawing the extracted
+    // speaker text into Window_ActorName do not backflow Chinese into captured entries.
+    if (tr.indexOf("<") !== -1 && (tr.indexOf("\\") !== -1 || tr.indexOf("\x1b") !== -1)) {
+      var re = /(?:\\|\x1b)[A-Za-z]{1,6}<([^>]+)>/g;
+      var m;
+      var matchedAny = false;
+      while ((m = re.exec(tr)) !== null) {
+        matchedAny = true;
+        var inner = m[1];
+        if (typeof inner === "string") {
+          var innerTrim = inner.replace(/^\s+|\s+$/g, "");
+          if (
+            innerTrim &&
+            innerTrim.charAt(0) !== "\\" &&
+            innerTrim.charAt(0) !== "\x1b" &&
+            !dict[innerTrim] &&
+            (!orig || orig.indexOf(innerTrim) === -1)
+          ) {
+            outs[inner] = true;
+            outs[innerTrim] = true;
+          }
+        }
+      }
+      if (matchedAny) {
+        var body = tr.replace(/(?:\\|\x1b)[A-Za-z]{1,6}<[^>]+>/g, "");
+        var bodyTrim = body.replace(/^\s+|\s+$/g, "");
+        if (bodyTrim && body !== tr && body !== orig && !dict[body] && !dict[bodyTrim]) {
+          outs[body] = true;
+          outs[bodyTrim] = true;
+        }
+      }
+    }
+  }
+
+  function getCustomActorNamesState() {
+    try {
+      var ga = globalScope.$gameActors;
+      var da = globalScope.$dataActors;
+      if (!ga || !Array.isArray(da)) return null;
+      var dataArr = Array.isArray(ga._data) ? ga._data : null;
+      var now = Date.now();
+      var cache = transState.customNameCache;
+      if (
+        cache.ga === ga &&
+        cache.dataArr === dataArr &&
+        cache.da === da &&
+        cache.gen === cache.lastBuiltGen &&
+        now - cache.ts < 500
+      ) {
+        return cache;
+      }
+      var map = Object.create(null);
+      var byId = Object.create(null);
+      function inspectActor(actor) {
+        if (!actor) return;
+        var id = typeof actor._actorId === "number"
+          ? actor._actorId
+          : (typeof actor.actorId === "function" ? Number(actor.actorId()) : 0);
+        if (!id || id < 1) return;
+        var dbActor = da[id];
+        if (!dbActor) return;
+        var liveName = typeof actor._name === "string"
+          ? actor._name
+          : (typeof actor.name === "function" ? actor.name() : "");
+        if (typeof liveName !== "string") return;
+        var liveTrim = liveName.replace(/^\s+|\s+$/g, "");
+        if (!liveTrim) return;
+        var dbName = typeof dbActor.name === "string" ? dbActor.name : "";
+        var dbTrim = dbName.replace(/^\s+|\s+$/g, "");
+        if (dbTrim === "" || liveTrim !== dbTrim) {
+          map[liveName] = true;
+          map[liveTrim] = true;
+          byId[id] = liveName;
+        }
+      }
+      if (dataArr) {
+        for (var ai = 1; ai < dataArr.length; ai++) inspectActor(dataArr[ai]);
+      }
+      if (globalScope.$gameParty && typeof globalScope.$gameParty.members === "function") {
+        try {
+          var mems = globalScope.$gameParty.members();
+          if (Array.isArray(mems)) {
+            for (var mi = 0; mi < mems.length; mi++) inspectActor(mems[mi]);
+          }
+        } catch (_) {}
+      }
+      cache.ga = ga;
+      cache.dataArr = dataArr;
+      cache.da = da;
+      cache.lastBuiltGen = cache.gen;
+      cache.ts = now;
+      cache.map = map;
+      cache.byId = byId;
+      return cache;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function isCustomActorName(raw) {
+    if (typeof raw !== "string" || !raw) return false;
+    var st = getCustomActorNamesState();
+    if (!st) return false;
+    if (st.map[raw]) return true;
+    var trimmed = raw.replace(/^\s+|\s+$/g, "");
+    return Boolean(trimmed && st.map[trimmed]);
+  }
+
+  function isActorCustomizedById(actorId) {
+    try {
+      var id = Number(actorId);
+      if (!id || id < 1) return false;
+      var da = globalScope.$dataActors;
+      if (!Array.isArray(da) || !da[id]) return false;
+      var dbName = typeof da[id].name === "string" ? da[id].name : "";
+      var dbTrim = dbName.replace(/^\s+|\s+$/g, "");
+      if (dbTrim === "") return true;
+      var ga = globalScope.$gameActors;
+      var actor = null;
+      if (ga) {
+        if (Array.isArray(ga._data)) {
+          actor = ga._data[id] || null;
+        } else if (typeof ga.actor === "function") {
+          actor = ga.actor(id);
+        }
+      }
+      if (!actor) return false;
+      var liveName = typeof actor._name === "string"
+        ? actor._name
+        : (typeof actor.name === "function" ? actor.name() : "");
+      if (typeof liveName !== "string") return false;
+      var liveTrim = liveName.replace(/^\s+|\s+$/g, "");
+      return Boolean(liveTrim && liveTrim !== dbTrim);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function hasTranslatableTextOutsideEscapes(raw) {
+    if (typeof raw !== "string" || !raw) return false;
+    var stripped = raw.replace(/(?:\\|\x1b)([A-Za-z_]+)(\[[^\]]*\]|<[^>]*>)/g, function (_m, cmd, arg) {
+      var low = String(cmd || "").toLowerCase();
+      if (arg.charAt(0) === "<" || low === "name" || low === "ruby" || low === "rb" || low === "r") {
+        var inner = arg.slice(1, -1);
+        var innerNoEsc = inner.replace(/(?:\\|\x1b)[A-Za-z_]+\[[^\]]*\]/g, "");
+        if (/[A-Za-z\u0400-\u04FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(innerNoEsc)) {
+          return " " + innerNoEsc + " ";
+        }
+      }
+      return "";
+    });
+    stripped = stripped.replace(/(?:\\|\x1b)[nrgG.!|^<>{}$@\\]/g, "");
+    return /[A-Za-z\u0400-\u04FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/.test(stripped);
+  }
+
+  function lookupDictOnly(raw) {
+    if (!transState.enabled || typeof raw !== "string") return raw;
+    var trimmed = raw.replace(/^\s+|\s+$/g, "");
+    if (!trimmed || /^\d+$/.test(trimmed) || transState.outputs[raw]) return raw;
+    if (isCustomActorName(raw) || isCustomActorName(trimmed)) return raw;
+    if (trimmed.length === 1 && /^[\x21-\x7e]$/.test(trimmed)) return raw;
+    var norm = raw.indexOf("\r") !== -1 ? raw.replace(/\r\n/g, "\n") : raw;
+    if (typeof transState.dict[raw] === "string" && transState.dict[raw] !== "") {
+      return transState.dict[raw];
+    }
+    if (norm !== raw && typeof transState.dict[norm] === "string" && transState.dict[norm] !== "") {
+      return transState.dict[norm];
+    }
+    if (trimmed !== raw && typeof transState.dict[trimmed] === "string" && transState.dict[trimmed] !== "") {
+      var leadMatch = raw.match(/^\s*/);
+      var trailMatch = raw.match(/\s*$/);
+      var out = (leadMatch ? leadMatch[0] : "") + transState.dict[trimmed] + (trailMatch ? trailMatch[0] : "");
+      registerTranslatedOutput(raw, out, transState.outputs, transState.dict);
+      return out;
+    }
+    var tpl = tryNumTemplate(raw);
+    return tpl !== null ? tpl : raw;
+  }
+
   function translateStr(raw, ctx, isDialogue) {
     if (!transState.enabled || typeof raw !== "string") return raw;
     var trimmed = raw.replace(/^\s+|\s+$/g, "");
     if (!trimmed || /^\d+$/.test(trimmed) || transState.outputs[raw]) return raw;
+    if (isCustomActorName(raw) || isCustomActorName(trimmed)) return raw;
     if (trimmed.length === 1 && /^[\x21-\x7e]$/.test(trimmed)) return raw;
     if (ctx === "drawText" && trimmed.length === 1) return raw;
 
@@ -969,6 +1167,7 @@
     }
 
     if (resolved !== null) {
+      registerTranslatedOutput(raw, resolved, transState.outputs, transState.dict);
       transState.hitCount++;
       if (isDialogue) {
         transState.lastMessageRaw = raw;
@@ -1012,6 +1211,7 @@
     if (typeof raw !== "string") return false;
     var trimmed = raw.replace(/^\s+|\s+$/g, "");
     if (!trimmed || /^\d+$/.test(trimmed) || transState.outputs[raw]) return false;
+    if (isCustomActorName(raw) || isCustomActorName(trimmed)) return false;
     if (trimmed.length === 1 && /^[\x21-\x7e]$/.test(trimmed)) return false;
     var norm = raw.indexOf("\r") !== -1 ? raw.replace(/\r\n/g, "\n") : raw;
     if (typeof transState.dict[raw] === "string" && transState.dict[raw] !== "") return false;
@@ -1501,6 +1701,24 @@
         var conv = typeof win.convertEscapeCharacters === "function" ? win.convertEscapeCharacters(translatedText) : translatedText;
         ts = { index: 0, text: conv, x: 0, y: 0, left: 0, height: 0 };
       }
+      if (win._nameWindow && ts && typeof ts.text === "string") {
+        try {
+          if (
+            typeof win._nameWindow.processActorName === "function" &&
+            /(?:\\|\x1b)[A-Za-z]{1,6}<[^>]+>/.test(ts.text)
+          ) {
+            ts.text = win._nameWindow.processActorName(ts.text);
+          } else if (win._nameWindow.visible !== false && typeof win._nameWindow.refresh === "function") {
+            if (win._nameWindow.refresh.length === 0) {
+              transState.inHook = false;
+              try { win._nameWindow.refresh(); } finally { transState.inHook = true; }
+            } else if (typeof win._nameWindow._text === "string" && win._nameWindow._text !== "") {
+              var trNameText = lookupDictOnly(win._nameWindow._text);
+              win._nameWindow.refresh(trNameText, win._nameWindow._position || 1);
+            }
+          }
+        } catch (_) {}
+      }
       win._textState = ts;
       if (typeof win.newPage === "function") {
         win.newPage(ts);
@@ -1587,8 +1805,14 @@
         if (scene._messageWindow && windows.indexOf(scene._messageWindow) === -1) {
           windows.push(scene._messageWindow);
         }
+        if (scene._messageWindow && scene._messageWindow._nameWindow && windows.indexOf(scene._messageWindow._nameWindow) === -1) {
+          windows.push(scene._messageWindow._nameWindow);
+        }
         if (scene._nameBoxWindow && windows.indexOf(scene._nameBoxWindow) === -1) {
           windows.push(scene._nameBoxWindow);
+        }
+        if (scene._nameWindow && windows.indexOf(scene._nameWindow) === -1) {
+          windows.push(scene._nameWindow);
         }
         for (var wi = 0; wi < windows.length; wi++) {
           var child = windows[wi];
@@ -1625,10 +1849,28 @@
             continue;
           }
           if (child === scene._nameBoxWindow && transState.lastSpeakerRaw && transState.enabled) {
-            var spTr = transState.dict[transState.lastSpeakerRaw] || tryNumTemplate(transState.lastSpeakerRaw);
-            if (spTr && typeof child.setName === "function" && child._name !== spTr) {
-              try { child.setName(spTr); } catch (_) {}
+            if (!isCustomActorName(transState.lastSpeakerRaw)) {
+              var spTr = transState.dict[transState.lastSpeakerRaw] || tryNumTemplate(transState.lastSpeakerRaw);
+              if (spTr && typeof child.setName === "function" && child._name !== spTr) {
+                try { child.setName(spTr); } catch (_) {}
+              }
             }
+          }
+          var isPluginNameWin =
+            (scene._messageWindow && child === scene._messageWindow._nameWindow) ||
+            child === scene._nameWindow;
+          if (isPluginNameWin) {
+            if (typeof child.refresh === "function") {
+              try {
+                if (child.refresh.length === 0) {
+                  child.refresh();
+                } else if (typeof child._text === "string" && child._text !== "") {
+                  var nwText = transState.enabled ? lookupDictOnly(child._text) : child._text;
+                  child.refresh(nwText, child._position || 1);
+                }
+              } catch (_) {}
+            }
+            continue;
           }
           if (typeof child.refresh === "function") {
             try { child.refresh(); } catch (_) {}
@@ -1725,21 +1967,37 @@
         return origMainFontFace.apply(this, arguments);
       };
     }
-    function translateExpandedEscapeText(out) {
+    if (globalScope.Game_Actor && globalScope.Game_Actor.prototype && typeof globalScope.Game_Actor.prototype.setName === "function" && !globalScope.Game_Actor.prototype.setName.__okmWrapped) {
+      var origActorSetName = globalScope.Game_Actor.prototype.setName;
+      var wrappedActorSetName = function () {
+        var res = origActorSetName.apply(this, arguments);
+        transState.customNameCache.gen++;
+        return res;
+      };
+      wrappedActorSetName.__okmWrapped = true;
+      globalScope.Game_Actor.prototype.setName = wrappedActorSetName;
+    }
+    function translateExpandedEscapeText(out, allowCapture) {
       if (typeof out !== "string" || out === "" || transState.outputs[out]) {
         return out;
       }
-      var whole = translateStr(out, "window.expanded", false);
+      if (isCustomActorName(out)) {
+        return out;
+      }
+      var xlate = allowCapture
+        ? function (s) { return translateStr(s, "window.expanded", false); }
+        : lookupDictOnly;
+      var whole = xlate(out);
       if (whole !== out) {
         return whole;
       }
       if (out.indexOf("\x1b") !== -1) {
-        var parts = out.split(/(\x1b[A-Za-z]+(?:\[[^\]]*\])?)/g);
+        var parts = out.split(/(\x1b(?:[A-Za-z_]+(?:\[[^\]]*\]|<[^>]*>)?|[.!|^<>{}$@\\]))/g);
         var changed = false;
         for (var pi = 0; pi < parts.length; pi++) {
           var part = parts[pi];
           if (!part || part.charAt(0) === "\x1b") continue;
-          var trPart = translateStr(part, "window.expanded", false);
+          var trPart = xlate(part);
           if (trPart !== part) {
             parts[pi] = trPart;
             changed = true;
@@ -1747,7 +2005,7 @@
         }
         if (changed) {
           var joined = parts.join("");
-          transState.outputs[joined] = true;
+          registerTranslatedOutput(out, joined, transState.outputs, transState.dict);
           return joined;
         }
       }
@@ -1766,22 +2024,38 @@
       }
       if (typeof globalScope.Window_Base.prototype.actorName === "function") {
         var origActorName = globalScope.Window_Base.prototype.actorName;
-        globalScope.Window_Base.prototype.actorName = function () {
+        globalScope.Window_Base.prototype.actorName = function (n) {
           var res = origActorName.apply(this, arguments);
           if (transState.enabled && !transState.inHook && typeof res === "string" && res !== "") {
-            transState.inHook = true;
-            try { res = translateStr(res, "window.actorName", false); } finally { transState.inHook = false; }
+            if (!isActorCustomizedById(n) && !isCustomActorName(res)) {
+              transState.inHook = true;
+              try { res = translateStr(res, "window.actorName", false); } finally { transState.inHook = false; }
+            }
           }
           return res;
         };
       }
       if (typeof globalScope.Window_Base.prototype.partyMemberName === "function") {
         var origPartyName = globalScope.Window_Base.prototype.partyMemberName;
-        globalScope.Window_Base.prototype.partyMemberName = function () {
+        globalScope.Window_Base.prototype.partyMemberName = function (n) {
           var res = origPartyName.apply(this, arguments);
           if (transState.enabled && !transState.inHook && typeof res === "string" && res !== "") {
-            transState.inHook = true;
-            try { res = translateStr(res, "window.partyName", false); } finally { transState.inHook = false; }
+            var memberId = 0;
+            try {
+              var mems = globalScope.$gameParty && typeof globalScope.$gameParty.members === "function"
+                ? globalScope.$gameParty.members()
+                : null;
+              var mem = Array.isArray(mems) ? mems[Number(n) - 1] : null;
+              if (mem) {
+                memberId = typeof mem._actorId === "number"
+                  ? mem._actorId
+                  : (typeof mem.actorId === "function" ? Number(mem.actorId()) : 0);
+              }
+            } catch (_) {}
+            if (!(memberId > 0 && isActorCustomizedById(memberId)) && !isCustomActorName(res)) {
+              transState.inHook = true;
+              try { res = translateStr(res, "window.partyName", false); } finally { transState.inHook = false; }
+            }
           }
           return res;
         };
@@ -1789,18 +2063,36 @@
       if (typeof globalScope.Window_Base.prototype.drawTextEx === "function") {
         var origDrawEx = globalScope.Window_Base.prototype.drawTextEx;
         globalScope.Window_Base.prototype.drawTextEx = function (text, x, y, width) {
+          var wasTranslated = false;
           if (transState.enabled && !transState.inHook && typeof text === "string") {
-            transState.inHook = true;
-            try { text = translateStr(text, "drawTextEx", false); } finally { transState.inHook = false; }
+            var rawEx = text;
+            wasTranslated = Boolean(transState.outputs[rawEx]);
+            if (!wasTranslated) {
+              transState.inHook = true;
+              try { text = translateStr(text, "drawTextEx", false); } finally { transState.inHook = false; }
+              if (text !== rawEx) wasTranslated = true;
+            }
           }
-          return origDrawEx.call(this, text, x, y, width);
+          transState.drawTextExDepth++;
+          if (wasTranslated) transState.drawTextExTranslatedDepth++;
+          try {
+            return origDrawEx.call(this, text, x, y, width);
+          } finally {
+            if (wasTranslated) transState.drawTextExTranslatedDepth--;
+            transState.drawTextExDepth--;
+          }
         };
       }
       if (typeof globalScope.Window_Base.prototype.convertEscapeCharacters === "function") {
         var origConv = globalScope.Window_Base.prototype.convertEscapeCharacters;
         globalScope.Window_Base.prototype.convertEscapeCharacters = function (text) {
           var rawIn = text;
-          if (transState.enabled && !transState.inHook && typeof text === "string") {
+          var inDrawEx = transState.drawTextExDepth > 0;
+          var preTranslated = typeof rawIn === "string" && (
+            Boolean(transState.outputs[rawIn]) ||
+            (inDrawEx && transState.drawTextExTranslatedDepth > 0)
+          );
+          if (transState.enabled && !transState.inHook && !inDrawEx && !preTranslated && typeof text === "string") {
             if (text.indexOf("\n") !== -1 && transState.captured.length > 0) {
               var subLines = text.split(/\r?\n/);
               if (subLines.length > 1) {
@@ -1817,11 +2109,25 @@
             }
             transState.inHook = true;
             try { text = translateStr(text, "window", false); } finally { transState.inHook = false; }
+            if (text !== rawIn) preTranslated = true;
           }
           var out = origConv.call(this, text);
-          if (transState.enabled && !transState.inHook && typeof out === "string" && out !== rawIn && !transState.outputs[out]) {
-            transState.inHook = true;
-            try { out = translateExpandedEscapeText(out); } finally { transState.inHook = false; }
+          if (transState.enabled && !transState.inHook && typeof out === "string" && out !== rawIn) {
+            if (preTranslated) {
+              transState.inHook = true;
+              try {
+                if (out.indexOf("\x1b") !== -1) {
+                  out = translateExpandedEscapeText(out, false);
+                }
+                registerTranslatedOutput(rawIn, out, transState.outputs, transState.dict);
+              } finally {
+                transState.inHook = false;
+              }
+            } else if (!transState.outputs[out]) {
+              var allowCapture = !hasTranslatableTextOutsideEscapes(rawIn);
+              transState.inHook = true;
+              try { out = translateExpandedEscapeText(out, allowCapture); } finally { transState.inHook = false; }
+            }
           }
           return out;
         };
@@ -3106,7 +3412,7 @@
           if (typeof sk === "string" && typeof sv === "string" && sv !== "") {
             transState.staged.dict[sk] = sv;
             registerNumTemplate(sk, sv, transState.staged.numTemplates);
-            transState.staged.outputs[sv] = true;
+            registerTranslatedOutput(sk, sv, transState.staged.outputs, transState.staged.dict);
             stCount++;
           }
         }
@@ -3142,7 +3448,7 @@
         if (typeof tk === "string" && typeof tv === "string" && tv !== "") {
           transState.dict[tk] = tv;
           registerNumTemplate(tk, tv);
-          transState.outputs[tv] = true;
+          registerTranslatedOutput(tk, tv, transState.outputs, transState.dict);
           count++;
         }
       }

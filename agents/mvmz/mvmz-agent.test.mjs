@@ -25,6 +25,7 @@ async function runTest() {
   const itemCounts = { 1: 3, 2: 0 };
   let inBattle = true;
   let victoryCalled = false;
+  let realisticEscapeFlow = false;
 
   const mockActor = {
     _hp: 250,
@@ -146,15 +147,49 @@ async function runTest() {
     SceneManager: { updateMain: () => {} },
     BattleManager: { processVictory: () => { victoryCalled = true; inBattle = false; }, processAbort: () => {}, processDefeat: () => {} },
     Game_Player: { prototype: { canEncounter: () => true } },
+    Game_Actor: {
+      prototype: {
+        setName(name) {
+          this._name = name;
+        },
+      },
+    },
     Game_Action: { prototype: { executeHpDamage: (_t, v) => v } },
     Game_Battler: { prototype: { gainHp: (v) => { mockActor._hp += v; } } },
     Window_Base: {
       prototype: {
         standardFontFace: () => "GameFont",
-        actorName: (n) => (n === 34 ? "ビキニメイド" : ""),
-        partyMemberName: (n) => (n === 1 ? "リード" : ""),
-        convertEscapeCharacters: (t) => String(t).replace(/\\N\[34\]/g, "ビキニメイド").replace(/\\V\[5\]/g, "\x1bC[1]キャットメイド\x1bC[0]"),
-        drawTextEx: (t) => t,
+        actorName: function (n) {
+          if (realisticEscapeFlow && sandbox.$gameActors && Array.isArray(sandbox.$gameActors._data)) {
+            const a = sandbox.$gameActors._data[n];
+            return a ? a.name() : "";
+          }
+          return n === 34 ? "ビキニメイド" : "";
+        },
+        partyMemberName: function (n) {
+          if (realisticEscapeFlow && sandbox.$gameParty && typeof sandbox.$gameParty.members === "function") {
+            const mem = sandbox.$gameParty.members()[n - 1];
+            return mem ? mem.name() : "";
+          }
+          return n === 1 ? "リード" : "";
+        },
+        convertEscapeCharacters: function (t) {
+          if (realisticEscapeFlow) {
+            let s = String(t).replace(/\\/g, "\x1b");
+            s = s.replace(/\x1b\x1b/g, "\\");
+            s = s.replace(/\x1bN\[(\d+)\]/gi, (_m, id) => this.actorName(Number(id)));
+            s = s.replace(/\x1bP\[(\d+)\]/gi, (_m, id) => this.partyMemberName(Number(id)));
+            s = s.replace(/\x1bV\[5\]/gi, "\x1bC[1]キャットメイド\x1bC[0]");
+            return s;
+          }
+          return String(t).replace(/\\N\[34\]/g, "ビキニメイド").replace(/\\V\[5\]/g, "\x1bC[1]キャットメイド\x1bC[0]");
+        },
+        drawTextEx: function (t) {
+          if (realisticEscapeFlow) {
+            return this.convertEscapeCharacters(t);
+          }
+          return t;
+        },
       },
     },
     Game_System: { prototype: { mainFontFace: () => "rmmz-mainfont, GameFont" } },
@@ -946,7 +981,164 @@ async function runTest() {
       assert.equal(silentMsgWin._rendered, "追赶重绘台词");
       sandbox.SceneManager._scene = null;
 
-      console.log("mvmz-agent E2E test passed (63/63 RPCs + silent incremental/staged setEntries + lookahead/preload + branch isolation + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
+      // 8) Player-customized actor names, drawTextEx + convertEscapeCharacters double-capture/backflow,
+      //    \x1bn<...> splitting, and Lunatlazur_ActorNameWindow redraws
+      // Drain any previously captured entries first
+      await rpc(64, "translation.pollCaptured", { limit: 500 });
+
+      // Simulate Actors[2] with empty DB name customized by player to "ミミカミ",
+      // Actors[3] with default DB name "デフォ" renamed by player to "カスタム名",
+      // and Actors[4] with default DB name "ビキニメイド" NOT renamed (must still translate)
+      const customActor2 = Object.assign(Object.create(sandbox.Game_Actor.prototype), {
+        _actorId: 2,
+        _name: "ミミカミ",
+        actorId() { return 2; },
+        name() { return this._name; },
+      });
+      const customActor3 = Object.assign(Object.create(sandbox.Game_Actor.prototype), {
+        _actorId: 3,
+        _name: "カスタム名",
+        actorId() { return 3; },
+        name() { return this._name; },
+      });
+      const defaultActor4 = Object.assign(Object.create(sandbox.Game_Actor.prototype), {
+        _actorId: 4,
+        _name: "ビキニメイド",
+        actorId() { return 4; },
+        name() { return this._name; },
+      });
+      sandbox.$dataActors[2] = { id: 2, name: "" };
+      sandbox.$dataActors[3] = { id: 3, name: "デフォ" };
+      sandbox.$dataActors[4] = { id: 4, name: "ビキニメイド" };
+      sandbox.$gameActors._data = [null, mockActor, customActor2, customActor3, defaultActor4];
+      const origPartyMembers = sandbox.$gameParty.members;
+      sandbox.$gameParty.members = () => [customActor2, defaultActor4];
+      realisticEscapeFlow = true;
+
+      await rpc(65, "translation.setEntries", {
+        entries: {
+          "ミミカミ": "耳神",
+          "カスタム名": "自定义名",
+          "新カスタム名": "新自定义名",
+          "ビキニメイド": "比基尼女仆装",
+          "キャットメイド": "猫耳女仆装",
+          "リード": "里德",
+          "共に冒険をしている少女。\n\\n[2]に絶大な信頼を置いている。": "一同冒险的少女。\n对\\n[2]抱有极大的信赖。",
+          "\\n<プラネッタ>こんにちは": "\\n<普拉涅塔>你好",
+        },
+        replace: true,
+        silent: true,
+      });
+
+      const winInst = Object.create(sandbox.Window_Base.prototype);
+
+      // Customized player names must NEVER be translated (even if present in dict!) or captured
+      assert.equal(winInst.actorName(2), "ミミカミ");
+      assert.equal(winInst.actorName(3), "カスタム名");
+      assert.equal(winInst.actorName(4), "比基尼女仆装", "non-customized default actor name must still translate");
+      assert.equal(winInst.partyMemberName(1), "ミミカミ", "customized party leader name must stay verbatim");
+      assert.equal(winInst.partyMemberName(2), "比基尼女仆装", "non-customized party member must still translate");
+      assert.equal(sandbox.Bitmap.prototype.drawText("ミミカミ"), "ミミカミ");
+      assert.equal(sandbox.Bitmap.prototype.drawText("カスタム名"), "カスタム名");
+      assert.equal(winInst.drawTextEx("ミミカミ"), "ミミカミ");
+      assert.equal(sandbox.Game_Message.prototype.setSpeakerName("ミミカミ"), "ミミカミ");
+
+      // setName must immediately invalidate custom name cache without waiting for TTL
+      customActor3.setName("新カスタム名");
+      assert.equal(winInst.actorName(3), "新カスタム名");
+      assert.equal(sandbox.Bitmap.prototype.drawText("新カスタム名"), "新カスタム名");
+
+      // Pure \N[4] and \V[5] escape expansions MUST keep working
+      assert.equal(winInst.convertEscapeCharacters("\\N[4]"), "比基尼女仆装");
+      assert.equal(winInst.convertEscapeCharacters("\\V[5]"), "\x1bC[1]猫耳女仆装\x1bC[0]");
+
+      // Real nested drawTextEx -> convertEscapeCharacters -> actorName chain:
+      // a) Untranslated line with \n[2] must capture ONCE (drawTextEx only, NO window.expanded duplicate!)
+      const rawProfileUntrans = "共に冒険をしている幼女。\n\\n[2]なら何でもできると信じている。";
+      const renderedUntrans = winInst.drawTextEx(rawProfileUntrans, 0, 0);
+      assert.equal(renderedUntrans, "共に冒険をしている幼女。\nミミカミなら何でもできると信じている。");
+
+      // b) Already-translated line with \n[2] must render translated text + verbatim player name with ZERO backflow!
+      const renderedTrans = winInst.drawTextEx("共に冒険をしている少女。\n\\n[2]に絶大な信頼を置いている。", 0, 0);
+      assert.equal(renderedTrans, "一同冒险的少女。\n对ミミカミ抱有极大的信赖。");
+
+      // c) Untranslated \n<プラネッタ>テスト must NOT split \x1bn<プラネッタ> into \x1bn + <プラネッタ>テスト!
+      const renderedNameBoxUntrans = winInst.convertEscapeCharacters("\\n<プラネッタ>テスト");
+      assert.equal(renderedNameBoxUntrans, "\x1bn<プラネッタ>テスト");
+
+      // d) Translated \n<普拉涅塔>你好 must NOT backflow "普拉涅塔" or "你好" when Lunatlazur_ActorNameWindow draws them
+      assert.equal(winInst.drawTextEx("普拉涅塔"), "普拉涅塔");
+      assert.equal(winInst.drawTextEx("你好"), "你好");
+
+      // e) Lunatlazur_ActorNameWindow redraw during redrawMessageWindow
+      let lunaActorName = "";
+      const lunaNameWin = {
+        visible: true,
+        _text: "プラネッタ",
+        processActorName(txt) {
+          const m = txt.match(/(?:\\|\x1b)n<([^>]+)>/i);
+          if (m) {
+            lunaActorName = m[1];
+            this._text = m[1];
+            return txt.replace(m[0], "");
+          }
+          return txt;
+        },
+        refresh() {},
+      };
+      const lunaMsgWin = {
+        visible: true,
+        openness: 255,
+        pause: true,
+        _textState: null,
+        _showFast: false,
+        _waitCount: 0,
+        _rendered: "",
+        _nameWindow: lunaNameWin,
+        contents: { clear: () => { lunaMsgWin._rendered = ""; } },
+        resetFontSettings: () => {},
+        createTextState: (t) => ({ index: 0, text: t, buffer: "", x: 0, y: 0, left: 0, height: 0 }),
+        newPage: (ts) => { lunaMsgWin.contents.clear(); lunaMsgWin._textState = ts; },
+        processCharacter: (ts) => { ts.buffer += ts.text.charAt(ts.index++); },
+        flushTextState: (ts) => { lunaMsgWin._rendered += ts.buffer; ts.buffer = ""; },
+      };
+      sandbox.SceneManager._scene = { _windowLayer: { children: [lunaMsgWin, lunaNameWin] }, _messageWindow: lunaMsgWin };
+      sandbox.Game_Message.prototype.clear();
+      sandbox.Game_Message.prototype.add("\\n<プラネッタ>おはよう");
+      await rpc(66, "translation.setEntries", {
+        entries: { "\\n<プラネッタ>おはよう": "\\n<普拉涅塔>早安" },
+        replace: false,
+        silent: false,
+      });
+      assert.equal(lunaActorName, "普拉涅塔", "Lunatlazur_ActorNameWindow must extract and redraw translated speaker name");
+      assert.equal(lunaMsgWin._rendered, "早安", "Message body must strip \\n<...> after Lunatlazur processActorName");
+      sandbox.SceneManager._scene = null;
+      sandbox.$gameParty.members = origPartyMembers;
+      realisticEscapeFlow = false;
+
+      const capAfter = await rpc(67, "translation.pollCaptured", { limit: 500 });
+      const capItems = capAfter.result.items || [];
+      const capOrigs = capItems.map((it) => it.original);
+      assert.ok(!capOrigs.includes("ミミカミ"), "customized player name must not be captured");
+      assert.ok(!capOrigs.includes("カスタム名"), "renamed actor name must not be captured");
+      assert.ok(!capOrigs.includes("新カスタム名"), "setName-updated actor name must not be captured");
+      assert.ok(capOrigs.includes(rawProfileUntrans), "raw untranslated drawTextEx profile must be captured once");
+      assert.ok(
+        !capOrigs.includes("共に冒険をしている幼女。\nミミカミなら何でもできると信じている。"),
+        "convertEscapeCharacters inside drawTextEx must NOT double-capture window.expanded"
+      );
+      assert.ok(
+        !capOrigs.some((o) => o.includes("一同冒险的少女")),
+        "expanded translated profile must not backflow Chinese"
+      );
+      assert.ok(
+        !capOrigs.some((o) => o.startsWith("<プラネッタ>")),
+        "\\x1bn<...> must not split into corrupted <プラネッタ> fragment"
+      );
+      assert.ok(!capOrigs.includes("普拉涅塔"), "translated Lunatlazur speaker must not backflow");
+      assert.ok(!capOrigs.includes("你好"), "translated Lunatlazur body must not backflow");
+
+      console.log("mvmz-agent E2E test passed (67/67 RPCs + custom actor names + escape backflow/Lunatlazur + silent setEntries + lookahead/preload + branch isolation + frame lock + RM parity + snapshot hardening + circuit breaker + staged dict verified)");
       transport.close();
       server.close();
     })().catch((err) => {
