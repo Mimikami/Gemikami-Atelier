@@ -33,7 +33,7 @@
 ## Core Features
 
 - **Game Modification**: Currency, God Mode (HP/MP/TP), No Encounter, Noclip, move/game speed multiplier, inventory/equipment editing, switches & variables, party/actor stats, map events & teleport, JSON data inspector with multi-mode value freeze (`exact` / `min` / `max`), automatic game covers with frosted-glass responsive cards, missing-exe relocation, single-game focus mode, library renaming, corrupted-config recovery, and portable save backups.
-- **AI Translation Workbench & Live AI**: Supports OpenAI-compatible, Google Gemini, Anthropic Claude, and custom endpoints (API keys encrypted locally via Windows DPAPI); includes offline extraction, glossary, character-name preservation toggle, batch pre-translation, multi-format import/export, and in-game **Local Dict / Local + Live AI** switching.
+- **AI Translation Workbench & Live AI**: Supports OpenAI-compatible, Google Gemini, Anthropic Claude, and custom endpoints (API keys encrypted locally via Windows DPAPI); includes offline extraction, glossary, character-name preservation toggle, batch pre-translation, multi-format import/export, and in-game **Local Dict / Local + Live AI** switching with rolling dialogue lookahead pre-translation (Off / 5 / 12 / 25 presets, near-first silent updates), optional current-map/scene preload, and lightweight previous-line context.
 - **Smart Archive Unpacker**: Automatically drills through nested archives (image/video steganography, disguised/XOR payloads, encrypted `.enc`, and split volumes), supports a local password dictionary and in-place resume for encrypted inner layers, and scans extracted folders straight into your game library.
 - **Built-in Japanese Locale**: Automatically detects Japanese Shift-JIS games to prevent mojibake and crashes without external locale emulators.
 - **Themes, Localization & Self-Updater**: Icon-inspired Dark, Light, and System themes with a trilingual UI (简体中文 / English / 日本語), plus silent startup update checks, optional HTTP proxy & verified mirror presets, mandatory SHA-256 verification, and rollback-safe portable upgrades.
@@ -42,7 +42,7 @@
 
 ## Quick Start
 
-1. Download `Gemikami-Atelier-v0.3.3-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
+1. Download `Gemikami-Atelier-v0.3.4-windows-x64.zip` from [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases).
 2. Extract to any writable folder (avoid administrator-protected system directories).
 3. Launch `gemikami-atelier.exe`, select or drag & drop the game's `.exe`, and click **Launch & Inject**.
 
