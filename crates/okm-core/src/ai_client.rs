@@ -93,48 +93,181 @@ pub struct ProviderTestResult {
     pub error: Option<String>,
 }
 
-/// Extracts game engine control tokens that should be preserved during translation.
-pub fn extract_control_tokens(text: &str) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedControlToken {
+    /// Critical parameterized / structural / variable / plugin / printf control codes
+    /// that must be preserved verbatim (or case-insensitively for standard 1-letter numeric RPG Maker codes).
+    CriticalExact(String),
+    /// Structural wrapper around translatable text, such as `\n<...>` or `\name[...]`.
+    /// Stored as `(open_prefix, close_char)` e.g. `("\\n<", '>')` or `("\\name[", ']')`.
+    CriticalWrapper(String, char),
+    /// Non-fatal timing/pause/formatting codes (`\.`, `\|`, `\!`, `\^`, `\<`, `\>`, `\{`, `\}`, `\$`, `\g`, `\G`, `\n`, `\r`, `\\`, `\@`, `\%`).
+    NonFatal(String),
+}
+
+fn contains_cjk_hanzi(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn has_translatable_letters_or_cjk(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_alphabetic()
+            || matches!(
+                c as u32,
+                0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+            )
+    })
+}
+
+fn find_matching_bracket(chars: &[char], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let max_idx = (open_idx + 192).min(chars.len());
+    for (idx, &c) in chars.iter().enumerate().take(max_idx).skip(open_idx) {
+        if c == '\n' || c == '\r' {
+            return None;
+        }
+        if c == '[' {
+            depth += 1;
+        } else if c == ']' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn find_matching_angle(chars: &[char], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let max_idx = (open_idx + 192).min(chars.len());
+    for (idx, &c) in chars.iter().enumerate().take(max_idx).skip(open_idx) {
+        if c == '\n' || c == '\r' {
+            return None;
+        }
+        if c == '<' {
+            depth += 1;
+        } else if c == '>' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn is_ruby_cmd(cmd: &str) -> bool {
+    cmd.eq_ignore_ascii_case("r")
+        || cmd.eq_ignore_ascii_case("rb")
+        || cmd.eq_ignore_ascii_case("ruby")
+}
+
+fn is_name_bracket_cmd(cmd: &str) -> bool {
+    cmd.eq_ignore_ascii_case("name")
+}
+
+fn inner_has_plain_translatable_text(inner: &str) -> bool {
+    let stripped = strip_control_tokens_keep_wrapper_text(inner, false);
+    has_translatable_letters_or_cjk(&stripped)
+}
+
+fn is_valid_lowercase_n_bracket_inner(inner: &str) -> bool {
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // RPG Maker `\n[1]` uses numeric actor IDs or nested escapes like `\n[\V[1]]`;
+    // avoid colliding with Ren'Py literal newline + variable interpolation like `Line1\n[mom]`.
+    trimmed.chars().all(|c| c.is_ascii_digit()) || trimmed.starts_with('\\')
+}
+
+fn parse_control_tokens_into(text: &str, out: &mut Vec<ParsedControlToken>, depth: usize) {
+    if depth > 4 {
+        return;
+    }
     let chars: Vec<char> = text.chars().collect();
-    let mut tokens = Vec::new();
     let mut i = 0usize;
 
     while i < chars.len() {
         let ch = chars[i];
         if ch == '\\' && i + 1 < chars.len() {
             let next = chars[i + 1];
-            let followed_by_bracket = i + 2 < chars.len() && chars[i + 2] == '[';
-            if next == 'n'
-                || (next == 'r' && !followed_by_bracket)
-                || next == '\\'
-                || matches!(next, 'G' | '{' | '}' | '.' | '|' | '!' | '$' | '%' | '^' | '@')
-            {
-                tokens.push(format!("\\{next}"));
-                i += 2;
-                continue;
-            }
             if next.is_ascii_alphabetic() {
                 let mut end = i + 2;
-                while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                while end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
                     end += 1;
                 }
+                let cmd: String = chars[i + 1..end].iter().collect();
+
                 if end < chars.len() && chars[end] == '[' {
-                    if let Some(rel_close) = chars[end + 1..].iter().position(|&c| c == ']') {
-                        let inner: String = chars[end + 1..end + 1 + rel_close].iter().collect();
-                        end = end + 1 + rel_close + 1;
-                        if inner.is_ascii() {
-                            let tok: String = chars[i..end].iter().collect();
-                            tokens.push(tok);
+                    if let Some(close_idx) = find_matching_bracket(&chars, end) {
+                        let inner: String = chars[end + 1..close_idx].iter().collect();
+                        let allow_bracket = if cmd == "n" {
+                            is_valid_lowercase_n_bracket_inner(&inner)
+                        } else {
+                            true
+                        };
+                        if allow_bracket {
+                            let full: String = chars[i..=close_idx].iter().collect();
+                            if is_ruby_cmd(&cmd) {
+                                if inner.is_ascii() && !inner.is_empty() {
+                                    out.push(ParsedControlToken::CriticalExact(full));
+                                } else {
+                                    parse_control_tokens_into(&inner, out, depth + 1);
+                                }
+                            } else if is_name_bracket_cmd(&cmd) {
+                                if inner_has_plain_translatable_text(&inner) {
+                                    out.push(ParsedControlToken::CriticalWrapper(
+                                        format!("\\{cmd}["),
+                                        ']',
+                                    ));
+                                    parse_control_tokens_into(&inner, out, depth + 1);
+                                } else if !inner.trim().is_empty() {
+                                    out.push(ParsedControlToken::CriticalExact(full));
+                                }
+                            } else if !inner.is_empty() {
+                                out.push(ParsedControlToken::CriticalExact(full));
+                            }
+                            i = close_idx + 1;
+                            continue;
                         }
-                        i = end;
+                    }
+                } else if cmd.len() <= 6 && end < chars.len() && chars[end] == '<' {
+                    if let Some(close_idx) = find_matching_angle(&chars, end) {
+                        let inner: String = chars[end + 1..close_idx].iter().collect();
+                        let full: String = chars[i..=close_idx].iter().collect();
+                        if inner_has_plain_translatable_text(&inner) {
+                            out.push(ParsedControlToken::CriticalWrapper(
+                                format!("\\{cmd}<"),
+                                '>',
+                            ));
+                            parse_control_tokens_into(&inner, out, depth + 1);
+                        } else if !inner.trim().is_empty() {
+                            out.push(ParsedControlToken::CriticalExact(full));
+                        }
+                        i = close_idx + 1;
                         continue;
                     }
                 }
+
+                if matches!(next, 'n' | 'r' | 'G' | 'g') {
+                    out.push(ParsedControlToken::NonFatal(format!("\\{next}")));
+                    i += 2;
+                    continue;
+                }
+            } else if matches!(
+                next,
+                '\\' | '{' | '}' | '.' | '|' | '!' | '$' | '%' | '^' | '@' | '<' | '>'
+            ) {
+                out.push(ParsedControlToken::NonFatal(format!("\\{next}")));
+                i += 2;
+                continue;
             }
         } else if ch == '%' && i + 1 < chars.len() {
             let next = chars[i + 1];
             if next.is_ascii_digit() || matches!(next, 's' | 'd' | 'f') {
-                tokens.push(format!("%{next}"));
+                out.push(ParsedControlToken::CriticalExact(format!("%{next}")));
                 i += 2;
                 continue;
             }
@@ -152,7 +285,9 @@ pub fn extract_control_tokens(text: &str) -> Vec<String> {
                                 || matches!(c, '_' | '/' | '=' | '#' | '.' | '-' | ',' | ':' | '+' | ' ')
                         })
                     {
-                        tokens.push(format!("{ch}{inner}{close}"));
+                        out.push(ParsedControlToken::CriticalExact(format!(
+                            "{ch}{inner}{close}"
+                        )));
                         i += rel_close + 2;
                         continue;
                     }
@@ -161,8 +296,109 @@ pub fn extract_control_tokens(text: &str) -> Vec<String> {
         }
         i += 1;
     }
+}
 
-    tokens
+fn strip_control_tokens_keep_wrapper_text(text: &str, keep_wrapper_inner: bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next.is_ascii_alphabetic() {
+                let mut end = i + 2;
+                while end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
+                    end += 1;
+                }
+                let cmd: String = chars[i + 1..end].iter().collect();
+                if end < chars.len() && chars[end] == '[' {
+                    if let Some(close_idx) = find_matching_bracket(&chars, end) {
+                        let inner: String = chars[end + 1..close_idx].iter().collect();
+                        let allow_bracket = if cmd == "n" {
+                            is_valid_lowercase_n_bracket_inner(&inner)
+                        } else {
+                            true
+                        };
+                        if allow_bracket {
+                            if keep_wrapper_inner && (is_name_bracket_cmd(&cmd) || (is_ruby_cmd(&cmd) && !inner.is_ascii())) {
+                                out.push(' ');
+                                out.push_str(&strip_control_tokens_keep_wrapper_text(&inner, true));
+                                out.push(' ');
+                            }
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    }
+                } else if cmd.len() <= 6 && end < chars.len() && chars[end] == '<' {
+                    if let Some(close_idx) = find_matching_angle(&chars, end) {
+                        let inner: String = chars[end + 1..close_idx].iter().collect();
+                        if keep_wrapper_inner && inner_has_plain_translatable_text(&inner) {
+                            out.push(' ');
+                            out.push_str(&strip_control_tokens_keep_wrapper_text(&inner, true));
+                            out.push(' ');
+                        }
+                        i = close_idx + 1;
+                        continue;
+                    }
+                }
+                if matches!(next, 'n' | 'r' | 'G' | 'g') {
+                    out.push(' ');
+                    i += 2;
+                    continue;
+                }
+            } else if matches!(
+                next,
+                '\\' | '{' | '}' | '.' | '|' | '!' | '$' | '%' | '^' | '@' | '<' | '>'
+            ) {
+                i += 2;
+                continue;
+            }
+        } else if ch == '%' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next.is_ascii_digit() || matches!(next, 's' | 'd' | 'f') {
+                out.push(' ');
+                i += 2;
+                continue;
+            }
+        } else if ch == '[' || ch == '{' {
+            let close = if ch == '[' { ']' } else { '}' };
+            if let Some(rel_close) = chars[i + 1..].iter().position(|&c| c == close) {
+                if rel_close > 0 && rel_close <= 32 {
+                    let inner: String = chars[i + 1..i + 1 + rel_close].iter().collect();
+                    if inner.is_ascii()
+                        && !inner.starts_with('[')
+                        && !inner.starts_with('{')
+                        && inner.chars().any(|c| c.is_ascii_alphabetic())
+                        && inner.chars().all(|c| {
+                            c.is_ascii_alphanumeric()
+                                || matches!(c, '_' | '/' | '=' | '#' | '.' | '-' | ',' | ':' | '+' | ' ')
+                        })
+                    {
+                        out.push(' ');
+                        i += rel_close + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// Extracts game engine control tokens that should be preserved during translation.
+pub fn extract_control_tokens(text: &str) -> Vec<String> {
+    let mut parsed = Vec::new();
+    parse_control_tokens_into(text, &mut parsed, 0);
+    parsed
+        .into_iter()
+        .map(|tok| match tok {
+            ParsedControlToken::CriticalExact(s) | ParsedControlToken::NonFatal(s) => s,
+            ParsedControlToken::CriticalWrapper(prefix, close) => format!("{prefix}...{close}"),
+        })
+        .collect()
 }
 
 pub fn is_renpy_context(ctx: &str) -> bool {
@@ -196,12 +432,21 @@ fn parse_renpy_markup(text: &str, skip_backslash_codes: bool) -> RenpyMarkupInfo
             }
             if skip_backslash_codes && br_depth == 0 && tg_depth == 0 && next.is_ascii_alphabetic() {
                 let mut end = i + 2;
-                while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                while end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
                     end += 1;
                 }
                 if end < chars.len() && chars[end] == '[' {
-                    if let Some(rel_close) = chars[end + 1..].iter().position(|&c| c == ']') {
-                        i = end + 1 + rel_close + 1;
+                    if let Some(close_idx) = find_matching_bracket(&chars, end) {
+                        let cmd: String = chars[i + 1..end].iter().collect();
+                        let inner: String = chars[end + 1..close_idx].iter().collect();
+                        if cmd != "n" || is_valid_lowercase_n_bracket_inner(&inner) {
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    }
+                } else if end - (i + 1) <= 6 && end < chars.len() && chars[end] == '<' {
+                    if let Some(close_idx) = find_matching_angle(&chars, end) {
+                        i = close_idx + 1;
                         continue;
                     }
                 }
@@ -435,19 +680,166 @@ pub fn try_repair_renpy_markup(original: &str, translated: &str) -> Option<Strin
     }
 }
 
-pub fn check_control_token_mismatch(original: &str, translated: &str) -> Option<String> {
-    let orig_tokens = extract_control_tokens(original);
-    let mut missing = Vec::new();
-    if !orig_tokens.is_empty() {
-        let trans_tokens = extract_control_tokens(translated);
-        for tok in orig_tokens {
-            // Ignore literal newline `\n` when the model emits actual newline char
-            if tok == "\\n" && translated.contains('\n') {
-                continue;
+fn normalize_critical_token_key(tok: &str) -> String {
+    // Allow ASCII case-insensitive match ONLY for standard single-letter numeric RPG Maker codes
+    // (`\n[1]` <-> `\N[1]`, `\p[1]` <-> `\P[1]`, `\v[1]` <-> `\V[1]`, `\c[2]` <-> `\C[2]`, `\i[3]` <-> `\I[3]`).
+    let bytes = tok.as_bytes();
+    if bytes.len() >= 5
+        && bytes[0] == b'\\'
+        && matches!(
+            bytes[1].to_ascii_lowercase(),
+            b'n' | b'p' | b'v' | b'c' | b'i'
+        )
+        && bytes[2] == b'['
+        && bytes[bytes.len() - 1] == b']'
+        && bytes[3..bytes.len() - 1].iter().all(|b| b.is_ascii_digit())
+    {
+        return tok.to_ascii_uppercase();
+    }
+    tok.to_string()
+}
+
+/// Checks whether critical parameterized/structural control codes (e.g. `\N[n]`, `\n[n]`,
+/// `\P[n]`, `\V[n]`, `\C[n]`, `\I[n]`, `\n<...>`, `\name[...]`, `\FF[...]`, `\cself[...]`,
+/// `\cdb[...]`, `%1`, `%s`, `[tag]`, `{tag}`) were lost, split, or corrupted during translation.
+/// Non-fatal timing/pause codes (`\.`, `\|`, `\!`, `\^`, `\<`, `\>`, `\g`, `\G`, standalone `\n`, etc.)
+/// are intentionally NOT treated as fatal here (they remain warning-only in `check_control_token_mismatch`).
+pub fn check_critical_control_code_corruption(original: &str, translated: &str) -> Option<String> {
+    let mut orig_parsed = Vec::new();
+    parse_control_tokens_into(original, &mut orig_parsed, 0);
+    let mut trans_parsed = Vec::new();
+    parse_control_tokens_into(translated, &mut trans_parsed, 0);
+
+    let mut orig_exact_counts: HashMap<String, (usize, String)> = HashMap::new();
+    let mut orig_wrapper_counts: HashMap<(String, char), usize> = HashMap::new();
+    for tok in &orig_parsed {
+        match tok {
+            ParsedControlToken::CriticalExact(s) => {
+                let key = normalize_critical_token_key(s);
+                let entry = orig_exact_counts
+                    .entry(key)
+                    .or_insert_with(|| (0, s.clone()));
+                entry.0 += 1;
             }
-            if !trans_tokens.contains(&tok) && !translated.contains(&tok) {
-                if !missing.contains(&tok) {
-                    missing.push(tok);
+            ParsedControlToken::CriticalWrapper(prefix, close) => {
+                *orig_wrapper_counts
+                    .entry((prefix.clone(), *close))
+                    .or_insert(0) += 1;
+            }
+            ParsedControlToken::NonFatal(_) => {}
+        }
+    }
+
+    let mut trans_exact_counts: HashMap<String, (usize, String)> = HashMap::new();
+    let mut trans_wrapper_counts: HashMap<(String, char), usize> = HashMap::new();
+    for tok in &trans_parsed {
+        match tok {
+            ParsedControlToken::CriticalExact(s) => {
+                let key = normalize_critical_token_key(s);
+                let entry = trans_exact_counts
+                    .entry(key)
+                    .or_insert_with(|| (0, s.clone()));
+                entry.0 += 1;
+            }
+            ParsedControlToken::CriticalWrapper(prefix, close) => {
+                *trans_wrapper_counts
+                    .entry((prefix.clone(), *close))
+                    .or_insert(0) += 1;
+            }
+            ParsedControlToken::NonFatal(_) => {}
+        }
+    }
+
+    let mut missing = Vec::new();
+    for tok in &orig_parsed {
+        match tok {
+            ParsedControlToken::CriticalExact(s) => {
+                let key = normalize_critical_token_key(s);
+                let need = orig_exact_counts.get(&key).map(|v| v.0).unwrap_or(0);
+                let have = trans_exact_counts.get(&key).map(|v| v.0).unwrap_or(0);
+                if have < need && !missing.contains(s) {
+                    missing.push(s.clone());
+                }
+            }
+            ParsedControlToken::CriticalWrapper(prefix, close) => {
+                let need = orig_wrapper_counts
+                    .get(&(prefix.clone(), *close))
+                    .copied()
+                    .unwrap_or(0);
+                let have = trans_wrapper_counts
+                    .get(&(prefix.clone(), *close))
+                    .copied()
+                    .unwrap_or(0);
+                let label = format!("{prefix}...{close}");
+                if have < need && !missing.contains(&label) {
+                    missing.push(label);
+                }
+            }
+            ParsedControlToken::NonFatal(_) => {}
+        }
+    }
+
+    if !missing.is_empty() {
+        return Some(format!("关键控制符丢失或损坏: {}", missing.join(", ")));
+    }
+
+    // Reject hallucinated extra backslash/printf critical control codes not present in original.
+    let mut extra = Vec::new();
+    for tok in &trans_parsed {
+        match tok {
+            ParsedControlToken::CriticalExact(s) => {
+                if !s.starts_with('\\') && !s.starts_with('%') {
+                    continue;
+                }
+                let key = normalize_critical_token_key(s);
+                if !orig_exact_counts.contains_key(&key) && !extra.contains(s) {
+                    extra.push(s.clone());
+                }
+            }
+            ParsedControlToken::CriticalWrapper(prefix, close) => {
+                if !orig_wrapper_counts.contains_key(&(prefix.clone(), *close)) {
+                    let label = format!("{prefix}...{close}");
+                    if !extra.contains(&label) {
+                        extra.push(label);
+                    }
+                }
+            }
+            ParsedControlToken::NonFatal(_) => {}
+        }
+    }
+    if !extra.is_empty() {
+        return Some(format!("非法新增关键控制符: {}", extra.join(", ")));
+    }
+
+    None
+}
+
+pub fn check_control_token_mismatch(original: &str, translated: &str) -> Option<String> {
+    if let Some(crit) = check_critical_control_code_corruption(original, translated) {
+        return Some(crit);
+    }
+    let mut orig_parsed = Vec::new();
+    parse_control_tokens_into(original, &mut orig_parsed, 0);
+    let mut missing = Vec::new();
+    if !orig_parsed.is_empty() {
+        let mut trans_parsed = Vec::new();
+        parse_control_tokens_into(translated, &mut trans_parsed, 0);
+        let trans_nonfatal: Vec<String> = trans_parsed
+            .into_iter()
+            .filter_map(|t| match t {
+                ParsedControlToken::NonFatal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        for tok in orig_parsed {
+            if let ParsedControlToken::NonFatal(s) = tok {
+                // Ignore literal newline `\n` when the model emits actual newline char
+                if s == "\\n" && translated.contains('\n') {
+                    continue;
+                }
+                if !trans_nonfatal.contains(&s) && !translated.contains(&s) && !missing.contains(&s)
+                {
+                    missing.push(s);
                 }
             }
         }
@@ -457,6 +849,181 @@ pub fn check_control_token_mismatch(original: &str, translated: &str) -> Option<
     } else {
         Some(format!("缺少控制符: {}", missing.join(", ")))
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProtectedTextPlan {
+    sent_text: String,
+    leading_prefix: String,
+    trailing_suffix: String,
+    normalized_lower_n_brackets: Vec<String>,
+    normalized_lower_n_angle: bool,
+}
+
+fn is_opaque_strippable_plugin_cmd(cmd: &str) -> bool {
+    if cmd.len() < 2 {
+        return false;
+    }
+    // Never strip WOLF RPG value/variable codes or display-name/ruby commands from the sentence body
+    // because they carry inline grammatical meaning (noun/value/speaker/ruby).
+    let low = cmd.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "cself" | "csave" | "cdb" | "udb" | "sdb" | "sys" | "font" | "name" | "ruby" | "rb"
+    )
+}
+
+fn match_leading_opaque_control_span(chars: &[char], start: usize) -> Option<usize> {
+    if start + 1 >= chars.len() || chars[start] != '\\' {
+        return None;
+    }
+    let next = chars[start + 1];
+    if !next.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut end = start + 2;
+    while end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
+        end += 1;
+    }
+    let cmd: String = chars[start + 1..end].iter().collect();
+    if end < chars.len() && chars[end] == '[' {
+        if let Some(close_idx) = find_matching_bracket(chars, end) {
+            let inner: String = chars[end + 1..close_idx].iter().collect();
+            if is_opaque_strippable_plugin_cmd(&cmd) && !inner.is_empty() {
+                return Some(close_idx + 1);
+            }
+            if is_name_bracket_cmd(&cmd) && !inner.trim().is_empty() && !inner_has_plain_translatable_text(&inner) {
+                return Some(close_idx + 1);
+            }
+        }
+    } else if cmd.len() <= 6 && end < chars.len() && chars[end] == '<' {
+        if let Some(close_idx) = find_matching_angle(chars, end) {
+            let inner: String = chars[end + 1..close_idx].iter().collect();
+            if !inner.trim().is_empty() && !inner_has_plain_translatable_text(&inner) {
+                return Some(close_idx + 1);
+            }
+        }
+    }
+    None
+}
+
+/// Pre-send protection for tricky RPG Maker / plugin control codes:
+/// 1. Strips leading/trailing pure opaque plugin/namebox tags (e.g. `\FFF[...]`, `\FF[...]`, `\FH[ON]`, `\AA[N]`, `\n<\n[1]>`)
+///    and re-attaches them verbatim after translation.
+/// 2. Temporarily normalizes lowercase `\n[digits]` -> `\N[digits]` (and `\n<` -> `\N<`) when non-colliding
+///    so LLMs do not confuse `\n` with a newline escape and split `\n` from `[1]` or `<...>`.
+fn protect_control_codes_for_send(original: &str) -> ProtectedTextPlan {
+    let chars: Vec<char> = original.chars().collect();
+    let mut prefix_end = 0usize;
+    while let Some(next_pos) = match_leading_opaque_control_span(&chars, prefix_end) {
+        prefix_end = next_pos;
+    }
+
+    // Also strip trailing pure opaque plugin codes (e.g. `\FF[close]\FH[OFF]`).
+    let mut suffix_start = chars.len();
+    loop {
+        if suffix_start <= prefix_end {
+            break;
+        }
+        // Scan backwards for a backslash starting an opaque span that ends exactly at `suffix_start`.
+        let mut found_start = None;
+        let search_floor = suffix_start.saturating_sub(196).max(prefix_end);
+        for cand in (search_floor..suffix_start).rev() {
+            if chars[cand] == '\\' {
+                if let Some(span_end) = match_leading_opaque_control_span(&chars, cand) {
+                    if span_end == suffix_start {
+                        found_start = Some(cand);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(st) = found_start {
+            suffix_start = st;
+        } else {
+            break;
+        }
+    }
+
+    let (leading_prefix, core_slice, trailing_suffix) = if prefix_end < suffix_start {
+        let core_candidate: String = chars[prefix_end..suffix_start].iter().collect();
+        if !core_candidate.trim().is_empty() && has_translatable_letters_or_cjk(&core_candidate) {
+            (
+                chars[..prefix_end].iter().collect(),
+                core_candidate,
+                chars[suffix_start..].iter().collect(),
+            )
+        } else {
+            (String::new(), original.to_string(), String::new())
+        }
+    } else {
+        (String::new(), original.to_string(), String::new())
+    };
+
+    // Disambiguate lowercase `\n[digits]` -> `\N[digits]` when the core doesn't already contain `\N[digits]`.
+    let core_chars: Vec<char> = core_slice.chars().collect();
+    let mut sent = String::with_capacity(core_slice.len());
+    let mut normalized_lower_n_brackets = Vec::new();
+    let has_upper_n_angle = core_slice.contains("\\N<");
+    let mut normalized_lower_n_angle = false;
+    let mut i = 0usize;
+    while i < core_chars.len() {
+        if core_chars[i] == '\\' && i + 2 < core_chars.len() && core_chars[i + 1] == 'n' {
+            if core_chars[i + 2] == '[' {
+                if let Some(close_idx) = find_matching_bracket(&core_chars, i + 2) {
+                    let inner: String = core_chars[i + 3..close_idx].iter().collect();
+                    if inner.chars().all(|c| c.is_ascii_digit()) && !inner.is_empty() {
+                        let upper = format!("\\N[{inner}]");
+                        if !core_slice.contains(&upper) {
+                            sent.push_str(&upper);
+                            if !normalized_lower_n_brackets.contains(&inner) {
+                                normalized_lower_n_brackets.push(inner);
+                            }
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    }
+                }
+            } else if core_chars[i + 2] == '<'
+                && !has_upper_n_angle
+                && find_matching_angle(&core_chars, i + 2).is_some()
+            {
+                sent.push_str("\\N<");
+                normalized_lower_n_angle = true;
+                i += 3;
+                continue;
+            }
+        }
+        sent.push(core_chars[i]);
+        i += 1;
+    }
+
+    ProtectedTextPlan {
+        sent_text: sent,
+        leading_prefix,
+        trailing_suffix,
+        normalized_lower_n_brackets,
+        normalized_lower_n_angle,
+    }
+}
+
+fn restore_protected_control_codes(plan: &ProtectedTextPlan, translated: &str) -> String {
+    let mut restored = translated.to_string();
+    for digits in &plan.normalized_lower_n_brackets {
+        let upper = format!("\\N[{digits}]");
+        let lower = format!("\\n[{digits}]");
+        restored = restored.replace(&upper, &lower);
+    }
+    if plan.normalized_lower_n_angle {
+        restored = restored.replace("\\N<", "\\n<");
+    }
+    if !plan.leading_prefix.is_empty() && !restored.starts_with(&plan.leading_prefix) {
+        restored = format!("{}{restored}", plan.leading_prefix);
+    }
+    if !plan.trailing_suffix.is_empty() && !restored.ends_with(&plan.trailing_suffix) {
+        restored.push_str(&plan.trailing_suffix);
+    }
+    restored
 }
 
 pub fn contains_kana(s: &str) -> bool {
@@ -492,11 +1059,25 @@ pub fn latin_word_count(s: &str) -> usize {
 
 pub fn is_standalone_speaker_context(ctx: &str) -> bool {
     let c = ctx.trim();
-    matches!(
+    if matches!(
         c,
-        "speaker" | "renpy.who" | "tyrano.speaker" | "wolf.speaker" | "srpg.speaker"
+        "speaker"
+            | "renpy.who"
+            | "tyrano.speaker"
+            | "wolf.speaker"
+            | "srpg.speaker"
+            | "window.actorName"
+            | "window.partyName"
+            | "Window_Base.actor_name"
+            | "Window_Base.party_member_name"
     ) || c.starts_with("Character:")
-        || c.starts_with("Actors.")
+        || c.ends_with(" speaker")
+    {
+        return true;
+    }
+    // Match Actors database name fields only (e.g. `Actors.json#1.name`, `Actors.1.name`, `Actors#1.name`),
+    // never `.profile` / `.nickname` / `.description` / `.note`.
+    (c.starts_with("Actors.") || c.starts_with("Actors#")) && c.ends_with(".name")
 }
 
 pub fn is_common_english_ui_word(s: &str) -> bool {
@@ -837,39 +1418,29 @@ pub fn has_translatable_kinship_or_role(s: &str) -> bool {
     if t.is_empty() {
         return false;
     }
+    // Only include Japanese terms that contain kana or differ from Simplified Chinese.
+    // Identical CJK words (e.g. 少女, 幼女, 少年, 王子, 巫女, 国王, 兵士, 市民, 青年, 老人, 父, 母, 兄, 弟, 妹)
+    // are already valid Simplified Chinese and must NOT be rejected as untranslated_echo.
     const JA_TERMS: &[&str] = &[
         "お父さん",
         "お父様",
-        "父",
         "パパ",
         "お母さん",
         "お母様",
-        "母",
         "ママ",
         "おじさん",
         "おじさま",
-        "叔父",
-        "伯父",
         "おばさん",
         "おばさま",
-        "叔母",
-        "伯母",
         "お兄さん",
         "お兄ちゃん",
-        "兄",
         "兄貴",
         "お姉さん",
         "お姉ちゃん",
-        "姉",
-        "弟",
-        "妹",
         "おじいさん",
         "おじいちゃん",
-        "祖父",
         "おばあさん",
         "おばあちゃん",
-        "祖母",
-        "先生",
         "医者",
         "看護師",
         "校長",
@@ -879,43 +1450,21 @@ pub fn has_translatable_kinship_or_role(s: &str) -> bool {
         "クラスメイト",
         "同級生",
         "友達",
-        "友人",
-        "上司",
-        "部下",
         "社長",
         "店長",
         "店員",
-        "店主",
         "執事",
         "メイド",
         "女中",
-        "使用人",
         "王様",
-        "国王",
-        "王妃",
-        "王子",
-        "王女",
-        "姫",
         "騎士",
-        "兵士",
         "衛兵",
         "門番",
         "村人",
         "町人",
         "住民",
-        "市民",
-        "通行人",
-        "客",
-        "男",
-        "女",
-        "少年",
-        "少女",
-        "青年",
-        "老人",
-        "老婆",
         "子供",
         "謎の声",
-        "声",
         "誰か",
         "みんな",
         "全員",
@@ -923,7 +1472,10 @@ pub fn has_translatable_kinship_or_role(s: &str) -> bool {
         "語り手",
         "システム",
     ];
-    if JA_TERMS.iter().any(|term| t == *term || t.ends_with(term)) {
+    const JA_EXACT_ONLY_TERMS: &[&str] = &["姉", "姫"];
+    if JA_EXACT_ONLY_TERMS.contains(&t)
+        || JA_TERMS.iter().any(|term| t == *term || t.ends_with(term))
+    {
         return true;
     }
 
@@ -1053,6 +1605,124 @@ pub fn resolve_effective_source_lang(
     }
 }
 
+fn is_foreign_proper_name_script(s: &str) -> bool {
+    !contains_kana(s)
+        && !contains_hangul(s)
+        && !contains_cjk_hanzi(s)
+        && (latin_word_count(s) > 0 || contains_cyrillic(s))
+}
+
+fn extract_latin_words(s: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphabetic() {
+            cur.push(ch);
+        } else {
+            if cur.len() >= 2 {
+                words.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if cur.len() >= 2 {
+        words.push(cur);
+    }
+    words
+}
+
+fn is_common_untranslated_brand_word(word: &str) -> bool {
+    matches!(
+        word,
+        "Windows"
+            | "Steam"
+            | "YouTube"
+            | "Twitter"
+            | "Google"
+            | "Discord"
+            | "Android"
+            | "Linux"
+            | "Switch"
+            | "Excel"
+            | "Chrome"
+            | "Safari"
+            | "Firefox"
+            | "GitHub"
+            | "Pixiv"
+            | "Patreon"
+            | "Fanbox"
+            | "PlayStation"
+            | "Nintendo"
+            | "Facebook"
+            | "Instagram"
+            | "Telegram"
+            | "TikTok"
+            | "Unity"
+            | "Unreal"
+    )
+}
+
+fn is_short_all_caps_acronym(word: &str) -> bool {
+    word.len() <= 4 && word.chars().all(|c| c.is_ascii_uppercase())
+}
+
+fn is_title_case_latin_name(word: &str) -> bool {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_uppercase()
+        && word.len() >= 3
+        && chars.all(|c| c.is_ascii_lowercase())
+}
+
+fn check_unprompted_romanized_japanese(
+    original: &str,
+    translated: &str,
+    term_glossary: Option<&HashMap<String, String>>,
+) -> Option<&'static str> {
+    let orig_clean = strip_control_tokens_keep_wrapper_text(original, true);
+    if !contains_kana(&orig_clean) || latin_word_count(&orig_clean) > 0 {
+        return None;
+    }
+    let trans_clean = strip_control_tokens_keep_wrapper_text(translated, true);
+    let trans_words = extract_latin_words(&trans_clean);
+    if trans_words.is_empty() {
+        return None;
+    }
+    let mut glossary_allowed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if let Some(glossary) = term_glossary {
+        for (k, v) in glossary {
+            let kt = k.trim();
+            if !kt.is_empty() && original.contains(kt) {
+                for w in extract_latin_words(v) {
+                    glossary_allowed.insert(w.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let unexpected: Vec<String> = trans_words
+        .into_iter()
+        .filter(|w| {
+            !glossary_allowed.contains(&w.to_ascii_lowercase()) && !is_short_all_caps_acronym(w)
+        })
+        .collect();
+    if unexpected.is_empty() {
+        return None;
+    }
+    if !contains_cjk_hanzi(&trans_clean) {
+        return Some("japanese_romanized_name");
+    }
+    if unexpected
+        .iter()
+        .any(|w| is_title_case_latin_name(w) && !is_common_untranslated_brand_word(w))
+    {
+        return Some("japanese_romanized_name_mixed");
+    }
+    None
+}
+
 pub fn check_translation_quality_issue(
     original: &str,
     translated: &str,
@@ -1060,8 +1730,29 @@ pub fn check_translation_quality_issue(
     context: &str,
     preserve_names: bool,
 ) -> Option<&'static str> {
+    check_translation_quality_issue_with_glossary(
+        original,
+        translated,
+        target_lang,
+        context,
+        preserve_names,
+        None,
+    )
+}
+
+pub fn check_translation_quality_issue_with_glossary(
+    original: &str,
+    translated: &str,
+    target_lang: &str,
+    context: &str,
+    preserve_names: bool,
+    term_glossary: Option<&HashMap<String, String>>,
+) -> Option<&'static str> {
     if check_renpy_markup_safety(original, translated, is_renpy_context(context)).is_some() {
         return Some("markup_corruption");
+    }
+    if check_critical_control_code_corruption(original, translated).is_some() {
+        return Some("critical_control_code_corruption");
     }
     if !target_lang.trim().to_ascii_lowercase().starts_with("zh") {
         return None;
@@ -1069,13 +1760,21 @@ pub fn check_translation_quality_issue(
     if !contains_kana(original) && contains_kana(translated) {
         return Some("japanese_kana_leak");
     }
+    if let Some(rom_issue) = check_unprompted_romanized_japanese(original, translated, term_glossary)
+    {
+        return Some(rom_issue);
+    }
     let o = original.trim();
     let t = translated.trim();
     if !o.is_empty() && t.eq_ignore_ascii_case(o) {
         if has_translatable_kinship_or_role(o) {
             return Some("untranslated_echo");
         }
-        if preserve_names && is_standalone_speaker_context(context) && !is_common_english_ui_word(o)
+        let foreign_name_script = is_foreign_proper_name_script(o);
+        if preserve_names
+            && foreign_name_script
+            && is_standalone_speaker_context(context)
+            && !is_common_english_ui_word(o)
         {
             return None;
         }
@@ -1088,7 +1787,7 @@ pub fn check_translation_quality_issue(
         if short_upper_token {
             return None;
         }
-        if preserve_names && looks_like_standalone_person_name(o) {
+        if preserve_names && foreign_name_script && looks_like_standalone_person_name(o) {
             return None;
         }
         if contains_kana(o)
@@ -1104,9 +1803,9 @@ pub fn check_translation_quality_issue(
 }
 
 pub fn build_quality_retry_instruction(target_lang: &str) -> String {
-    let base = "【质量纠错重试】上一轮输出存在控制符/变量插值损坏（如把 [mom] 译成 [妈]、丢失或破坏 {i}...{/i}、或擅自新增 []/{}）或质量异常。请严格保留原文中的全部 [...] 变量名、{...} 标签与控制符一字不改，严禁翻译括号内名称或新增括号。";
+    let base = "【质量纠错重试】上一轮输出存在控制符/变量插值损坏（如把 \\n[1] 拆成 \\n 与 [1]、丢失 \\N[1]/\\P[1]/\\V[1]/\\n<...>/\\name[...]/\\FF[...]/%1/%s、把 [mom] 译成 [妈]、丢失或破坏 {i}...{/i}、或擅自新增 []/{}）或质量异常。请严格保留原文全部控制符、参数占位符与标签一字不改；特别注意 \\n[1] 是角色名占位符、\\n<...> 是人名框标签，绝不是换行符，严禁拆开或丢弃，严禁翻译方括号/花括号内的变量名或标签名。";
     if target_lang.trim().to_ascii_lowercase().starts_with("zh") {
-        format!("{base}同时请将全部条目完整翻译为自然流畅的简体中文，严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子、界面词或亲属/职业/身份称谓词（如 Daddy、Father、Uncle、Mom、Doctor、Guard 等必须翻译为中文）。")
+        format!("{base}同时请将全部条目完整翻译为自然流畅的简体中文：日文假名/汉字角色名（如 プラネッタ、サテラ 等）必须自然音译或意译为中文，严禁改写为英文/罗马音名字（如 Planetta、Satella），严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子、界面词或亲属/职业/身份称谓词（如 Daddy、Father、Uncle、Mom、Doctor、Guard 等必须翻译为中文）。")
     } else {
         format!("{base}请将全部条目完整且忠实地翻译为目标语言（{target_lang}），严禁原样照抄未翻译语句。")
     }
@@ -1160,7 +1859,7 @@ pub fn build_batch_prompts_with_context(
         sys.push_str("\n\n");
     }
     let zh_rule = if target_lang.trim().to_ascii_lowercase().starts_with("zh") {
-        "\n         4. 目标语言为中文：无论原文是英文、俄文、日文还是混合多语种，均须完整翻译为自然流畅的中文；严禁输出日文假名，严禁对普通句子或界面词原样照抄外文。"
+        "\n         4. 目标语言为中文：无论原文是英文、俄文、日文还是混合多语种，均须完整翻译为自然流畅的中文；日文假名/汉字角色名与专有名词必须自然音译或意译为中文，严禁改写为英文/罗马音名字（除非术语表明确指定）；严禁输出日文假名，严禁对普通句子或界面词原样照抄外文。"
     } else {
         ""
     };
@@ -1169,7 +1868,7 @@ pub fn build_batch_prompts_with_context(
          输出要求：\n\
          1. 仅返回合法的 JSON 对象，键名必须与输入 JSON 的数字字符串键名完全一致（例如 \"0\", \"1\"），值为对应译文字符串。\n\
          2. 不要输出 Markdown 代码块标记或任何解释。\n\
-         3. 严格保留全部控制符、变量插值与文本标签（如 \\N[1]、\\C[2]、\\cself[0]、\\s[1]、\\v[2]、\\cdb[0:0:0]、\\f[1]、\\r[汉字,注音]、\\@、\\n、[mom]、[r]、%1、{{var}}、{{i}}...{{/i}} 等）及原有换行位置；严禁翻译方括号 [] 或花括号 {{}} 内的变量名/标签名，也严禁自行添加原文没有的 [] 或 {{}}。{zh_rule}"
+         3. 严格保留全部控制符、变量插值、插件指令与文本标签（如 \\N[1]、\\n[1]、\\P[1]、\\V[1]、\\C[2]、\\I[1]、\\n<角色名>、\\n<\\n[1]>、\\name[...]、\\ruby[...]、\\r[汉字,注音]、\\<、\\>、\\g、\\G、\\FF[...]、\\FFF[...]、\\FH[...]、\\AA[...]、\\cself[0]、\\s[1]、\\v[2]、\\cdb[0:0:0]、\\f[1]、\\@、\\n、[mom]、[r]、%1、%s、{{var}}、{{i}}...{{/i}} 等）及原有换行位置；注意 \\n[数字] 是角色名占位符、\\n<...> 是人名框标签，均不是换行符，严禁将 \\n 与 [数字] 或 <...> 拆开；对于 \\n<日文名>/\\name[日文名] 仅翻译括号内文本并保留外层标签；严禁翻译方括号 [] 或花括号 {{}} 内的变量名/插件参数/标签名，也严禁自行添加原文没有的 [] 或 {{}}。{zh_rule}"
     ));
 
     if !matched_terms.is_empty() {
@@ -2012,6 +2711,7 @@ fn translate_batch_recursive<'a>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn translate_batch(
     provider: &AiProviderConfig,
     api_key: &str,
@@ -2020,6 +2720,7 @@ pub async fn translate_batch(
     target_lang: &str,
     items: &[BatchTranslateItem],
     term_glossary: &HashMap<String, String>,
+    preserve_character_names: bool,
 ) -> Result<BatchTranslateOutput, CoreError> {
     translate_batch_with_context(
         provider,
@@ -2031,6 +2732,7 @@ pub async fn translate_batch(
         term_glossary,
         &[],
         "",
+        preserve_character_names,
     )
     .await
 }
@@ -2046,6 +2748,7 @@ pub async fn translate_batch_with_context(
     term_glossary: &HashMap<String, String>,
     previous_context: &[PreviousContextLine],
     prompt_preset: &str,
+    preserve_character_names: bool,
 ) -> Result<BatchTranslateOutput, CoreError> {
     if items.is_empty() {
         return Ok(BatchTranslateOutput::default());
@@ -2063,29 +2766,55 @@ pub async fn translate_batch_with_context(
             previous_context
         };
 
-    let mut translations = translate_batch_recursive(
+    let mut protection_plans: HashMap<usize, ProtectedTextPlan> = HashMap::with_capacity(items.len());
+    let protected_items: Vec<BatchTranslateItem> = items
+        .iter()
+        .map(|item| {
+            let plan = protect_control_codes_for_send(&item.original);
+            let sent = plan.sent_text.clone();
+            protection_plans.insert(item.index, plan);
+            BatchTranslateItem {
+                index: item.index,
+                original: sent,
+                context: item.context.clone(),
+            }
+        })
+        .collect();
+
+    let raw_translations = translate_batch_recursive(
         provider,
         api_key,
         system_template,
         source_lang,
         target_lang,
-        items,
+        &protected_items,
         term_glossary,
         effective_context,
     )
     .await?;
 
-    let preserve_names = system_template.contains("一律保留原文不音译");
+    let mut translations: HashMap<usize, String> = raw_translations
+        .into_iter()
+        .map(|(idx, tr)| {
+            let restored = protection_plans
+                .get(&idx)
+                .map(|plan| restore_protected_control_codes(plan, &tr))
+                .unwrap_or(tr);
+            (idx, restored)
+        })
+        .collect();
+
     let retry_items: Vec<BatchTranslateItem> = items
         .iter()
         .filter(|item| {
             translations.get(&item.index).is_some_and(|tr| {
-                check_translation_quality_issue(
+                check_translation_quality_issue_with_glossary(
                     &item.original,
                     tr,
                     target_lang,
                     &item.context,
-                    preserve_names,
+                    preserve_character_names,
+                    Some(term_glossary),
                 )
                 .is_some()
             })
@@ -2094,6 +2823,17 @@ pub async fn translate_batch_with_context(
         .collect();
 
     if !retry_items.is_empty() {
+        let protected_retry_items: Vec<BatchTranslateItem> = retry_items
+            .iter()
+            .map(|item| BatchTranslateItem {
+                index: item.index,
+                original: protection_plans
+                    .get(&item.index)
+                    .map(|p| p.sent_text.clone())
+                    .unwrap_or_else(|| item.original.clone()),
+                context: item.context.clone(),
+            })
+            .collect();
         let retry_sys = format!(
             "{system_template}\n\n{}",
             build_quality_retry_instruction(target_lang)
@@ -2105,7 +2845,7 @@ pub async fn translate_batch_with_context(
             &retry_sys,
             source_lang,
             target_lang,
-            &retry_items,
+            &protected_retry_items,
             term_glossary,
             effective_context,
             Some(retry_temp),
@@ -2119,34 +2859,52 @@ pub async fn translate_batch_with_context(
             recovered.entry(k).or_insert(v);
         }
         for item in &retry_items {
-            if let Some(new_tr) = recovered.get(&item.index) {
-                if check_translation_quality_issue(
+            if let Some(new_tr_raw) = recovered.get(&item.index) {
+                let new_tr = protection_plans
+                    .get(&item.index)
+                    .map(|plan| restore_protected_control_codes(plan, new_tr_raw))
+                    .unwrap_or_else(|| new_tr_raw.clone());
+                if check_translation_quality_issue_with_glossary(
                     &item.original,
-                    new_tr,
+                    &new_tr,
                     target_lang,
                     &item.context,
-                    preserve_names,
+                    preserve_character_names,
+                    Some(term_glossary),
                 )
                 .is_none()
                 {
-                    translations.insert(item.index, new_tr.clone());
+                    translations.insert(item.index, new_tr);
                     continue;
                 }
             }
             if let Some(existing_tr) = translations.get(&item.index).cloned() {
-                if let Some(issue) = check_translation_quality_issue(
+                if let Some(issue) = check_translation_quality_issue_with_glossary(
                     &item.original,
                     &existing_tr,
                     target_lang,
                     &item.context,
-                    preserve_names,
+                    preserve_character_names,
+                    Some(term_glossary),
                 ) {
                     if issue == "markup_corruption" {
-                        if let Some(repaired) = try_repair_renpy_markup(&item.original, &existing_tr) {
-                            translations.insert(item.index, repaired);
+                        if let Some(repaired) = try_repair_renpy_markup(&item.original, &existing_tr)
+                        {
+                            if check_critical_control_code_corruption(&item.original, &repaired)
+                                .is_none()
+                            {
+                                translations.insert(item.index, repaired);
+                            } else {
+                                translations.remove(&item.index);
+                            }
                         } else {
                             translations.remove(&item.index);
                         }
+                    } else if issue == "critical_control_code_corruption"
+                        || issue == "japanese_romanized_name"
+                        || issue == "japanese_romanized_name_mixed"
+                    {
+                        translations.remove(&item.index);
                     } else {
                         let drop_echo = issue == "japanese_kana_leak"
                             || latin_word_count(&item.original) >= 2
@@ -2198,6 +2956,7 @@ pub async fn test_provider_connection(
         target_lang,
         &sample_items,
         &empty_terms,
+        false,
     )
     .await
     {
@@ -2484,14 +3243,62 @@ mod tests {
             check_translation_quality_issue("Stephen King", "Stephen King", "zh-CN", "speaker", true),
             None
         );
+        // Japanese character names MUST be translated (never preserved as raw kana or romanized to English),
+        // while foreign Latin/Cyrillic proper names remain preserved when preserve_names=true.
         assert_eq!(
             check_translation_quality_issue("アリス", "アリス", "zh-CN", "speaker", true),
+            Some("untranslated_echo")
+        );
+        assert_eq!(
+            check_translation_quality_issue("プラネッタ", "Planetta", "zh-CN", "drawText", true),
+            Some("japanese_romanized_name")
+        );
+        assert_eq!(
+            check_translation_quality_issue("プラネッタの服", "Planetta的衣服", "zh-CN", "drawText", true),
+            Some("japanese_romanized_name_mixed")
+        );
+        assert_eq!(
+            check_translation_quality_issue("プラネッタ", "普拉涅塔", "zh-CN", "drawText", true),
             None
         );
         assert_eq!(
             check_translation_quality_issue("Helen", "Helen", "zh-CN", "speaker", true),
             None
         );
+        assert_eq!(
+            check_translation_quality_issue("Иван", "Иван", "zh-CN", "window.actorName", true),
+            None
+        );
+        assert_eq!(
+            check_translation_quality_issue("Helen", "Helen", "zh-CN", "Map001.json.E1 speaker", true),
+            None
+        );
+        assert_eq!(
+            check_translation_quality_issue("Helen", "Helen", "zh-CN", "Actors.json#1.name", true),
+            None
+        );
+        // Actors.profile / nickname / note must NOT be treated as standalone speaker contexts
+        assert!(is_standalone_speaker_context("Actors.json#1.name"));
+        assert!(is_standalone_speaker_context("Actors.1.name"));
+        assert!(is_standalone_speaker_context("Map001.E1 speaker"));
+        assert!(is_standalone_speaker_context("window.actorName"));
+        assert!(is_standalone_speaker_context("window.partyName"));
+        assert!(!is_standalone_speaker_context("Actors.json#1.profile"));
+        assert!(!is_standalone_speaker_context("Actors.json#1.nickname"));
+        assert!(!is_standalone_speaker_context("Actors.json#1.note"));
+        assert!(!is_standalone_speaker_context("Actors.1.description"));
+
+        // Identical Simplified Chinese kanji kinship/role words must NOT be rejected as untranslated_echo
+        for identical_cjk in ["少女", "幼女", "少年", "王子", "巫女", "国王", "兵士"] {
+            assert!(
+                !has_translatable_kinship_or_role(identical_cjk),
+                "{identical_cjk} is valid Simplified Chinese and must not trigger kinship echo"
+            );
+            assert_eq!(
+                check_translation_quality_issue(identical_cjk, identical_cjk, "zh-CN", "drawText", true),
+                None
+            );
+        }
     }
 
     #[test]
@@ -2831,6 +3638,7 @@ mod tests {
             &HashMap::new(),
             &prev,
             "rpg",
+            true,
         )
         .await
         .unwrap();
@@ -2847,6 +3655,7 @@ mod tests {
             &HashMap::new(),
             &prev,
             "rpg",
+            true,
         )
         .await
         .unwrap();
@@ -2855,5 +3664,190 @@ mod tests {
         assert_eq!(recorded.len(), 2);
         assert!(recorded[0].contains("准备好了吗？"), "general LLM must receive previous context");
         assert!(!recorded[1].contains("准备好了吗？"), "SakuraLLM must skip previous context");
+    }
+
+    #[test]
+    fn extended_control_codes_protection_and_tiered_check() {
+        // Lowercase \n[1], \n<...>, nested \n<\n[1]>, \name[...], \ruby[...], \<, \>, \g, multi-letter plugin codes
+        let tokens = extract_control_tokens(
+            "\\FFF[stand_01]\\FH[ON]\\AA[N]\\n<\\n[1]>\\n[1]と\\name[プラネッタ]\\ruby[魔術,まじゅつ]\\<\\>\\g",
+        );
+        assert!(tokens.contains(&"\\FFF[stand_01]".to_string()));
+        assert!(tokens.contains(&"\\FH[ON]".to_string()));
+        assert!(tokens.contains(&"\\AA[N]".to_string()));
+        assert!(tokens.contains(&"\\n<\\n[1]>".to_string()));
+        assert!(tokens.contains(&"\\n[1]".to_string()));
+        assert!(tokens.contains(&"\\name[...]".to_string()));
+        assert!(tokens.contains(&"\\<".to_string()));
+        assert!(tokens.contains(&"\\>".to_string()));
+        assert!(tokens.contains(&"\\g".to_string()));
+        assert!(!tokens.contains(&"\\n".to_string()), "must not misparse \\n[1] or \\n<...> as \\n");
+
+        // Standalone \n in WOLF RPG / literal newline preserved without collision with Ren'Py \n[mom]
+        assert_eq!(extract_control_tokens("Hello\\nWorld"), vec!["\\n"]);
+        assert_eq!(extract_control_tokens("Line1\\n[mom]"), vec!["\\n", "[mom]"]);
+
+        // Split \n[1] -> \n对[1] MUST be caught as critical corruption
+        assert!(check_critical_control_code_corruption(
+            "共に冒険をしている少女。\n\\n[1]に絶大な信頼を置いている。",
+            "一同冒险的少女。\n\\n对[1]抱有极大的信赖。"
+        )
+        .is_some());
+        assert!(check_critical_control_code_corruption(
+            "共に冒険をしている少女。\n\\n[1]に絶大な信頼を置いている。",
+            "一同冒险的少女。\n对\\n[1]抱有极大的信赖。"
+        )
+        .is_none());
+
+        // Translatable \n<プラネッタ> -> \n<普拉涅塔> passes, dropping wrapper fails
+        assert!(check_critical_control_code_corruption(
+            "\\n<プラネッタ>こんにちは",
+            "\\n<普拉涅塔>你好"
+        )
+        .is_none());
+        assert!(check_critical_control_code_corruption(
+            "\\n<プラネッタ>こんにちは",
+            "普拉涅塔：你好"
+        )
+        .is_some());
+
+        // Non-fatal timing/pause codes remain warning-only (NOT critical corruption)
+        assert!(check_critical_control_code_corruption("まだ...\\.だ...\\^", "还没...呢...").is_none());
+        assert!(check_control_token_mismatch("まだ...\\.だ...\\^", "还没...呢...").is_some());
+
+        // Pre-send protection strips leading opaque plugin/namebox tags and normalizes \n[1] -> \N[1], then restores
+        let plan1 = protect_control_codes_for_send("共に冒険をしている少女。\n\\n[1]に絶大な信頼を置いている。");
+        assert!(plan1.sent_text.contains("\\N[1]"));
+        assert!(!plan1.sent_text.contains("\\n[1]"));
+        let restored1 = restore_protected_control_codes(&plan1, "一同冒险的少女。\n对\\N[1]抱有极大的信赖。");
+        assert_eq!(restored1, "一同冒险的少女。\n对\\n[1]抱有极大的信赖。");
+
+        let plan2 = protect_control_codes_for_send("\\FFF[stand_01]\\FH[ON]\\AA[N]\\n<\\n[1]>おはよう！");
+        assert_eq!(plan2.sent_text, "おはよう！");
+        let restored2 = restore_protected_control_codes(&plan2, "早安！");
+        assert_eq!(restored2, "\\FFF[stand_01]\\FH[ON]\\AA[N]\\n<\\n[1]>早安！");
+
+        let plan3 = protect_control_codes_for_send("\\n<プラネッタ>おはよう！");
+        assert_eq!(plan3.sent_text, "\\N<プラネッタ>おはよう！");
+        let restored3 = restore_protected_control_codes(&plan3, "\\N<普拉涅塔>早安！");
+        assert_eq!(restored3, "\\n<普拉涅塔>早安！");
+    }
+
+    #[tokio::test]
+    async fn tiered_control_code_enforcement_retries_and_drops_critical_but_warns_nonfatal() {
+        let captured_reqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_cl = std::sync::Arc::clone(&captured_reqs);
+        let (base_url, hits) = spawn_mock_ai_server(move |attempt, raw_req| {
+            captured_cl.lock().unwrap().push(raw_req.to_string());
+            let content = if attempt == 0 {
+                json!({
+                    "0": "一同冒险的少女。\n\\n对[1]抱有极大的信赖。",
+                    "1": "没有代码了",
+                    "2": "还在继续呢",
+                    "3": "Planetta",
+                    "4": "Satella",
+                })
+                .to_string()
+            } else {
+                // Retry fixes item 0 & 3, still breaks item 1; item 4 was allowed by glossary
+                json!({
+                    "0": "一同冒险的少女。\n对\\N[1]抱有极大的信赖。",
+                    "1": "依然丢失代码",
+                    "3": "普拉涅塔",
+                })
+                .to_string()
+            };
+            (
+                200,
+                json!({
+                    "choices": [{
+                        "finish_reason": "stop",
+                        "message": { "content": content }
+                    }]
+                })
+                .to_string(),
+            )
+        })
+        .await;
+
+        let provider = sample_provider(AiProtocol::OpenAiCompatible, &base_url, "deepseek-chat");
+        let items = vec![
+            BatchTranslateItem {
+                index: 0,
+                original: "共に冒険をしている少女。\n\\n[1]に絶大な信頼を置いている。".into(),
+                context: "drawTextEx".into(),
+            },
+            BatchTranslateItem {
+                index: 1,
+                original: "HPが%1回復した".into(),
+                context: "message".into(),
+            },
+            BatchTranslateItem {
+                index: 2,
+                original: "まだ\\.続く\\^".into(),
+                context: "message".into(),
+            },
+            BatchTranslateItem {
+                index: 3,
+                original: "プラネッタ".into(),
+                context: "drawText".into(),
+            },
+            BatchTranslateItem {
+                index: 4,
+                original: "サテラ".into(),
+                context: "drawText".into(),
+            },
+        ];
+        let mut glossary = HashMap::new();
+        glossary.insert("サテラ".to_string(), "Satella".to_string());
+
+        let out = translate_batch_with_context(
+            &provider,
+            "sk-test",
+            "sys",
+            "ja",
+            "zh-CN",
+            &items,
+            &glossary,
+            &[],
+            "rpg",
+            true,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let reqs = captured_reqs.lock().unwrap();
+        assert!(
+            reqs[0].contains("\\\\N[1]"),
+            "pre-send protection must disambiguate lowercase \\n[1] to \\N[1] before sending"
+        );
+        assert_eq!(
+            out.translations.get(&0).map(String::as_str),
+            Some("一同冒险的少女。\n对\\n[1]抱有极大的信赖。")
+        );
+        assert!(
+            !out.translations.contains_key(&1),
+            "corrupted critical placeholder %1 must be rejected/dropped after retry"
+        );
+        assert_eq!(
+            out.translations.get(&2).map(String::as_str),
+            Some("还在继续呢"),
+            "non-fatal timing/pause codes must stay accepted"
+        );
+        assert!(
+            out.warnings.contains_key(&2),
+            "missing non-fatal timing/pause codes must remain warning-only"
+        );
+        assert_eq!(
+            out.translations.get(&3).map(String::as_str),
+            Some("普拉涅塔"),
+            "romanized Japanese name Planetta must be retried into Chinese"
+        );
+        assert_eq!(
+            out.translations.get(&4).map(String::as_str),
+            Some("Satella"),
+            "explicit term_glossary entry must override anti-romanization guard"
+        );
     }
 }

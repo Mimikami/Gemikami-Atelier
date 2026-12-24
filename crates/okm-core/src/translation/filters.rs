@@ -267,6 +267,39 @@ pub fn heal_corrupted_renpy_markup_entries(project: &mut TranslationProject) -> 
     (repaired_count, cleared_count)
 }
 
+/// Self-heals existing unlocked machine-translated entries whose critical parameterized
+/// control codes (e.g. `\n[1]`, `\N[1]`, `\P[1]`, `\V[1]`, `\n<...>`, `\FF[...]`, `%1`, `%s`)
+/// were corrupted so they cleanly re-translate on the next batch/realtime pass.
+/// Intentionally does NOT touch locked/reviewed entries, warning-only pause-code entries,
+/// or existing English-name translations like `Planetta`.
+pub fn heal_corrupted_control_code_entries(project: &mut TranslationProject) -> usize {
+    let mut cleared_count = 0usize;
+    let now = now_unix_secs();
+
+    for e in &mut project.entries {
+        if e.locked
+            || e.status != TranslationStatus::Machine
+            || e.translated.trim().is_empty()
+        {
+            continue;
+        }
+        if crate::ai_client::check_critical_control_code_corruption(&e.original, &e.translated)
+            .is_some()
+        {
+            e.translated.clear();
+            e.status = TranslationStatus::Untranslated;
+            e.warning = None;
+            e.updated_at = now;
+            cleared_count += 1;
+        }
+    }
+
+    if cleared_count > 0 {
+        project.updated_at = now;
+    }
+    cleared_count
+}
+
 pub fn prune_polluted_single_char_entries(project: &mut TranslationProject) -> usize {
     let before = project.entries.len();
     project.entries.retain(|e| {
@@ -301,8 +334,9 @@ pub fn prune_polluted_single_char_entries(project: &mut TranslationProject) -> u
         project.updated_at = now_unix_secs();
     }
     let (repaired, cleared) = heal_corrupted_renpy_markup_entries(project);
+    let healed_codes = heal_corrupted_control_code_entries(project);
     let backflow_pruned = prune_chinese_backflow_entries(project);
-    pruned + repaired + cleared + backflow_pruned
+    pruned + repaired + cleared + healed_codes + backflow_pruned
 }
 
 pub fn prune_garbled_untranslated_entries(

@@ -1,7 +1,8 @@
 use okm_core::ai_client::{
-    check_control_token_mismatch, fetch_provider_models, test_provider_connection, translate_batch,
-    translate_batch_with_context, BatchTranslateItem, BatchTranslateOutput, PreviousContextLine,
-    ProviderTestResult,
+    check_control_token_mismatch, check_critical_control_code_corruption,
+    check_renpy_markup_safety, fetch_provider_models, is_renpy_context, test_provider_connection,
+    translate_batch, translate_batch_with_context, BatchTranslateItem, BatchTranslateOutput,
+    PreviousContextLine, ProviderTestResult,
 };
 use okm_core::ai_providers::{
     default_ai_providers_path, AiProviderConfig, AiProviderSettingsPublic, AiProviderStore,
@@ -10,11 +11,12 @@ use okm_core::ai_providers::{
 use okm_core::glossary::GlossaryStore;
 use okm_core::session::SessionManager;
 use okm_core::translation::{
-    is_already_target_chinese, is_translatable_text, load_or_create_project,
-    load_or_create_project_in, merge_extracted_items, now_unix_secs, project_has_japanese_source,
-    project_targets_chinese_with_default, prune_polluted_single_char_entries, save_project_atomic,
-    save_project_atomic_in, to_dictionary_map, TranslationBackflowMatcher, TranslationEntry,
-    TranslationProject, TranslationStatus,
+    heal_corrupted_control_code_entries, is_already_target_chinese, is_translatable_text,
+    load_or_create_project, load_or_create_project_in, merge_extracted_items, now_unix_secs,
+    project_has_japanese_source, project_targets_chinese_with_default,
+    prune_polluted_single_char_entries, save_project_atomic, save_project_atomic_in,
+    to_dictionary_map, TranslationBackflowMatcher, TranslationEntry, TranslationProject,
+    TranslationStatus,
 };
 use okm_protocol::LookaheadPreset;
 use serde::{Deserialize, Serialize};
@@ -608,13 +610,6 @@ impl TranslationRuntime {
             .unwrap_or_else(|_| ("auto".to_string(), "zh-CN".to_string()))
     }
 
-    pub fn get_prompt_preset(&self) -> String {
-        self.ai_store
-            .lock()
-            .map(|g| g.prompt_preset.clone())
-            .unwrap_or_else(|_| "rpg".to_string())
-    }
-
     pub fn get_lookahead_defaults(&self) -> LookaheadRuntimeConfig {
         self.ai_store
             .lock()
@@ -767,10 +762,10 @@ impl TranslationRuntime {
         sent
     }
 
-    pub fn resolve_provider_and_key(
+    fn resolve_provider_runtime_config(
         &self,
         provider_id: Option<&str>,
-    ) -> Result<(AiProviderConfig, String, String, String, String), String> {
+    ) -> Result<ResolvedAiRuntimeConfig, String> {
         let guard = self.ai_store.lock().map_err(|e| e.to_string())?;
         let explicit_id = provider_id.map(str::trim).filter(|s| !s.is_empty());
         let provider = guard.resolve_provider(explicit_id).cloned().ok_or_else(|| {
@@ -782,11 +777,30 @@ impl TranslationRuntime {
                 "请先在「AI 提供商」页面添加并启用至少一个 AI 提供商".to_string()
             }
         })?;
-        let key = AiProviderStore::decrypt_api_key(&provider).map_err(|e| e.to_string())?;
-        let sys_prompt = guard.resolved_system_prompt();
-        let src_lang = guard.default_source_lang.clone();
-        let tgt_lang = guard.default_target_lang.clone();
-        Ok((provider, key, sys_prompt, src_lang, tgt_lang))
+        let api_key = AiProviderStore::decrypt_api_key(&provider).map_err(|e| e.to_string())?;
+        Ok(ResolvedAiRuntimeConfig {
+            provider,
+            api_key,
+            system_prompt: guard.resolved_system_prompt(),
+            source_lang: guard.default_source_lang.clone(),
+            target_lang: guard.default_target_lang.clone(),
+            preserve_character_names: guard.preserve_character_names,
+            prompt_preset: guard.prompt_preset.clone(),
+        })
+    }
+
+    pub fn resolve_provider_and_key(
+        &self,
+        provider_id: Option<&str>,
+    ) -> Result<(AiProviderConfig, String, String, String, String), String> {
+        let cfg = self.resolve_provider_runtime_config(provider_id)?;
+        Ok((
+            cfg.provider,
+            cfg.api_key,
+            cfg.system_prompt,
+            cfg.source_lang,
+            cfg.target_lang,
+        ))
     }
 
     pub async fn test_provider(&self, provider_id: &str) -> Result<ProviderTestResult, String> {
@@ -811,8 +825,15 @@ impl TranslationRuntime {
         original: &str,
         provider_id: Option<&str>,
     ) -> Result<TranslationEntry, String> {
-        let (provider, key, sys_prompt, src_lang, tgt_lang) =
-            self.resolve_provider_and_key(provider_id)?;
+        let ai_cfg = self.resolve_provider_runtime_config(provider_id)?;
+        let (provider, key, sys_prompt, src_lang, tgt_lang, preserve_names) = (
+            ai_cfg.provider,
+            ai_cfg.api_key,
+            ai_cfg.system_prompt,
+            ai_cfg.source_lang,
+            ai_cfg.target_lang,
+            ai_cfg.preserve_character_names,
+        );
 
         let (start_gen, ctx, terms, proj_src, proj_tgt, existed_before, expected_rev, entry_guard) = {
             let _io = self.project_io_lock.lock().await;
@@ -864,6 +885,7 @@ impl TranslationRuntime {
             &proj_tgt,
             &items,
             &terms,
+            preserve_names,
         )
         .await
         .map_err(|e| e.to_string())?;
@@ -872,7 +894,9 @@ impl TranslationRuntime {
             .translations
             .get(&0)
             .cloned()
-            .ok_or_else(|| "AI 未返回该条目译文".to_string())?;
+            .ok_or_else(|| {
+                "AI 未返回合格译文（可能损坏了关键控制符或未通过质量校验）".to_string()
+            })?;
         let warning = check_control_token_mismatch(original, &translated);
         let now = now_unix_secs();
 
@@ -969,25 +993,41 @@ impl TranslationRuntime {
     ) -> Result<BatchJobStatus, String> {
         let (job_id, cancel_flag) = self.try_reserve_batch_job(&project_id).await?;
 
-        let (provider, key, sys_prompt, default_src, default_tgt) =
-            match self.resolve_provider_and_key(provider_id.as_deref()) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.release_batch_job_if_matches(&project_id, job_id).await;
-                    return Err(e);
-                }
-            };
+        let ai_cfg = match self.resolve_provider_runtime_config(provider_id.as_deref()) {
+            Ok(v) => v,
+            Err(e) => {
+                self.release_batch_job_if_matches(&project_id, job_id).await;
+                return Err(e);
+            }
+        };
+        let (provider, key, sys_prompt, default_src, default_tgt, preserve_names) = (
+            ai_cfg.provider,
+            ai_cfg.api_key,
+            ai_cfg.system_prompt,
+            ai_cfg.source_lang,
+            ai_cfg.target_lang,
+            ai_cfg.preserve_character_names,
+        );
 
         let (start_gen, items_to_translate, entry_guards, terms, src_lang, tgt_lang) = {
             let _io = self.project_io_lock.lock().await;
             let start_gen = self.current_project_generation(&project_id);
-            let proj = match load_or_create_project(&project_id, &title) {
+            let mut proj = match load_or_create_project(&project_id, &title) {
                 Ok(p) => p,
                 Err(e) => {
                     self.release_batch_job_if_matches(&project_id, job_id).await;
                     return Err(e.to_string());
                 }
             };
+            let healed = heal_corrupted_control_code_entries(&mut proj);
+            if healed > 0 {
+                let _ = save_project_atomic(&proj);
+                okm_core::logging::append_default_log(
+                    "info",
+                    "ai-batch",
+                    &format!("Self-healed {healed} corrupted control-code entries before batch for project={project_id}"),
+                );
+            }
             let selected_set: HashSet<String> = selected_originals.into_iter().collect();
             let mut items = Vec::new();
             let mut guards: HashMap<usize, EntryWriteGuard> = HashMap::new();
@@ -1088,6 +1128,7 @@ impl TranslationRuntime {
                             &t_lang,
                             &chunk_vec,
                             &terms_cl,
+                            preserve_names,
                         )
                         .await;
                         (chunk_vec, chunk_len, res)
@@ -2202,8 +2243,8 @@ impl TranslationRuntime {
                         if !should_dispatch {
                             break;
                         }
-                        let (p_cfg, p_key, sys_prompt, def_src, def_tgt) =
-                            match runtime.resolve_provider_and_key(provider_id.as_deref()) {
+                        let ai_cfg =
+                            match runtime.resolve_provider_runtime_config(provider_id.as_deref()) {
                                 Ok(cfg) => cfg,
                                 Err(err_str) => {
                                     ai_paused = true;
@@ -2238,6 +2279,15 @@ impl TranslationRuntime {
                                     break;
                                 }
                             };
+                        let (p_cfg, p_key, sys_prompt, def_src, def_tgt, preserve_names, prompt_preset) = (
+                            ai_cfg.provider,
+                            ai_cfg.api_key,
+                            ai_cfg.system_prompt,
+                            ai_cfg.source_lang,
+                            ai_cfg.target_lang,
+                            ai_cfg.preserve_character_names,
+                            ai_cfg.prompt_preset,
+                        );
                         max_concurrent = p_cfg.concurrency.clamp(1, 3);
                         if join_set.len() >= max_concurrent {
                             break;
@@ -2316,7 +2366,6 @@ impl TranslationRuntime {
                         } else {
                             Vec::new()
                         };
-                        let prompt_preset = runtime.get_prompt_preset();
 
                         join_set.spawn(async move {
                             let started = std::time::Instant::now();
@@ -2331,6 +2380,7 @@ impl TranslationRuntime {
                                 &terms,
                                 &prev_ctx,
                                 &prompt_preset,
+                                preserve_names,
                             )
                             .await;
                             (
@@ -3499,6 +3549,16 @@ pub fn resolve_project_langs(
     (src, tgt)
 }
 
+struct ResolvedAiRuntimeConfig {
+    provider: AiProviderConfig,
+    api_key: String,
+    system_prompt: String,
+    source_lang: String,
+    target_lang: String,
+    preserve_character_names: bool,
+    prompt_preset: String,
+}
+
 #[derive(Debug, Clone)]
 struct EntryWriteGuard {
     expected_translated: String,
@@ -3522,6 +3582,23 @@ fn apply_single_entry_guarded(
 ) -> Result<TranslationEntry, String> {
     if !expected_target_lang.is_empty() && expected_target_lang != current_target_lang {
         return Err("目标语言已变更，本次 AI 翻译结果已放弃".to_string());
+    }
+    if let Some(reason) = check_critical_control_code_corruption(original, &translated) {
+        return Err(format!("AI 译文损坏了关键控制符，已拒绝写回（{reason}）"));
+    }
+    let ctx_for_check = guard
+        .map(|g| g.expected_context.as_str())
+        .or_else(|| {
+            proj.entries
+                .iter()
+                .find(|e| e.original == original)
+                .map(|e| e.context.as_str())
+        })
+        .unwrap_or("");
+    if let Some(reason) =
+        check_renpy_markup_safety(original, &translated, is_renpy_context(ctx_for_check))
+    {
+        return Err(format!("AI 译文损坏了变量或文本标签，已拒绝写回（{reason}）"));
     }
     if let Some(entry) = proj.entries.iter_mut().find(|e| e.original == original) {
         if entry.locked {
@@ -3631,6 +3708,17 @@ fn apply_batch_chunk_guarded_with_revs_in(
     let mut skipped_count = 0usize;
     for item in chunk_vec {
         if let Some(tr) = out.translations.get(&item.index) {
+            if check_critical_control_code_corruption(&item.original, tr).is_some()
+                || check_renpy_markup_safety(
+                    &item.original,
+                    tr,
+                    is_renpy_context(&item.context),
+                )
+                .is_some()
+            {
+                fail_count += 1;
+                continue;
+            }
             match index_map.get(&item.original) {
                 Some(&ei) if !proj.entries[ei].locked => {
                     let entry = &mut proj.entries[ei];
@@ -3860,6 +3948,11 @@ fn apply_realtime_batch_items_guarded_in(
         if tr.trim().is_empty() {
             continue;
         }
+        if check_critical_control_code_corruption(orig, tr).is_some()
+            || check_renpy_markup_safety(orig, tr, is_renpy_context(&item.context)).is_some()
+        {
+            continue;
+        }
         if deleted_originals.is_some_and(|ds| ds.contains(orig)) {
             continue;
         }
@@ -3921,6 +4014,7 @@ fn apply_realtime_batch_items_guarded_in(
                         && !locked_set.contains(ol)
                         && !protected_nonempty_set.contains(ol)
                         && !deleted_originals.is_some_and(|ds| ds.contains(ol))
+                        && check_critical_control_code_corruption(ol, tl).is_none()
                     {
                         staged_delta.insert(ol.to_string(), Value::String(tl.to_string()));
                     }
@@ -6913,5 +7007,134 @@ mod tests {
         assert_eq!(ring[1].translated, "台词B_updated");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_writeback_paths_enforce_tiered_control_code_rejection() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_tiered_wb_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let pid = "proj_tiered";
+        let orig_crit = "共に冒険をしている少女。\n\\n[1]に絶大な信頼を置いている。";
+        let bad_crit = "一同冒险的少女。\n\\n对[1]抱有极大的信赖。";
+        let orig_warn = "まだ\\.続く\\^";
+        let warn_tr = "还在继续";
+
+        let mut proj = TranslationProject::new(pid, "Tiered");
+        proj.entries.push(TranslationEntry {
+            original: orig_crit.into(),
+            translated: String::new(),
+            context: "drawTextEx".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: orig_warn.into(),
+            translated: String::new(),
+            context: "message".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        save_project_atomic_in(&base, &proj).unwrap();
+
+        // 1. Single-entry writeback rejects critical control-code corruption, accepts non-fatal timing warning
+        let single_err = apply_single_entry_guarded(
+            &mut proj,
+            orig_crit,
+            bad_crit.into(),
+            Some("关键控制符丢失或损坏: \\n[1]".into()),
+            2,
+            true,
+            None,
+            "zh-CN",
+            "zh-CN",
+        );
+        assert!(single_err.is_err(), "single-entry must reject corrupted \\n[1]");
+
+        let single_warn_ok = apply_single_entry_guarded(
+            &mut proj,
+            orig_warn,
+            warn_tr.into(),
+            check_control_token_mismatch(orig_warn, warn_tr),
+            2,
+            true,
+            None,
+            "zh-CN",
+            "zh-CN",
+        )
+        .unwrap();
+        assert_eq!(single_warn_ok.translated, warn_tr);
+        assert!(single_warn_ok.warning.is_some());
+
+        // 2. Batch writeback rejects critical corruption (fail=1, ok=1) while keeping non-fatal warning entry
+        let chunk = vec![
+            BatchTranslateItem {
+                index: 0,
+                original: orig_crit.into(),
+                context: "drawTextEx".into(),
+            },
+            BatchTranslateItem {
+                index: 1,
+                original: orig_warn.into(),
+                context: "message".into(),
+            },
+        ];
+        let mut out = BatchTranslateOutput::default();
+        out.translations.insert(0, bad_crit.into());
+        out.translations.insert(1, warn_tr.into());
+        out.warnings
+            .insert(1, check_control_token_mismatch(orig_warn, warn_tr).unwrap());
+
+        let (b_ok, b_fail, b_skip, b_delta, _) =
+            apply_batch_chunk_and_save_in(&base, pid, "Tiered", &chunk, &out).unwrap();
+        assert_eq!((b_ok, b_fail, b_skip), (1, 1, 0));
+        assert!(!b_delta.contains_key(orig_crit));
+        assert_eq!(b_delta.get(orig_warn).and_then(|v| v.as_str()), Some(warn_tr));
+
+        // 3. Realtime writeback rejects critical corruption while keeping non-fatal warning entry
+        let rt_items = vec![
+            QueuedRealtimeItem {
+                original: orig_crit.into(),
+                context: "drawTextEx".into(),
+                allow_insert_on_save: true,
+            },
+            QueuedRealtimeItem {
+                original: "待って\\|！".into(),
+                context: "message".into(),
+                allow_insert_on_save: true,
+            },
+        ];
+        let mut rt_out = BatchTranslateOutput::default();
+        rt_out.translations.insert(0, bad_crit.into());
+        rt_out.translations.insert(1, "等等！".into());
+        rt_out
+            .warnings
+            .insert(1, check_control_token_mismatch("待って\\|！", "等等！").unwrap());
+
+        let (r_added, r_updated, r_delta, _) = apply_realtime_batch_items_guarded_in(
+            &base,
+            pid,
+            "Tiered",
+            &rt_items,
+            &rt_out,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!((r_added, r_updated), (1, 0));
+        assert!(!r_delta.contains_key(orig_crit));
+        assert_eq!(r_delta.get("待って\\|！").and_then(|v| v.as_str()), Some("等等！"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

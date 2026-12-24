@@ -832,4 +832,90 @@ use super::mvmz_extract::extract_json_value_recursive;
         assert!(jp_proj.entries.iter().any(|e| e.original == "中央起点"));
         assert!(!jp_proj.entries.iter().any(|e| e.original == "第一行文本\n第二行文本"));
         assert!(!jp_proj.entries.iter().any(|e| e.original == "闭嘴！赶紧把腿张开！"));
+
+        // \n<...> stripping, \n[1] interpolation matching, and short Simplified Chinese backflow ("支线 (4)", "一同冒险的幼女。\n")
+        let mut mv_proj = TranslationProject::new("p_mv_bf", "MV");
+        mv_proj.target_lang = "zh-CN".into();
+        for kana in ["こんにちは", "ありがとう", "さようなら"] {
+            mv_proj.entries.push(TranslationEntry {
+                original: kana.into(),
+                translated: "你好".into(),
+                context: "drawTextEx".into(),
+                status: TranslationStatus::Machine,
+                locked: false,
+                warning: None,
+                updated_at: now,
+            });
+        }
+        mv_proj.entries.push(TranslationEntry {
+            original: "\\n<プラネッタ>こんにちは".into(),
+            translated: "\\n<普拉涅塔>你好啊".into(),
+            context: "message".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        mv_proj.entries.push(TranslationEntry {
+            original: "共に冒険をしている少女。\n\\n[1]に絶大な信頼を置いている。".into(),
+            translated: "一同冒险的少女。\n对\\n[1]抱有极大的信赖。".into(),
+            context: "drawTextEx".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        let mv_matcher = TranslationBackflowMatcher::from_project(&mv_proj);
+        assert!(mv_matcher.matches("你好啊"));
+        assert!(mv_matcher.matches_for_project("一同冒险的少女。\n对ミミカミ抱有极大的信赖。", true));
+        assert!(is_already_target_chinese("一同冒险的幼女。\n", true));
+        assert!(is_already_target_chinese("支线 (4)", true));
+        assert!(is_already_target_chinese("\\n<普拉涅塔>一同冒险的少女。", true));
+        assert!(!is_already_target_chinese("少女", true));
+        assert!(!is_already_target_chinese("幼女", true));
+        assert!(!is_already_target_chinese("冒険者", true));
+    }
+
+    #[test]
+    fn heal_corrupted_control_code_entries_clears_unlocked_machine_only() {
+        let mut proj = TranslationProject::new("p_heal_cc", "Test");
+        let now = now_unix_secs();
+        let mut push = |orig: &str, tr: &str, status: TranslationStatus, locked: bool| {
+            proj.entries.push(TranslationEntry {
+                original: orig.into(),
+                translated: tr.into(),
+                context: "drawTextEx".into(),
+                status,
+                locked,
+                warning: None,
+                updated_at: now,
+            });
+        };
+        // Corrupted critical \n[1] (unlocked Machine) -> MUST heal
+        push(
+            "共に冒険をしている少女。\n\\n[1]に絶大な信頼を置いている。",
+            "一同冒险的少女。\n\\n对[1]抱有极大的信赖。",
+            TranslationStatus::Machine,
+            false,
+        );
+        // Existing English-name entry (Planetta) -> MUST NOT auto-clear
+        push("プラネッタ", "Planetta", TranslationStatus::Machine, false);
+        // Non-fatal timing/pause code missing -> MUST NOT auto-clear
+        push("まだ\\.続く\\^", "还在继续", TranslationStatus::Machine, false);
+        // Locked corrupted entry -> MUST NOT auto-clear
+        push("\\n[1]の服", "\\n的[1]衣服", TranslationStatus::Machine, true);
+        // Reviewed corrupted entry -> MUST NOT auto-clear
+        push("\\P[1]の剣", "的剑", TranslationStatus::Reviewed, false);
+        // Valid uppercase \N[1] for \n[1] -> MUST NOT auto-clear
+        push("\\n[1]の盾", "\\N[1]的盾", TranslationStatus::Machine, false);
+
+        let healed = heal_corrupted_control_code_entries(&mut proj);
+        assert_eq!(healed, 1);
+        assert_eq!(proj.entries[0].translated, "");
+        assert_eq!(proj.entries[0].status, TranslationStatus::Untranslated);
+        assert_eq!(proj.entries[1].translated, "Planetta");
+        assert_eq!(proj.entries[2].translated, "还在继续");
+        assert_eq!(proj.entries[3].translated, "\\n的[1]衣服");
+        assert_eq!(proj.entries[4].translated, "的剑");
+        assert_eq!(proj.entries[5].translated, "\\N[1]的盾");
     }

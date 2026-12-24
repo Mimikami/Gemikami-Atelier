@@ -6,28 +6,57 @@ pub(super) fn has_cjk_hanzi(s: &str) -> bool {
     s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
 }
 
+fn find_matching_delim(chars: &[char], open_idx: usize, open: char, close: char) -> Option<usize> {
+    let mut depth = 0usize;
+    let max_idx = (open_idx + 192).min(chars.len());
+    for (idx, &c) in chars.iter().enumerate().take(max_idx).skip(open_idx) {
+        if c == '\n' || c == '\r' {
+            return None;
+        }
+        if c == open {
+            depth += 1;
+        } else if c == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 fn strip_markup_for_backflow(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
     while i < chars.len() {
         let ch = chars[i];
-        if ch == '\\' && i + 1 < chars.len() {
+        if (ch == '\\' || ch == '\u{001B}') && i + 1 < chars.len() {
             let next = chars[i + 1];
-            if matches!(next, '.' | '^' | '|' | '!' | '<' | '>' | '{' | '}' | '$') {
+            if matches!(next, '.' | '^' | '|' | '!' | '<' | '>' | '{' | '}' | '$' | '@' | '\\') {
                 i += 2;
                 continue;
             }
             if next.is_ascii_alphabetic() {
                 let mut end = i + 2;
-                while end < chars.len() && chars[end].is_ascii_alphabetic() {
+                while end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
                     end += 1;
                 }
                 if end < chars.len() && chars[end] == '[' {
-                    if let Some(rel) = chars[end + 1..].iter().position(|&c| c == ']') {
-                        i = end + 1 + rel + 1;
+                    if let Some(close_idx) = find_matching_delim(&chars, end, '[', ']') {
+                        i = close_idx + 1;
                         continue;
                     }
+                }
+                if end - (i + 1) <= 6 && end < chars.len() && chars[end] == '<' {
+                    if let Some(close_idx) = find_matching_delim(&chars, end, '<', '>') {
+                        i = close_idx + 1;
+                        continue;
+                    }
+                }
+                if matches!(next, 'n' | 'r' | 'g' | 'G') {
+                    i += 2;
+                    continue;
                 }
             }
         }
@@ -56,11 +85,44 @@ fn split_interp_parts(s: &str) -> Option<Vec<String>> {
     let mut found = false;
     while i < chars.len() {
         let ch = chars[i];
-        if ch == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '[' | ']' | '\\') {
-            cur.push(ch);
-            cur.push(chars[i + 1]);
-            i += 2;
-            continue;
+        if (ch == '\\' || ch == '\u{001B}') && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if ch == '\\' && matches!(next, '[' | ']' | '\\') {
+                cur.push(ch);
+                cur.push(next);
+                i += 2;
+                continue;
+            }
+            if next.is_ascii_alphabetic() {
+                let mut end = i + 2;
+                while end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
+                    end += 1;
+                }
+                if end < chars.len() && chars[end] == '[' {
+                    if let Some(close_idx) = find_matching_delim(&chars, end, '[', ']') {
+                        let cmd: String = chars[i + 1..end].iter().collect();
+                        let low = cmd.to_ascii_lowercase();
+                        if matches!(
+                            low.as_str(),
+                            "n" | "p" | "v" | "cself" | "csave" | "cdb" | "s" | "name"
+                        ) {
+                            found = true;
+                            parts.push(cur);
+                            cur = String::new();
+                            i = close_idx + 1;
+                            continue;
+                        }
+                    }
+                } else if end - (i + 1) <= 6 && end < chars.len() && chars[end] == '<' {
+                    if let Some(close_idx) = find_matching_delim(&chars, end, '<', '>') {
+                        found = true;
+                        parts.push(cur);
+                        cur = String::new();
+                        i = close_idx + 1;
+                        continue;
+                    }
+                }
+            }
         }
         if ch == '[' && i + 1 < chars.len() && chars[i + 1] == '[' {
             cur.push_str("[[");
@@ -148,7 +210,7 @@ impl TranslationBackflowMatcher {
                 }
             }
             for cand in [tr, tr_s] {
-                if cand.is_empty() || !cand.contains('[') {
+                if cand.is_empty() || (!cand.contains('[') && !cand.contains('<')) {
                     continue;
                 }
                 if let Some(parts) = split_interp_parts(cand) {
@@ -296,8 +358,34 @@ pub fn project_targets_chinese(project: &TranslationProject) -> bool {
     project_targets_chinese_with_default(project, "")
 }
 
+fn is_strictly_simplified_chinese_char(c: char) -> bool {
+    // Strictly Simplified Chinese characters that do NOT exist in Japanese Joyo/Shinjitai kanji.
+    matches!(
+        c,
+        '这' | '们' | '吗' | '呢' | '么' | '为' | '说' | '还' | '过' | '对'
+            | '给' | '让' | '两' | '样' | '觉' | '欢' | '问' | '进' | '经' | '总'
+            | '该' | '关' | '开' | '长' | '头' | '脸' | '话' | '请' | '谢' | '虽'
+            | '吧' | '啊' | '嗯' | '咱' | '啥' | '闭' | '张' | '紧' | '态' | '邻'
+            | '战' | '胜' | '终' | '渐' | '复' | '伟' | '边' | '现' | '时' | '间'
+            | '东' | '门' | '见' | '书' | '亲' | '伤' | '优' | '险' | '线' | '剑'
+            | '药' | '币' | '钱' | '买' | '卖' | '护' | '击' | '败' | '队' | '员'
+            | '选' | '项' | '设' | '确' | '认' | '删' | '档' | '读' | '继' | '续'
+            | '结' | '离' | '语' | '简' | '术' | '灵' | '兽' | '龙' | '骑' | '卫'
+            | '师' | '职' | '业' | '验' | '补' | '饰' | '链' | '图' | '鉴' | '务'
+            | '奖' | '评' | '价' | '阶' | '层' | '镇' | '馆' | '厅' | '处' | '标'
+            | '记' | '录' | '页' | '种' | '类' | '级' | '满' | '损' | '坏' | '轻'
+            | '远' | '获' | '赠' | '换' | '购' | '费' | '储' | '隐' | '锁' | '发'
+            | '动' | '启' | '响' | '质' | '频' | '视' | '键' | '盘' | '帮' | '错'
+            | '误' | '爱' | '乐' | '惊' | '绝' | '赖' | '愿' | '梦' | '忆' | '遗'
+            | '迹' | '谜' | '谁' | '哪' | '怎' | '从' | '别' | '强' | '实' | '历'
+            | '铁' | '银' | '铜' | '钢' | '铠' | '裤' | '裙' | '袜' | '环' | '坠'
+            | '蓝' | '红' | '绿' | '黑'
+    )
+}
+
 pub fn is_already_target_chinese(raw: &str, project_is_japanese: bool) -> bool {
-    let s = raw.trim();
+    let stripped = strip_markup_for_backflow(raw);
+    let s = stripped.trim();
     if s.is_empty() || !has_cjk_hanzi(s) {
         return false;
     }
@@ -317,20 +405,10 @@ pub fn is_already_target_chinese(raw: &str, project_is_japanese: bool) -> bool {
         .chars()
         .filter(|c| ('\u{4E00}'..='\u{9FFF}').contains(c))
         .count();
-    if hanzi_count < 4 {
+    if hanzi_count < 2 {
         return false;
     }
-    s.chars().any(|c| {
-        matches!(
-            c,
-            '这' | '们' | '吗' | '呢' | '么' | '为' | '说' | '还' | '过' | '对'
-                | '给' | '让' | '两' | '样' | '觉' | '欢' | '问' | '进' | '经' | '总'
-                | '该' | '关' | '开' | '长' | '头' | '脸' | '话' | '请' | '谢' | '虽'
-                | '吧' | '啊' | '嗯' | '咱' | '啥' | '闭' | '张' | '紧' | '态' | '邻'
-                | '战' | '胜' | '终' | '渐' | '复' | '伟' | '边' | '现' | '时' | '间'
-                | '东' | '门' | '见' | '书' | '亲' | '伤' | '优'
-        )
-    })
+    s.chars().any(is_strictly_simplified_chinese_char)
 }
 
 pub fn prune_chinese_backflow_entries(project: &mut TranslationProject) -> usize {

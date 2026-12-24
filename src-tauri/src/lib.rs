@@ -1517,8 +1517,17 @@ async fn query_translation_entries(
     sort_by: Option<String>,
 ) -> Result<TranslationEntriesPage, String> {
     let _io = state.translation.project_io_lock.lock().await;
-    let proj = okm_core::translation::load_or_create_project(&project_id, &title)
+    let mut proj = okm_core::translation::load_or_create_project(&project_id, &title)
         .map_err(|e| e.to_string())?;
+    let healed = okm_core::translation::heal_corrupted_control_code_entries(&mut proj);
+    if healed > 0 {
+        let _ = okm_core::translation::save_project_atomic(&proj);
+        okm_core::logging::append_default_log(
+            "info",
+            "ai-trans",
+            &format!("Self-healed {healed} corrupted control-code entries on load for project={project_id}"),
+        );
+    }
     let (total_matched, page) = paginate_project_entries(
         &proj.entries,
         &query,
