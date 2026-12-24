@@ -2579,6 +2579,7 @@ where
     let mut seen_fingerprints: HashSet<(u64, String)> = HashSet::new();
     let mut committed_final: HashMap<String, PathBuf> = HashMap::new();
     let mut total_internal_duplicates = 0usize;
+    let mut paused_pending_keys: HashSet<String> = HashSet::new();
     for (_, fp) in &src_targets {
         if let Some(fp) = fp {
             seen_fingerprints.insert(fp.clone());
@@ -2596,6 +2597,7 @@ where
         let mut layer_committed_files: Vec<PathBuf> = Vec::new();
         let mut layer_protected_keys: HashSet<String> = root_protected_keys.clone();
         layer_protected_keys.extend(dynamic_protected_keys.iter().cloned());
+        layer_protected_keys.extend(paused_pending_keys.iter().cloned());
         let mut layer_input_fps: HashMap<String, (u64, String)> = HashMap::new();
         for item in &current {
             for p in collect_input_paths_with_allowed_volumes(
@@ -2678,6 +2680,12 @@ where
                     result
                         .pending_password_paths
                         .push(item.to_string_lossy().into_owned());
+                    for p in collect_input_paths_with_allowed_volumes(
+                        item,
+                        current_allowed_volumes.as_ref(),
+                    ) {
+                        paused_pending_keys.insert(norm_file_key(&p));
+                    }
                     result
                         .logs
                         .push(format!("内层文件需要密码（等待续解）：{}", item.display()));
@@ -2769,6 +2777,7 @@ where
             let inner_key = norm_file_key(&inner);
             if root_protected_keys.contains(&inner_key)
                 || dynamic_protected_keys.contains(&inner_key)
+                || paused_pending_keys.contains(&inner_key)
                 || layer_committed_keys.contains(&inner_key)
             {
                 continue;
@@ -2790,12 +2799,13 @@ where
             break;
         }
 
-        if !req.recursive || depth == max_depth || result.inner_paused {
+        if !req.recursive || depth == max_depth {
             break;
         }
 
         let mut scan_protected_keys = root_protected_keys.clone();
         scan_protected_keys.extend(dynamic_protected_keys.iter().cloned());
+        scan_protected_keys.extend(paused_pending_keys.iter().cloned());
         let next_round = find_inner_archives_in_files(
             &layer_committed_files,
             src,

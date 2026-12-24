@@ -2794,3 +2794,75 @@ fn review24_norm_member_rel_key_matches_trailing_dot_space_and_unicode() {
         norm_member_rel_key("a/b/c.txt")
     );
 }
+
+fn recheck24_run(
+    sessions: &mut super::pipeline::ResumeSessionStore,
+    req: &ExtractRequest,
+) -> Vec<super::pipeline::SingleExtractResult> {
+    super::pipeline::extract_batch_readonly_with_sessions(
+        req, &UnpackSettings::default(), &[], Some(sessions),
+        "recheck24", &AtomicBool::new(false), |_| {},
+    ).results
+}
+
+fn recheck24_resume(
+    paused: &super::pipeline::SingleExtractResult,
+    password: &str,
+) -> ExtractRequest {
+    assert!(paused.inner_paused);
+    let mut req = default_req(
+        Path::new(&paused.pending_password_paths[0]), Some(Path::new(&paused.output_dir)),
+    );
+    req.paths = paused.pending_password_paths.clone();
+    req.manual_password = password.into();
+    req.reuse_exact_out_dir = true;
+    req.delete_source_on_success = true;
+    req.resume_token = paused.resume_token.clone();
+    req
+}
+
+#[test]
+fn recheck24_resuming_one_branch_completes_the_other_recursive_branch() {
+    let temp = TempDir::new("resume_recursive_branch");
+    let dir = temp.path();
+    let root = dir.join("game.zip");
+    let locked = build_test_zip(&[("locked.txt", b"one")], Some("fixture"), false);
+    let leaf = build_test_zip(&[("leaf.txt", b"two")], None, false);
+    let sibling = build_test_zip(&[("leaf.zip", &leaf)], None, false);
+    fs::write(&root, build_test_zip(
+        &[("locked.zip", &locked), ("sibling.zip", &sibling)], None, false,
+    )).unwrap();
+    let mut sessions = super::pipeline::ResumeSessionStore::default();
+    let first = recheck24_run(&mut sessions, &default_req(&root, Some(dir))).remove(0);
+    let req = recheck24_resume(&first, "fixture");
+    let last = recheck24_run(&mut sessions, &req);
+    assert!(last.iter().all(|r| r.ok));
+    assert_eq!(fs::read(dir.join("locked.txt")).unwrap(), b"one");
+    assert_eq!(
+        fs::read(dir.join("leaf.txt")).ok().as_deref(), Some(b"two".as_slice()),
+        "sibling branch stranded: leaf.zip exists={}, paths={:?}",
+        dir.join("leaf.zip").exists(), req.paths,
+    );
+}
+
+#[test]
+fn recheck24_paused_branch_stays_protected_while_sibling_branch_recurses() {
+    let temp = TempDir::new("paused_branch_protected");
+    let dir = temp.path();
+    let root = dir.join("game.zip");
+    let locked = build_test_zip(&[("locked.txt", b"secret")], Some("fixture"), false);
+    let decoy = build_test_zip(&[("decoy.txt", b"wrong")], None, false);
+    let leaf = build_test_zip(&[("locked.zip", &decoy), ("leaf.txt", b"two")], None, false);
+    let sibling = build_test_zip(&[("leaf.zip", &leaf)], None, false);
+    fs::write(&root, build_test_zip(
+        &[("locked.zip", &locked), ("sibling.zip", &sibling)], None, false,
+    )).unwrap();
+    let mut sessions = super::pipeline::ResumeSessionStore::default();
+    let first = recheck24_run(&mut sessions, &default_req(&root, Some(dir))).remove(0);
+    assert!(first.inner_paused);
+    assert_eq!(fs::read(dir.join("locked.zip")).unwrap(), locked);
+    assert_eq!(fs::read(dir.join("leaf.txt")).unwrap(), b"two");
+    let resumed = recheck24_run(&mut sessions, &recheck24_resume(&first, "fixture")).remove(0);
+    assert!(resumed.ok);
+    assert_eq!(fs::read(dir.join("locked.txt")).unwrap(), b"secret");
+}
