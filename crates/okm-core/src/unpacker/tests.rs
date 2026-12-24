@@ -2143,3 +2143,95 @@ fn audit24_readonly_overwrite_and_temp_copy_cleanup() {
         .collect();
     assert!(leftover_temps.is_empty(), "temp file leaked on copy failure: {leftover_temps:?}");
 }
+
+#[test]
+fn audit24_rename_keeps_both_same_name_zip_members_or_preserves_source() {
+    let td = TempDir::new("duplicate_entries");
+    let dir = td.path();
+    let src = dir.join("part.zip");
+    let data = build_test_zip(&[("note.txt", b"first"), ("note.txt", b"second")], None, false);
+    fs::write(&src, &data).unwrap();
+    let mut req = default_req(&src, Some(dir));
+    req.conflict = ConflictPolicy::Rename;
+    req.reuse_exact_out_dir = true;
+    req.delete_source_on_success = true;
+    let r = extract_universal(
+        &src, &req, &UnpackSettings::default(), &audit_zip_engines(), &[],
+        1, 1, "audit24", &AtomicBool::new(false), |_| {},
+    );
+    let contents: Vec<_> = fs::read_dir(dir).unwrap().flatten()
+        .filter_map(|p| fs::read(p.path()).ok()).collect();
+    assert!(
+        contents.contains(&data)
+            || (contents.contains(&b"first".to_vec()) && contents.contains(&b"second".to_vec())),
+        "duplicate lost: source={}, ok={}, files={}, skipped={}, contents={contents:?}",
+        src.exists(), r.ok, r.files, r.skipped_conflicts,
+    );
+}
+
+#[test]
+fn audit24_duplicate_zip_members_rename_skip_and_overwrite_semantics() {
+    // 1) Rename: note.txt + note.txt + note_2.txt keeps all 3 with exact bytes
+    let td1 = TempDir::new("dup_rename_3");
+    let src1 = td1.path().join("tri.zip");
+    let out1 = td1.path().join("out");
+    fs::write(
+        &src1,
+        build_test_zip(
+            &[
+                ("note.txt", b"first"),
+                ("note.txt", b"second"),
+                ("note_2.txt", b"explicit"),
+            ],
+            None,
+            false,
+        ),
+    )
+    .unwrap();
+    let mut req1 = default_req(&src1, Some(&out1));
+    req1.conflict = ConflictPolicy::Rename;
+    let r1 = extract_universal(
+        &src1, &req1, &UnpackSettings::default(), &audit_zip_engines(), &[],
+        1, 1, "dup1", &AtomicBool::new(false), |_| {},
+    );
+    assert!(r1.ok, "{}", r1.message);
+    assert_eq!(fs::read(out1.join("note.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(out1.join("note_2.txt")).unwrap(), b"explicit");
+    assert_eq!(fs::read(out1.join("note_3.txt")).unwrap(), b"second");
+
+    // 2) Skip: Note.txt + note.txt keeps first copy, increments skipped_conflicts, preserves source
+    let td2 = TempDir::new("dup_skip_case");
+    let src2 = td2.path().join("case.zip");
+    let out2 = td2.path().join("out");
+    let data2 = build_test_zip(&[("Note.txt", b"first"), ("note.txt", b"second")], None, false);
+    fs::write(&src2, &data2).unwrap();
+    let mut req2 = default_req(&src2, Some(&out2));
+    req2.conflict = ConflictPolicy::Skip;
+    req2.delete_source_on_success = true;
+    let r2 = extract_universal(
+        &src2, &req2, &UnpackSettings::default(), &audit_zip_engines(), &[],
+        1, 1, "dup2", &AtomicBool::new(false), |_| {},
+    );
+    assert!(r2.ok, "{}", r2.message);
+    assert_eq!(r2.skipped_conflicts, 1);
+    assert_eq!(fs::read(out2.join("Note.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(&src2).unwrap(), data2, "source must be preserved on Skip duplicate");
+
+    // 3) Overwrite: note.txt + note.txt keeps second copy, logs warning, preserves source
+    let td3 = TempDir::new("dup_overwrite");
+    let src3 = td3.path().join("ov.zip");
+    let out3 = td3.path().join("out");
+    let data3 = build_test_zip(&[("note.txt", b"first"), ("note.txt", b"second")], None, false);
+    fs::write(&src3, &data3).unwrap();
+    let mut req3 = default_req(&src3, Some(&out3));
+    req3.conflict = ConflictPolicy::Overwrite;
+    req3.delete_source_on_success = true;
+    let r3 = extract_universal(
+        &src3, &req3, &UnpackSettings::default(), &audit_zip_engines(), &[],
+        1, 1, "dup3", &AtomicBool::new(false), |_| {},
+    );
+    assert!(r3.ok, "{}", r3.message);
+    assert_eq!(fs::read(out3.join("note.txt")).unwrap(), b"second");
+    assert_eq!(fs::read(&src3).unwrap(), data3, "source must be preserved on Overwrite duplicate");
+    assert!(r3.logs.iter().any(|l| l.contains("重名")), "logs should warn about duplicate: {:?}", r3.logs);
+}

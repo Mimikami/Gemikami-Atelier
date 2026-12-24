@@ -2,9 +2,11 @@ use crate::unpacker::crypto::{
     crc32_ieee, ct_eq, decode_zip_filename, CngHmacSha1, StreamingHmacSha1, WinZipAesCtr,
     CRC32_TABLE,
 };
+use crate::unpacker::dictionary::ConflictPolicy;
 use crate::CoreError;
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -111,6 +113,9 @@ pub struct BuiltinZipReport {
     pub bytes_extracted: u64,
     pub blocked_entries: usize,
     pub blocked_names: Vec<String>,
+    pub skipped_conflicts: usize,
+    pub internal_duplicate_names: usize,
+    pub duplicate_logs: Vec<String>,
 }
 
 fn read_u16_le(b: &[u8], o: usize) -> u16 {
@@ -586,12 +591,114 @@ fn safe_join_inside(root: &Path, raw_name: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+fn norm_member_rel_key(raw: &str) -> String {
+    let mut parts = Vec::new();
+    for part in raw.replace('/', "\\").split('\\') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        parts.push(part.to_ascii_lowercase());
+    }
+    parts.join("\\")
+}
+
+fn split_member_stem_and_ext(name: &str) -> (String, String) {
+    let lower = name.to_ascii_lowercase();
+    for compound in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if lower.ends_with(compound) && name.len() > compound.len() {
+            let cut = name.len() - compound.len();
+            return (name[..cut].to_string(), name[cut..].to_string());
+        }
+    }
+    let p = Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+    match p.extension().and_then(|s| s.to_str()) {
+        Some(ext) if !ext.is_empty() => (stem.to_string(), format!(".{ext}")),
+        _ => (stem.to_string(), String::new()),
+    }
+}
+
+fn unique_member_path(
+    target: &Path,
+    stage_dir: &Path,
+    reserved_keys: &mut HashSet<String>,
+) -> Result<(PathBuf, String), CoreError> {
+    let parent = target.parent().unwrap_or(stage_dir);
+    let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let (base, ext) = split_member_stem_and_ext(fname);
+    for n in 2..=99_999u32 {
+        let cand = parent.join(format!("{base}_{n}{ext}"));
+        let rel_str = cand
+            .strip_prefix(stage_dir)
+            .unwrap_or(&cand)
+            .to_string_lossy()
+            .into_owned();
+        let ck = norm_member_rel_key(&rel_str);
+        if !reserved_keys.contains(&ck) && !cand.exists() {
+            reserved_keys.insert(ck);
+            return Ok((cand, rel_str));
+        }
+    }
+    Err(CoreError::InvalidConfig(format!(
+        "无法为压缩包内重名成员分配唯一文件名：{}",
+        target.display()
+    )))
+}
+
+/// Counts case-insensitive duplicate non-directory members in a ZIP archive and checks
+/// whether all valid entries can be extracted by the pure-Rust `BuiltinZip` engine.
+pub fn analyze_zip_duplicates(path: &Path) -> (usize, bool) {
+    let Ok(entries) = parse_zip_entries(path) else {
+        return (0, false);
+    };
+    let mut seen = HashSet::new();
+    let mut dups = 0usize;
+    let mut builtin_ok = true;
+    for entry in &entries {
+        if entry.is_dir {
+            continue;
+        }
+        if entry.is_symlink || entry.is_zip_slip {
+            continue;
+        }
+        let key = norm_member_rel_key(&entry.name);
+        if !key.is_empty() && !seen.insert(key) {
+            dups += 1;
+        }
+        let actual_method = if entry.aes_strength != 0 {
+            if aes_key_len(entry.aes_strength).is_none()
+                || aes_salt_len(entry.aes_strength).is_none()
+            {
+                builtin_ok = false;
+            }
+            entry.aes_actual_method
+        } else {
+            entry.method
+        };
+        if actual_method != 0 && actual_method != 8 {
+            builtin_ok = false;
+        }
+    }
+    (dups, builtin_ok)
+}
+
 /// Pure-Rust fallback ZIP extractor supporting Store, Deflate, ZipCrypto, and WinZip AES-128/192/256.
 /// Strictly blocks Zip-Slip entries and symlinks, and enforces compression bomb guards.
 pub fn extract_zip_builtin(
     path: &Path,
     stage_dir: &Path,
     password: &str,
+    cancel: &AtomicBool,
+) -> Result<BuiltinZipReport, CoreError> {
+    extract_zip_builtin_with_policy(path, stage_dir, password, ConflictPolicy::Overwrite, cancel)
+}
+
+/// Pure-Rust ZIP extractor honoring archive-internal duplicate handling for `Overwrite`, `Skip`, and `Rename`.
+pub fn extract_zip_builtin_with_policy(
+    path: &Path,
+    stage_dir: &Path,
+    password: &str,
+    policy: ConflictPolicy,
     cancel: &AtomicBool,
 ) -> Result<BuiltinZipReport, CoreError> {
     fs::create_dir_all(stage_dir)?;
@@ -606,6 +713,22 @@ pub fn extract_zip_builtin(
         None
     };
 
+    // Pre-scan all valid non-dir members so Rename never collides with later explicit names.
+    let mut reserved_keys: HashSet<String> = HashSet::new();
+    for entry in &entries {
+        if entry.is_dir || entry.is_symlink || entry.is_zip_slip {
+            continue;
+        }
+        if let Some(target) = safe_join_inside(stage_dir, &entry.name) {
+            let rel = target.strip_prefix(stage_dir).unwrap_or(&target);
+            let key = norm_member_rel_key(&rel.to_string_lossy());
+            if !key.is_empty() {
+                reserved_keys.insert(key);
+            }
+        }
+    }
+    let mut written_keys: HashSet<String> = HashSet::new();
+
     for entry in &entries {
         if cancel.load(Ordering::Relaxed) {
             return Err(CoreError::InvalidConfig("用户已取消任务".into()));
@@ -615,7 +738,7 @@ pub fn extract_zip_builtin(
             report.blocked_names.push(entry.name.clone());
             continue;
         }
-        let target = match safe_join_inside(stage_dir, &entry.name) {
+        let orig_target = match safe_join_inside(stage_dir, &entry.name) {
             Some(p) => p,
             None => {
                 report.blocked_entries += 1;
@@ -624,12 +747,50 @@ pub fn extract_zip_builtin(
             }
         };
         if entry.is_dir {
-            fs::create_dir_all(&target)?;
+            fs::create_dir_all(&orig_target)?;
             continue;
         }
         if report.files_extracted >= MAX_FILE_COUNT {
             return Err(CoreError::InvalidConfig("压缩包文件数量超过安全上限".into()));
         }
+
+        let rel = orig_target.strip_prefix(stage_dir).unwrap_or(&orig_target);
+        let key = norm_member_rel_key(&rel.to_string_lossy());
+        let is_dup = !key.is_empty() && !written_keys.insert(key.clone());
+        let target = if is_dup {
+            report.internal_duplicate_names += 1;
+            match policy {
+                ConflictPolicy::Skip => {
+                    report.skipped_conflicts += 1;
+                    report.duplicate_logs.push(format!(
+                        "归档内存在重名成员，已跳过重复项：{}",
+                        entry.name
+                    ));
+                    continue;
+                }
+                ConflictPolicy::Rename => {
+                    let (renamed_path, rel_renamed) =
+                        unique_member_path(&orig_target, stage_dir, &mut reserved_keys)?;
+                    let rk = norm_member_rel_key(&rel_renamed);
+                    written_keys.insert(rk);
+                    report.duplicate_logs.push(format!(
+                        "归档内存在重名成员，已重命名保留：{} -> {}",
+                        entry.name, rel_renamed
+                    ));
+                    renamed_path
+                }
+                ConflictPolicy::Overwrite => {
+                    report.duplicate_logs.push(format!(
+                        "检测到归档内存在重名成员（{}），已按覆盖策略保留后者，并禁止自动删除源压缩包",
+                        entry.name
+                    ));
+                    orig_target
+                }
+            }
+        } else {
+            orig_target
+        };
+
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
         }

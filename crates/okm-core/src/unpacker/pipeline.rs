@@ -21,8 +21,8 @@ use crate::unpacker::volumes::{
     parse_volume_name, probe_renamed_encrypted_volumes, volume_stem, VolumeFamily,
 };
 use crate::unpacker::zip_fast::{
-    extract_zip_builtin, is_unsafe_archive_path, probe_zip_password_parallel, ZipProbeResult,
-    MAX_FILE_COUNT, MAX_TOTAL_BYTES,
+    analyze_zip_duplicates, extract_zip_builtin_with_policy, is_unsafe_archive_path,
+    probe_zip_password_parallel, ZipProbeResult, MAX_FILE_COUNT, MAX_TOTAL_BYTES,
 };
 use crate::CoreError;
 use okm_protocol::{EngineId, PeArch};
@@ -1350,6 +1350,7 @@ struct LayerOutcome {
     files_committed: usize,
     skipped_conflicts: usize,
     blocked_entries: usize,
+    internal_duplicate_names: usize,
     password_used: String,
     engine_used: String,
     message: String,
@@ -1400,6 +1401,7 @@ where
         files_committed: 0,
         skipped_conflicts: 0,
         blocked_entries: 0,
+        internal_duplicate_names: 0,
         password_used: String::new(),
         engine_used: String::new(),
         message: String::new(),
@@ -1995,7 +1997,46 @@ fn summarize_engine_error(output: &str) -> String {
             .map(|es| es.iter().any(|e| e.is_zip_slip || e.is_symlink))
             .unwrap_or(false);
     }
-    let force_builtin_zip = is_zip && analysis.volume_info.is_none() && has_unsafe_zip_entries;
+    let (zip_dup_count, zip_builtin_ok) = if is_zip && analysis.volume_info.is_none() {
+        analyze_zip_duplicates(&working_path)
+    } else {
+        (0, false)
+    };
+    let mut non_zip_dup_count = 0usize;
+    if !is_zip && analysis.volume_info.is_none() {
+        if let Some(sz) = engines
+            .iter()
+            .find(|e| e.available && e.kind == EngineKind::SevenZip)
+        {
+            if let Ok(listing) = crate::unpacker::engines::list_archive_7z_summary(
+                sz,
+                &working_path,
+                &chosen_password,
+                &current_kind,
+                Duration::from_secs(10),
+            ) {
+                let mut seen_paths = HashSet::new();
+                for e in &listing.entries {
+                    if e.is_folder {
+                        continue;
+                    }
+                    let key = e
+                        .path
+                        .replace('/', "\\")
+                        .trim_matches('\\')
+                        .to_ascii_lowercase();
+                    if !key.is_empty() && !seen_paths.insert(key) {
+                        non_zip_dup_count += 1;
+                    }
+                }
+            }
+        }
+    }
+    let force_builtin_for_dups =
+        zip_dup_count > 0 && conflict != ConflictPolicy::Overwrite && zip_builtin_ok;
+    let force_builtin_zip = is_zip
+        && analysis.volume_info.is_none()
+        && (has_unsafe_zip_entries || force_builtin_for_dups);
 
     let mut extracted = false;
     let mut last_wrong_pw = false;
@@ -2012,13 +2053,23 @@ fn summarize_engine_error(output: &str) -> String {
             stage: "extract".into(),
             engine: "Built-in Rust ZIP".into(),
             percent: 50,
-            message: "检测到潜在路径穿越条目，已切换内置安全解压器严格拦截...".into(),
+            message: if has_unsafe_zip_entries {
+                "检测到潜在路径穿越条目，已切换内置安全解压器严格拦截...".into()
+            } else {
+                "检测到归档内存在重名成员，已切换内置安全解压器按策略保留...".into()
+            },
         });
         if cancel.load(Ordering::Relaxed) {
             mark_layer_cancelled(&mut out);
             return out;
         }
-        match extract_zip_builtin(&working_path, stage.path(), &chosen_password, cancel) {
+        match extract_zip_builtin_with_policy(
+            &working_path,
+            stage.path(),
+            &chosen_password,
+            conflict,
+            cancel,
+        ) {
             Ok(rep) => {
                 if cancel.load(Ordering::Relaxed) {
                     mark_layer_cancelled(&mut out);
@@ -2027,7 +2078,12 @@ fn summarize_engine_error(output: &str) -> String {
                 for name in rep.blocked_names {
                     out.logs.push(format!("已严格拦截越界/链接条目：{name}"));
                 }
+                out.logs.extend(rep.duplicate_logs);
                 out.blocked_entries += rep.blocked_entries;
+                out.skipped_conflicts += rep.skipped_conflicts;
+                if conflict == ConflictPolicy::Overwrite {
+                    out.internal_duplicate_names += rep.internal_duplicate_names;
+                }
                 out.engine_used = "Built-in Rust ZIP".into();
                 extracted = true;
             }
@@ -2088,7 +2144,13 @@ fn summarize_engine_error(output: &str) -> String {
                     mark_layer_cancelled(&mut out);
                     return out;
                 }
-                match extract_zip_builtin(&working_path, stage.path(), &chosen_password, cancel) {
+                match extract_zip_builtin_with_policy(
+                    &working_path,
+                    stage.path(),
+                    &chosen_password,
+                    conflict,
+                    cancel,
+                ) {
                     Ok(rep) => {
                         if cancel.load(Ordering::Relaxed) {
                             mark_layer_cancelled(&mut out);
@@ -2097,7 +2159,12 @@ fn summarize_engine_error(output: &str) -> String {
                         for name in rep.blocked_names {
                             out.logs.push(format!("已严格拦截越界/链接条目：{name}"));
                         }
+                        out.logs.extend(rep.duplicate_logs);
                         out.blocked_entries += rep.blocked_entries;
+                        out.skipped_conflicts += rep.skipped_conflicts;
+                        if conflict == ConflictPolicy::Overwrite {
+                            out.internal_duplicate_names += rep.internal_duplicate_names;
+                        }
                         out.engine_used = "Built-in Rust ZIP".into();
                         extracted = true;
                         break;
@@ -2206,6 +2273,20 @@ fn summarize_engine_error(output: &str) -> String {
         return out;
     }
 
+    // Guard source deletion if an external engine extracted an archive with duplicate members.
+    if out.engine_used != "Built-in Rust ZIP" && zip_dup_count > 0 {
+        out.internal_duplicate_names += zip_dup_count;
+        out.logs.push(format!(
+            "警告：ZIP 归档内存在 {zip_dup_count} 个重名成员，无法保证外部引擎保留全部副本，已禁止自动删除源压缩包"
+        ));
+    }
+    if non_zip_dup_count > 0 {
+        out.internal_duplicate_names += non_zip_dup_count;
+        out.logs.push(format!(
+            "警告：归档内存在 {non_zip_dup_count} 个重名成员，已禁止自动删除源压缩包"
+        ));
+    }
+
     // Commit staged files into out_dir with strict Zip-Slip & symlink guard
     match commit_staged_files_with_options(
         stage.path(),
@@ -2221,7 +2302,7 @@ fn summarize_engine_error(output: &str) -> String {
             out.cancelled = cancel.load(Ordering::Relaxed);
             out.layers = prep_layers + 1;
             out.files_committed = stats.files_committed;
-            out.skipped_conflicts = stats.skipped_conflicts;
+            out.skipped_conflicts += stats.skipped_conflicts;
             out.blocked_entries += stats.blocked_entries;
             out.committed_paths = stats.committed_paths;
             if !chosen_password.is_empty() {
@@ -2385,6 +2466,7 @@ where
     let mut layer_dict: Vec<String> = dict_passwords.to_vec();
     let mut seen_fingerprints: HashSet<(u64, String)> = HashSet::new();
     let mut committed_final: HashMap<String, PathBuf> = HashMap::new();
+    let mut total_internal_duplicates = 0usize;
     for (_, fp) in &src_targets {
         if let Some(fp) = fp {
             seen_fingerprints.insert(fp.clone());
@@ -2442,6 +2524,7 @@ where
             result.logs.extend(one.logs);
             result.skipped_conflicts += one.skipped_conflicts;
             result.blocked_entries += one.blocked_entries;
+            total_internal_duplicates += one.internal_duplicate_names;
 
             if !one.ok {
                 if one.cancelled || cancel.load(Ordering::Relaxed) {
@@ -2527,6 +2610,7 @@ where
                     && !cancel.load(Ordering::Relaxed)
                     && one.skipped_conflicts == 0
                     && one.blocked_entries == 0
+                    && one.internal_duplicate_names == 0
                 {
                     let targets = if !one.consumed_volumes.is_empty() {
                         one.consumed_volumes
@@ -2678,7 +2762,9 @@ where
             names.join("、")
         );
     } else if result.layers > 0 {
-        let can_delete_source = result.skipped_conflicts == 0 && result.blocked_entries == 0;
+        let can_delete_source = result.skipped_conflicts == 0
+            && result.blocked_entries == 0
+            && total_internal_duplicates == 0;
         let mut aborted_by_cancel = false;
         let mut deleted_any_source = false;
         if req.delete_source_on_success {
