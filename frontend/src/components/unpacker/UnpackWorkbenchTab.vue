@@ -242,6 +242,7 @@ async function resumeResultWithPassword(r: BatchExtractResult["results"][number]
         allowPackageUnpack: allowPackage.value,
         reuseExactOutDir: true,
         deleteSourceOnSuccess: true,
+        resumeToken: r.resumeToken,
       });
     } else {
       await unpackStart({

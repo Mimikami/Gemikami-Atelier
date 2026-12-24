@@ -34,6 +34,10 @@ pub fn default_unpack_history_path() -> PathBuf {
     default_data_dir().join("unpack_history.json")
 }
 
+pub fn default_unpack_resume_sessions_path() -> PathBuf {
+    default_data_dir().join("unpack_resume_sessions.json")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConflictPolicy {

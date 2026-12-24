@@ -170,6 +170,7 @@ fn default_req(path: &Path, out_root: Option<&Path>) -> ExtractRequest {
         allow_package_unpack: false,
         reuse_exact_out_dir: false,
         delete_source_on_success: false,
+        resume_token: None,
     }
 }
 
@@ -1880,4 +1881,141 @@ fn cancellation_depth1_multi_item_and_priority_over_inner_paused() {
     );
     assert!(td3.path().join("one.txt").is_file());
     assert!(!td3.path().join("two.txt").is_file());
+}
+
+#[test]
+fn audit24_resume_keeps_the_outer_input_in_shared_output() {
+    let td = TempDir::new("resume_root");
+    let dir = td.path();
+    let root = dir.join("game.zip");
+    let nested = build_test_zip(&[("done.txt", b"ok")], None, false);
+    let pending = build_test_zip(&[("game.zip", &nested)], Some("fixture"), false);
+    let outer = build_test_zip(&[("part.zip", &pending)], None, false);
+    fs::write(&root, &outer).unwrap();
+    let run = |req: &ExtractRequest| {
+        super::pipeline::extract_batch_readonly(
+            req, &UnpackSettings::default(), &[], "audit24", &AtomicBool::new(false), |_| {},
+        )
+    };
+    let start = run(&default_req(&root, Some(dir)));
+    let paused = &start.results[0];
+    assert!(paused.inner_paused && paused.pending_password_paths.len() == 1);
+    assert!(paused.resume_token.is_some());
+    assert_eq!(fs::read(&root).unwrap(), outer);
+    // Match resumeResultWithPassword with the existing output directory.
+    let mut req = default_req(
+        Path::new(&paused.pending_password_paths[0]), Some(Path::new(&paused.output_dir)),
+    );
+    req.manual_password = "fixture".into();
+    req.reuse_exact_out_dir = true;
+    req.delete_source_on_success = true;
+    let resumed = run(&req);
+    let done = fs::read(dir.join("done.txt")).ok();
+    assert!(
+        fs::read(&root).ok().as_ref() == Some(&outer),
+        "original archive lost on resume: exists={}, succeeded={}, done={:?}",
+        root.exists(), resumed.succeeded, done,
+    );
+    assert_eq!(done.as_deref(), Some(b"ok".as_slice()));
+}
+
+#[test]
+fn audit24_resume_token_chains_multi_layer_and_orphaned_overwrite_preserves_existing() {
+    use super::pipeline::{extract_batch_readonly_with_sessions, ResumeSessionStore};
+    // 1) Explicit token chaining across 3 layers with persisted ResumeSessionStore
+    let td = TempDir::new("resume_chain");
+    let dir = td.path();
+    let root = dir.join("game.zip");
+    let layer4 = build_test_zip(&[("deep.txt", b"deep")], None, false);
+    let layer3 = build_test_zip(&[("game.zip", &layer4)], Some("pw2"), false);
+    let layer2 = build_test_zip(&[("layer3.zip", &layer3)], Some("pw1"), false);
+    let outer = build_test_zip(&[("layer2.zip", &layer2)], None, false);
+    fs::write(&root, &outer).unwrap();
+
+    let sess_path = dir.join("sessions.json");
+    let mut store = ResumeSessionStore::default();
+    let s1 = extract_batch_readonly_with_sessions(
+        &default_req(&root, Some(dir)),
+        &UnpackSettings::default(),
+        &[],
+        Some(&mut store),
+        "c1",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(s1.results[0].inner_paused);
+    let tok1 = s1.results[0].resume_token.clone().expect("tok1");
+    store.save_atomic(&sess_path).unwrap();
+
+    // Reload from disk to simulate app restart
+    let mut store2 = ResumeSessionStore::load_or_default(&sess_path).unwrap();
+    let mut req2 = default_req(
+        Path::new(&s1.results[0].pending_password_paths[0]),
+        Some(dir),
+    );
+    req2.manual_password = "pw1".into();
+    req2.reuse_exact_out_dir = true;
+    req2.delete_source_on_success = true;
+    req2.resume_token = Some(tok1);
+    let s2 = extract_batch_readonly_with_sessions(
+        &req2,
+        &UnpackSettings::default(),
+        &[],
+        Some(&mut store2),
+        "c2",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert!(s2.results[0].inner_paused, "expected second pause on layer3.zip");
+    let tok2 = s2.results[0].resume_token.clone().expect("tok2");
+    assert_eq!(fs::read(&root).unwrap(), outer);
+
+    let mut req3 = default_req(
+        Path::new(&s2.results[0].pending_password_paths[0]),
+        Some(dir),
+    );
+    req3.manual_password = "pw2".into();
+    req3.reuse_exact_out_dir = true;
+    req3.delete_source_on_success = true;
+    req3.resume_token = Some(tok2);
+    let s3 = extract_batch_readonly_with_sessions(
+        &req3,
+        &UnpackSettings::default(),
+        &[],
+        Some(&mut store2),
+        "c3",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(s3.succeeded, 1);
+    assert_eq!(fs::read(&root).unwrap(), outer, "outer game.zip must survive 3-layer chained resume");
+    assert_eq!(fs::read(dir.join("deep.txt")).unwrap(), b"deep");
+
+    // 2) Orphaned restart resume (empty session store) under Overwrite protects pre-existing extensionless file
+    let td2 = TempDir::new("resume_orphan");
+    let dir2 = td2.path();
+    let existing = dir2.join("mystery_blob");
+    let orig_bytes = b"pre-existing-disguised-archive-bytes";
+    fs::write(&existing, orig_bytes).unwrap();
+    let pending = dir2.join("pending.zip");
+    let pending_bytes = build_test_zip(&[("mystery_blob", b"replacement")], None, false);
+    fs::write(&pending, &pending_bytes).unwrap();
+
+    let mut empty_store = ResumeSessionStore::default();
+    let mut orphan_req = default_req(&pending, Some(dir2));
+    orphan_req.conflict = ConflictPolicy::Overwrite;
+    orphan_req.reuse_exact_out_dir = true;
+    orphan_req.delete_source_on_success = true;
+    let orphan_res = extract_batch_readonly_with_sessions(
+        &orphan_req,
+        &UnpackSettings::default(),
+        &[],
+        Some(&mut empty_store),
+        "orphan",
+        &AtomicBool::new(false),
+        |_| {},
+    );
+    assert_eq!(orphan_res.succeeded, 1);
+    assert_eq!(fs::read(&existing).unwrap(), orig_bytes, "orphaned resume must not overwrite existing file");
+    assert_eq!(fs::read(dir2.join("mystery_blob_2")).unwrap(), b"replacement");
 }

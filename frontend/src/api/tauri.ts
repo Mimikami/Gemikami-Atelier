@@ -1206,6 +1206,7 @@ export interface UnpackExtractRequest {
   allowPackageUnpack: boolean;
   reuseExactOutDir?: boolean;
   deleteSourceOnSuccess?: boolean;
+  resumeToken?: string;
 }
 
 export interface UnpackProgressEvent {
@@ -1238,6 +1239,7 @@ export interface SingleExtractResult {
   needsPassword: boolean;
   innerPaused: boolean;
   pendingPasswordPaths: string[];
+  resumeToken?: string;
   blockedPackage: boolean;
   cancelled: boolean;
   layers: number;

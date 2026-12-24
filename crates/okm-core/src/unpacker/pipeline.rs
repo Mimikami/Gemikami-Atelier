@@ -29,8 +29,147 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+const RESUME_SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
+const MAX_RESUME_SESSIONS: usize = 512;
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeSession {
+    pub token: String,
+    pub protected_paths: HashSet<String>,
+    pub pending_paths: HashSet<String>,
+    pub output_dir_key: String,
+    pub created_at_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeSessionStore {
+    #[serde(default)]
+    pub sessions: Vec<ResumeSession>,
+}
+
+impl ResumeSessionStore {
+    pub fn load_or_default(path: &Path) -> Result<Self, CoreError> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let bytes = fs::read(path)?;
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(Self::default());
+        }
+        let mut store: Self = serde_json::from_slice(&bytes)?;
+        store.prune(now_unix_secs());
+        Ok(store)
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), CoreError> {
+        let mut snapshot = self.clone();
+        snapshot.prune(now_unix_secs());
+        let bytes = serde_json::to_vec_pretty(&snapshot)?;
+        crate::storage::write_bytes_atomic_replace(path, &bytes)?;
+        Ok(())
+    }
+
+    pub fn prune(&mut self, now_secs: u64) {
+        self.sessions.retain(|s| {
+            !s.pending_paths.is_empty()
+                && now_secs.saturating_sub(s.created_at_secs) <= RESUME_SESSION_TTL_SECS
+        });
+        if self.sessions.len() > MAX_RESUME_SESSIONS {
+            self.sessions
+                .sort_by(|a, b| b.created_at_secs.cmp(&a.created_at_secs));
+            self.sessions.truncate(MAX_RESUME_SESSIONS);
+        }
+    }
+
+    pub fn register(
+        &mut self,
+        protected_paths: HashSet<String>,
+        pending_paths: HashSet<String>,
+        output_dir_key: String,
+    ) -> String {
+        let now = now_unix_secs();
+        self.prune(now);
+        let token = Uuid::new_v4().to_string();
+        self.sessions.push(ResumeSession {
+            token: token.clone(),
+            protected_paths,
+            pending_paths,
+            output_dir_key,
+            created_at_secs: now,
+        });
+        if self.sessions.len() > MAX_RESUME_SESSIONS {
+            self.prune(now);
+        }
+        token
+    }
+
+    pub fn resolve_protected(
+        &self,
+        token: Option<&str>,
+        pending_key: &str,
+        output_dir_key: &str,
+    ) -> Option<(String, HashSet<String>)> {
+        let now = now_unix_secs();
+        if let Some(tok) = token.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(s) = self.sessions.iter().rev().find(|s| {
+                s.token == tok && now.saturating_sub(s.created_at_secs) <= RESUME_SESSION_TTL_SECS
+            }) {
+                return Some((s.token.clone(), s.protected_paths.clone()));
+            }
+        }
+        self.sessions
+            .iter()
+            .rev()
+            .filter(|s| {
+                now.saturating_sub(s.created_at_secs) <= RESUME_SESSION_TTL_SECS
+                    && s.output_dir_key == output_dir_key
+                    && s.pending_paths.contains(pending_key)
+            })
+            .max_by_key(|s| s.created_at_secs)
+            .map(|s| (s.token.clone(), s.protected_paths.clone()))
+    }
+
+    pub fn mark_pending_completed(
+        &mut self,
+        token: Option<&str>,
+        pending_key: &str,
+        output_dir_key: &str,
+    ) -> bool {
+        let mut changed = false;
+        let target_tok = token.map(str::trim).filter(|s| !s.is_empty());
+        for s in &mut self.sessions {
+            let matches_tok = target_tok.is_some_and(|t| s.token == t);
+            let matches_fallback =
+                target_tok.is_none() && s.output_dir_key == output_dir_key;
+            if (matches_tok || matches_fallback) && s.pending_paths.remove(pending_key) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.sessions.retain(|s| !s.pending_paths.is_empty());
+        }
+        changed
+    }
+}
+
+static RESUME_SESSIONS: OnceLock<Mutex<ResumeSessionStore>> = OnceLock::new();
+
+fn resume_registry() -> &'static Mutex<ResumeSessionStore> {
+    RESUME_SESSIONS.get_or_init(|| Mutex::new(ResumeSessionStore::default()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -56,6 +195,8 @@ pub struct ExtractRequest {
     pub reuse_exact_out_dir: bool,
     #[serde(default)]
     pub delete_source_on_success: bool,
+    #[serde(default)]
+    pub resume_token: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -104,6 +245,8 @@ pub struct SingleExtractResult {
     pub inner_paused: bool,
     #[serde(default)]
     pub pending_password_paths: Vec<String>,
+    #[serde(default)]
+    pub resume_token: Option<String>,
     pub blocked_package: bool,
     pub cancelled: bool,
     pub layers: usize,
@@ -433,6 +576,26 @@ pub(super) fn commit_staged_files(
     protected_paths: &HashSet<String>,
     logs: &mut Vec<String>,
 ) -> Result<CommitStats, CoreError> {
+    commit_staged_files_with_options(
+        stage_dir,
+        out_dir,
+        policy,
+        archive_size,
+        protected_paths,
+        false,
+        logs,
+    )
+}
+
+pub(super) fn commit_staged_files_with_options(
+    stage_dir: &Path,
+    out_dir: &Path,
+    policy: ConflictPolicy,
+    archive_size: u64,
+    protected_paths: &HashSet<String>,
+    protect_existing_on_overwrite: bool,
+    logs: &mut Vec<String>,
+) -> Result<CommitStats, CoreError> {
     fs::create_dir_all(out_dir)?;
     let canon_stage = fs::canonicalize(stage_dir)?;
     let canon_out = fs::canonicalize(out_dir)?;
@@ -537,8 +700,18 @@ pub(super) fn commit_staged_files(
             .iter()
             .map(|(_, dst)| norm_file_key(dst))
             .collect();
-        let vol_overrides =
-            compute_volume_group_relocations(&dir_files, policy, protected_paths, &mut reserved_keys)?;
+        let effective_vol_policy =
+            if protect_existing_on_overwrite && policy == ConflictPolicy::Overwrite {
+                ConflictPolicy::Rename
+            } else {
+                policy
+            };
+        let vol_overrides = compute_volume_group_relocations(
+            &dir_files,
+            effective_vol_policy,
+            protected_paths,
+            &mut reserved_keys,
+        )?;
 
         let mut plan: Vec<PlannedCommit> = Vec::with_capacity(dir_files.len());
         for (idx, (src_path, dst_path)) in dir_files.into_iter().enumerate() {
@@ -594,12 +767,31 @@ pub(super) fn commit_staged_files(
                             });
                         }
                         ConflictPolicy::Overwrite => {
-                            plan.push(PlannedCommit {
-                                src_path,
-                                dst_path,
-                                overwrite_existing: true,
-                                log: None,
-                            });
+                            if protect_existing_on_overwrite {
+                                let relocated = unique_file_path_not_in(
+                                    &dst_path,
+                                    protected_paths,
+                                    &mut reserved_keys,
+                                )?;
+                                let log = Some(format!(
+                                    "未找到续解保护会话，已保留现有目标文件并将新文件独立落盘：{} -> {}",
+                                    dst_path.display(),
+                                    relocated.display()
+                                ));
+                                plan.push(PlannedCommit {
+                                    src_path,
+                                    dst_path: relocated,
+                                    overwrite_existing: false,
+                                    log,
+                                });
+                            } else {
+                                plan.push(PlannedCommit {
+                                    src_path,
+                                    dst_path,
+                                    overwrite_existing: true,
+                                    log: None,
+                                });
+                            }
                         }
                     }
                 } else {
@@ -1059,6 +1251,7 @@ fn extract_one_layer<F>(
     manual_pw: &str,
     conflict: ConflictPolicy,
     protected_paths: &HashSet<String>,
+    protect_existing_on_overwrite: bool,
     depth: usize,
     item_index: usize,
     item_total: usize,
@@ -1232,12 +1425,13 @@ where
                                 mark_layer_cancelled(&mut out);
                                 return out;
                             }
-                            let committed = match commit_staged_files(
+                            let committed = match commit_staged_files_with_options(
                                 stage.path(),
                                 out_dir,
                                 conflict,
                                 analysis.size,
                                 &effective_protected,
+                                protect_existing_on_overwrite,
                                 &mut out.logs,
                             ) {
                                 Ok(c) => c,
@@ -1436,12 +1630,13 @@ where
                                     let _ = fs::create_dir_all(p);
                                 }
                                 let _ = fs::rename(&dec_path, &final_name_path);
-                                let committed = match commit_staged_files(
+                                let committed = match commit_staged_files_with_options(
                                     &td.path().join("single_out"),
                                     out_dir,
                                     conflict,
                                     analysis.size,
                                     &effective_protected,
+                                    protect_existing_on_overwrite,
                                     &mut out.logs,
                                 ) {
                                     Ok(c) => c,
@@ -1881,12 +2076,13 @@ fn summarize_engine_error(output: &str) -> String {
     }
 
     // Commit staged files into out_dir with strict Zip-Slip & symlink guard
-    match commit_staged_files(
+    match commit_staged_files_with_options(
         stage.path(),
         out_dir,
         conflict,
         archive_size,
         &effective_protected,
+        protect_existing_on_overwrite,
         &mut out.logs,
     ) {
         Ok(stats) => {
@@ -1966,6 +2162,8 @@ where
         engines,
         dict_passwords,
         &HashSet::new(),
+        false,
+        None,
         item_index,
         item_total,
         task_id,
@@ -1982,6 +2180,8 @@ fn extract_universal_with_protected<F>(
     engines: &[EngineInfo],
     dict_passwords: &[String],
     extra_protected_keys: &HashSet<String>,
+    protect_existing_on_overwrite: bool,
+    session_store: Option<&mut ResumeSessionStore>,
     item_index: usize,
     item_total: usize,
     task_id: &str,
@@ -2020,6 +2220,7 @@ where
         needs_password: false,
         inner_paused: false,
         pending_password_paths: Vec::new(),
+        resume_token: None,
         blocked_package: false,
         cancelled: false,
         layers: 0,
@@ -2094,6 +2295,7 @@ where
                 req.manual_password.as_str(),
                 req.conflict,
                 &layer_protected_keys,
+                protect_existing_on_overwrite,
                 depth,
                 item_index,
                 item_total,
@@ -2310,6 +2512,24 @@ where
             .collect();
         result.ok = false;
         result.files = final_paths.len();
+        let pending_keys: HashSet<String> = result
+            .pending_password_paths
+            .iter()
+            .map(|p| norm_file_key(Path::new(p)))
+            .collect();
+        let mut session_protected = root_protected_keys.clone();
+        for pk in &pending_keys {
+            session_protected.remove(pk);
+        }
+        let out_dir_key = norm_file_key(&out_dir);
+        let token = if let Some(store) = session_store {
+            store.register(session_protected, pending_keys, out_dir_key)
+        } else if let Ok(mut reg) = resume_registry().lock() {
+            reg.register(session_protected, pending_keys, out_dir_key)
+        } else {
+            Uuid::new_v4().to_string()
+        };
+        result.resume_token = Some(token);
         let names: Vec<String> = result
             .pending_password_paths
             .iter()
@@ -2425,6 +2645,29 @@ pub fn extract_batch_readonly<F>(
     ordered_passwords: &[String],
     task_id: &str,
     cancel: &AtomicBool,
+    on_progress: F,
+) -> BatchExtractResult
+where
+    F: FnMut(UnpackProgressEvent),
+{
+    extract_batch_readonly_with_sessions(
+        req,
+        settings,
+        ordered_passwords,
+        None,
+        task_id,
+        cancel,
+        on_progress,
+    )
+}
+
+pub fn extract_batch_readonly_with_sessions<F>(
+    req: &ExtractRequest,
+    settings: &UnpackSettings,
+    ordered_passwords: &[String],
+    mut external_sessions: Option<&mut ResumeSessionStore>,
+    task_id: &str,
+    cancel: &AtomicBool,
     mut on_progress: F,
 ) -> BatchExtractResult
 where
@@ -2468,6 +2711,7 @@ where
             sub_req.out_root = Some(safe_out_dir.to_string_lossy().into_owned());
             sub_req.subfolder = false;
             sub_req.reuse_exact_out_dir = true;
+            sub_req.resume_token = None;
             let mut r = extract_universal_with_protected(
                 &assembled.first_volume,
                 &sub_req,
@@ -2475,6 +2719,8 @@ where
                 &engines,
                 ordered_passwords,
                 &batch_protected_keys,
+                false,
+                external_sessions.as_deref_mut(),
                 1,
                 1,
                 task_id,
@@ -2506,9 +2752,59 @@ where
     });
 
     let total = targets.len();
+    let out_root_path = req
+        .out_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let has_explicit_token = req
+        .resume_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
     for (idx, src) in targets.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        let mut target_protected = batch_protected_keys.clone();
+        let mut protect_existing_on_overwrite = false;
+        let mut matched_token: Option<String> = None;
+        let pending_key = norm_file_key(src);
+        let out_dir_key = norm_file_key(&resolve_output_dir(
+            src,
+            out_root_path.as_deref(),
+            req.naming,
+            req.subfolder,
+        ));
+        let is_resume_attempt = has_explicit_token || req.reuse_exact_out_dir;
+        if is_resume_attempt {
+            let resolved = if let Some(store) = external_sessions.as_deref() {
+                store.resolve_protected(req.resume_token.as_deref(), &pending_key, &out_dir_key)
+            } else {
+                resume_registry()
+                    .lock()
+                    .ok()
+                    .and_then(|reg| {
+                        reg.resolve_protected(
+                            req.resume_token.as_deref(),
+                            &pending_key,
+                            &out_dir_key,
+                        )
+                    })
+            };
+            if let Some((tok, inherited)) = resolved {
+                matched_token = Some(tok);
+                for k in inherited {
+                    if k != pending_key {
+                        target_protected.insert(k);
+                    }
+                }
+            } else if req.reuse_exact_out_dir
+                && req.delete_source_on_success
+                && req.conflict == ConflictPolicy::Overwrite
+            {
+                protect_existing_on_overwrite = true;
+            }
         }
         let r = extract_universal_with_protected(
             src,
@@ -2516,13 +2812,30 @@ where
             settings,
             &engines,
             ordered_passwords,
-            &batch_protected_keys,
+            &target_protected,
+            protect_existing_on_overwrite,
+            external_sessions.as_deref_mut(),
             idx + 1,
             total,
             task_id,
             cancel,
             &mut on_progress,
         );
+        if r.ok && !r.inner_paused && !r.cancelled && is_resume_attempt {
+            if let Some(store) = external_sessions.as_deref_mut() {
+                store.mark_pending_completed(
+                    matched_token.as_deref(),
+                    &pending_key,
+                    &out_dir_key,
+                );
+            } else if let Ok(mut reg) = resume_registry().lock() {
+                reg.mark_pending_completed(
+                    matched_token.as_deref(),
+                    &pending_key,
+                    &out_dir_key,
+                );
+            }
+        }
         if r.ok {
             succeeded += 1;
         } else {

@@ -1,9 +1,10 @@
 use crate::translation_runtime::ConfigCorruptionIssue;
 use okm_core::unpacker::{
     aggregate_input_paths, analyze_file, default_unpack_history_path,
-    default_unpack_passwords_path, default_unpack_settings_path, extract_batch_readonly,
-    resolve_engines, scan_games_in_dir, AnalysisReport, BatchExtractResult,
-    DetectedGameCandidate, EngineInfo, ExtractRequest, PasswordImportReport, UnpackHistoryEntry,
+    default_unpack_passwords_path, default_unpack_resume_sessions_path,
+    default_unpack_settings_path, extract_batch_readonly_with_sessions, resolve_engines,
+    scan_games_in_dir, AnalysisReport, BatchExtractResult, DetectedGameCandidate, EngineInfo,
+    ExtractRequest, PasswordImportReport, ResumeSessionStore, UnpackHistoryEntry,
     UnpackHistoryStore, UnpackPasswordEntry, UnpackPasswordStore, UnpackSettings,
 };
 use std::collections::HashSet;
@@ -77,10 +78,12 @@ pub struct UnpackerRuntime {
     passwords_path: PathBuf,
     settings_path: PathBuf,
     history_path: PathBuf,
+    resume_sessions_path: PathBuf,
     passwords: Mutex<UnpackPasswordStore>,
     passwords_corruption: Mutex<Option<ConfigCorruptionIssue>>,
     settings: Mutex<UnpackSettings>,
     history: Mutex<UnpackHistoryStore>,
+    resume_sessions: Mutex<ResumeSessionStore>,
     running: AtomicBool,
     cancel_flag: Arc<AtomicBool>,
     active_task_id: Mutex<Option<String>>,
@@ -88,10 +91,11 @@ pub struct UnpackerRuntime {
 
 impl UnpackerRuntime {
     pub fn new() -> Self {
-        Self::new_with_paths(
+        Self::new_with_all_paths(
             default_unpack_passwords_path(),
             default_unpack_settings_path(),
             default_unpack_history_path(),
+            default_unpack_resume_sessions_path(),
         )
     }
 
@@ -99,6 +103,24 @@ impl UnpackerRuntime {
         passwords_path: PathBuf,
         settings_path: PathBuf,
         history_path: PathBuf,
+    ) -> Self {
+        let resume_sessions_path = history_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("unpack_resume_sessions.json");
+        Self::new_with_all_paths(
+            passwords_path,
+            settings_path,
+            history_path,
+            resume_sessions_path,
+        )
+    }
+
+    pub fn new_with_all_paths(
+        passwords_path: PathBuf,
+        settings_path: PathBuf,
+        history_path: PathBuf,
+        resume_sessions_path: PathBuf,
     ) -> Self {
         let (passwords, passwords_corruption) =
             match UnpackPasswordStore::load_or_default(&passwords_path) {
@@ -122,15 +144,19 @@ impl UnpackerRuntime {
             };
         let settings = UnpackSettings::load_or_default(&settings_path).unwrap_or_default();
         let history = UnpackHistoryStore::load_or_default(&history_path).unwrap_or_default();
+        let resume_sessions =
+            ResumeSessionStore::load_or_default(&resume_sessions_path).unwrap_or_default();
 
         Self {
             passwords_path,
             settings_path,
             history_path,
+            resume_sessions_path,
             passwords: Mutex::new(passwords),
             passwords_corruption: Mutex::new(passwords_corruption),
             settings: Mutex::new(settings),
             history: Mutex::new(history),
+            resume_sessions: Mutex::new(resume_sessions),
             running: AtomicBool::new(false),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             active_task_id: Mutex::new(None),
@@ -386,17 +412,36 @@ impl UnpackerRuntime {
                 })
                 .unwrap_or_default();
 
+            let mut resume_sessions = runtime
+                .resume_sessions
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let before_sessions = resume_sessions.clone();
+
             let app_prog = app.clone();
-            let mut batch: BatchExtractResult = extract_batch_readonly(
+            let mut batch: BatchExtractResult = extract_batch_readonly_with_sessions(
                 &req,
                 &settings,
                 &ordered_passwords,
+                Some(&mut resume_sessions),
                 &tid,
                 &cancel,
                 |evt| {
                     let _ = app_prog.emit("unpack:progress", &evt);
                 },
             );
+
+            if resume_sessions != before_sessions {
+                if let Ok(mut sg) = runtime.resume_sessions.lock() {
+                    *sg = resume_sessions.clone();
+                }
+                if let Err(e) = resume_sessions.save_atomic(&runtime.resume_sessions_path) {
+                    let msg = format!("保存续解保护会话失败：{e}");
+                    okm_core::logging::append_default_log("warn", "unpacker", &msg);
+                    batch.warnings.push(msg);
+                }
+            }
 
             runtime.persist_batch_results(&mut batch, &initial_passwords, settings.auto_save_password);
 
@@ -788,6 +833,7 @@ mod tests {
             needs_password: false,
             inner_paused: false,
             pending_password_paths: Vec::new(),
+            resume_token: None,
             blocked_package: false,
             cancelled: false,
             layers: 1,
@@ -910,6 +956,7 @@ mod tests {
                 needs_password: false,
                 inner_paused: false,
                 pending_password_paths: Vec::new(),
+                resume_token: None,
                 blocked_package: false,
                 cancelled: false,
                 layers: 1,
