@@ -725,6 +725,7 @@ pub(super) fn commit_staged_files_with_options(
     let mut total_bytes = 0u64;
     let safe_archive_size = archive_size.max(1);
     let mut committed_by_key: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut checked_parents: HashMap<PathBuf, bool> = HashMap::new();
 
     struct PlannedCommit {
         src_path: PathBuf,
@@ -738,7 +739,7 @@ pub(super) fn commit_staged_files_with_options(
             Ok(r) => r,
             Err(_) => continue,
         };
-        let mut dir_files: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut keyed_files: Vec<(String, PathBuf, PathBuf)> = Vec::new();
         for entry in rd.flatten() {
             let src_path = entry.path();
             let meta = match fs::symlink_metadata(&src_path) {
@@ -781,7 +782,8 @@ pub(super) fn commit_staged_files_with_options(
             }
 
             total_bytes = total_bytes.saturating_add(meta.len());
-            if stats.files_committed + committed_by_key.len() + dir_files.len() >= MAX_FILE_COUNT {
+            if stats.files_committed + committed_by_key.len() + keyed_files.len() >= MAX_FILE_COUNT
+            {
                 return Err(CoreError::InvalidConfig("解压文件数超过安全上限".into()));
             }
             if total_bytes > MAX_TOTAL_BYTES
@@ -792,28 +794,40 @@ pub(super) fn commit_staged_files_with_options(
 
             let dst_path = out_dir.join(rel);
             if let Some(parent) = dst_path.parent() {
-                fs::create_dir_all(parent)?;
-                if let Ok(canon_parent) = fs::canonicalize(parent) {
-                    if !canon_parent.starts_with(&canon_out) {
-                        stats.blocked_entries += 1;
-                        logs.push(format!("已拦截逃逸输出目录的条目：{rel_str}"));
-                        continue;
+                let allowed = match checked_parents.get(parent) {
+                    Some(&ok) => ok,
+                    None => {
+                        fs::create_dir_all(parent)?;
+                        let ok = match fs::canonicalize(parent) {
+                            Ok(canon_parent) => canon_parent.starts_with(&canon_out),
+                            Err(_) => true,
+                        };
+                        checked_parents.insert(parent.to_path_buf(), ok);
+                        ok
                     }
+                };
+                if !allowed {
+                    stats.blocked_entries += 1;
+                    logs.push(format!("已拦截逃逸输出目录的条目：{rel_str}"));
+                    continue;
                 }
             }
-            dir_files.push((src_path, dst_path));
+            let dst_key = norm_file_key(&dst_path);
+            keyed_files.push((dst_key, src_path, dst_path));
         }
 
-        dir_files.sort_by(|a, b| {
-            norm_file_key(&a.1)
-                .cmp(&norm_file_key(&b.1))
+        // Precomputed sort key preserves exact (norm_key, dst_path, src_path) order.
+        keyed_files.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.2.cmp(&b.2))
                 .then_with(|| a.1.cmp(&b.1))
-                .then_with(|| a.0.cmp(&b.0))
         });
 
-        let mut reserved_keys: HashSet<String> = dir_files
+        let mut reserved_keys: HashSet<String> =
+            keyed_files.iter().map(|(k, _, _)| k.clone()).collect();
+        let dir_files: Vec<(PathBuf, PathBuf)> = keyed_files
             .iter()
-            .map(|(_, dst)| norm_file_key(dst))
+            .map(|(_, s, d)| (s.clone(), d.clone()))
             .collect();
         let effective_vol_policy =
             if protect_existing_on_overwrite && policy == ConflictPolicy::Overwrite {
@@ -828,8 +842,8 @@ pub(super) fn commit_staged_files_with_options(
             &mut reserved_keys,
         )?;
 
-        let mut plan: Vec<PlannedCommit> = Vec::with_capacity(dir_files.len());
-        for (idx, (src_path, dst_path)) in dir_files.into_iter().enumerate() {
+        let mut plan: Vec<PlannedCommit> = Vec::with_capacity(keyed_files.len());
+        for (idx, (dst_key, src_path, dst_path)) in keyed_files.into_iter().enumerate() {
             if let Some((relocated, was_protected)) = vol_overrides.get(&idx) {
                 let log = if *was_protected {
                     Some(format!(
@@ -846,77 +860,74 @@ pub(super) fn commit_staged_files_with_options(
                     overwrite_existing: false,
                     log,
                 });
-            } else {
-                let dst_key = norm_file_key(&dst_path);
-                if protected_paths.contains(&dst_key) {
-                    let relocated =
-                        unique_file_path_not_in(&dst_path, protected_paths, &mut reserved_keys)?;
-                    let log = Some(format!(
-                        "检测到与活动输入归档同名的输出，已独立落盘保护：{} -> {}",
-                        dst_path.display(),
-                        relocated.display()
-                    ));
-                    plan.push(PlannedCommit {
-                        src_path,
-                        dst_path: relocated,
-                        overwrite_existing: false,
-                        log,
-                    });
-                } else if dst_path.exists() {
-                    match policy {
-                        ConflictPolicy::Skip => {
-                            stats.skipped_conflicts += 1;
-                            continue;
-                        }
-                        ConflictPolicy::Rename => {
+            } else if protected_paths.contains(&dst_key) {
+                let relocated =
+                    unique_file_path_not_in(&dst_path, protected_paths, &mut reserved_keys)?;
+                let log = Some(format!(
+                    "检测到与活动输入归档同名的输出，已独立落盘保护：{} -> {}",
+                    dst_path.display(),
+                    relocated.display()
+                ));
+                plan.push(PlannedCommit {
+                    src_path,
+                    dst_path: relocated,
+                    overwrite_existing: false,
+                    log,
+                });
+            } else if dst_path.exists() {
+                match policy {
+                    ConflictPolicy::Skip => {
+                        stats.skipped_conflicts += 1;
+                        continue;
+                    }
+                    ConflictPolicy::Rename => {
+                        let relocated = unique_file_path_not_in(
+                            &dst_path,
+                            protected_paths,
+                            &mut reserved_keys,
+                        )?;
+                        plan.push(PlannedCommit {
+                            src_path,
+                            dst_path: relocated,
+                            overwrite_existing: false,
+                            log: None,
+                        });
+                    }
+                    ConflictPolicy::Overwrite => {
+                        if protect_existing_on_overwrite {
                             let relocated = unique_file_path_not_in(
                                 &dst_path,
                                 protected_paths,
                                 &mut reserved_keys,
                             )?;
+                            let log = Some(format!(
+                                "未找到续解保护会话，已保留现有目标文件并将新文件独立落盘：{} -> {}",
+                                dst_path.display(),
+                                relocated.display()
+                            ));
                             plan.push(PlannedCommit {
                                 src_path,
                                 dst_path: relocated,
                                 overwrite_existing: false,
+                                log,
+                            });
+                        } else {
+                            plan.push(PlannedCommit {
+                                src_path,
+                                dst_path,
+                                overwrite_existing: true,
                                 log: None,
                             });
                         }
-                        ConflictPolicy::Overwrite => {
-                            if protect_existing_on_overwrite {
-                                let relocated = unique_file_path_not_in(
-                                    &dst_path,
-                                    protected_paths,
-                                    &mut reserved_keys,
-                                )?;
-                                let log = Some(format!(
-                                    "未找到续解保护会话，已保留现有目标文件并将新文件独立落盘：{} -> {}",
-                                    dst_path.display(),
-                                    relocated.display()
-                                ));
-                                plan.push(PlannedCommit {
-                                    src_path,
-                                    dst_path: relocated,
-                                    overwrite_existing: false,
-                                    log,
-                                });
-                            } else {
-                                plan.push(PlannedCommit {
-                                    src_path,
-                                    dst_path,
-                                    overwrite_existing: true,
-                                    log: None,
-                                });
-                            }
-                        }
                     }
-                } else {
-                    plan.push(PlannedCommit {
-                        src_path,
-                        dst_path,
-                        overwrite_existing: false,
-                        log: None,
-                    });
                 }
+            } else {
+                plan.push(PlannedCommit {
+                    src_path,
+                    dst_path,
+                    overwrite_existing: false,
+                    log: None,
+                });
             }
         }
 
