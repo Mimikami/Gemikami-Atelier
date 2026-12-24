@@ -874,6 +874,10 @@ use super::mvmz_extract::extract_json_value_recursive;
         assert!(!is_already_target_chinese("少女", true));
         assert!(!is_already_target_chinese("幼女", true));
         assert!(!is_already_target_chinese("冒険者", true));
+        // Genuine Japanese kanji words sharing CP932 codepoints must NOT be misclassified as Chinese backflow
+        assert!(!is_already_target_chinese("紅裙", true));
+        assert!(!is_already_target_chinese("軌迹", true));
+        assert!(!is_already_target_chinese("黑騎士", true));
     }
 
     #[test]
@@ -908,6 +912,8 @@ use super::mvmz_extract::extract_json_value_recursive;
         push("\\P[1]の剣", "的剑", TranslationStatus::Reviewed, false);
         // Valid uppercase \N[1] for \n[1] -> MUST NOT auto-clear
         push("\\n[1]の盾", "\\N[1]的盾", TranslationStatus::Machine, false);
+        // Plain English UI bracket label translated -> MUST NOT auto-clear
+        push("[Quest] Defeat the slime", "[任务] 击败史莱姆", TranslationStatus::Machine, false);
 
         let healed = heal_corrupted_control_code_entries(&mut proj);
         assert_eq!(healed, 1);
@@ -918,4 +924,5 @@ use super::mvmz_extract::extract_json_value_recursive;
         assert_eq!(proj.entries[3].translated, "\\n的[1]衣服");
         assert_eq!(proj.entries[4].translated, "的剑");
         assert_eq!(proj.entries[5].translated, "\\N[1]的盾");
+        assert_eq!(proj.entries[6].translated, "[任务] 击败史莱姆");
     }

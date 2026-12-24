@@ -4015,6 +4015,8 @@ fn apply_realtime_batch_items_guarded_in(
                         && !protected_nonempty_set.contains(ol)
                         && !deleted_originals.is_some_and(|ds| ds.contains(ol))
                         && check_critical_control_code_corruption(ol, tl).is_none()
+                        && check_renpy_markup_safety(ol, tl, is_renpy_context(&item.context))
+                            .is_none()
                     {
                         staged_delta.insert(ol.to_string(), Value::String(tl.to_string()));
                     }

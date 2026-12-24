@@ -38,8 +38,13 @@ fn strip_markup_for_backflow(s: &str) -> String {
                 continue;
             }
             if next.is_ascii_alphabetic() {
+                let allow_digits = next != 'n' && next != 'r';
                 let mut end = i + 2;
-                while end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
+                while end < chars.len()
+                    && (chars[end].is_ascii_alphabetic()
+                        || chars[end] == '_'
+                        || (allow_digits && chars[end].is_ascii_digit()))
+                {
                     end += 1;
                 }
                 if end < chars.len() && chars[end] == '[' {
@@ -94,8 +99,13 @@ fn split_interp_parts(s: &str) -> Option<Vec<String>> {
                 continue;
             }
             if next.is_ascii_alphabetic() {
+                let allow_digits = next != 'n' && next != 'r';
                 let mut end = i + 2;
-                while end < chars.len() && (chars[end].is_ascii_alphabetic() || chars[end] == '_') {
+                while end < chars.len()
+                    && (chars[end].is_ascii_alphabetic()
+                        || chars[end] == '_'
+                        || (allow_digits && chars[end].is_ascii_digit()))
+                {
                     end += 1;
                 }
                 if end < chars.len() && chars[end] == '[' {
@@ -377,9 +387,9 @@ fn is_strictly_simplified_chinese_char(c: char) -> bool {
             | '远' | '获' | '赠' | '换' | '购' | '费' | '储' | '隐' | '锁' | '发'
             | '动' | '启' | '响' | '质' | '频' | '视' | '键' | '盘' | '帮' | '错'
             | '误' | '爱' | '乐' | '惊' | '绝' | '赖' | '愿' | '梦' | '忆' | '遗'
-            | '迹' | '谜' | '谁' | '哪' | '怎' | '从' | '别' | '强' | '实' | '历'
-            | '铁' | '银' | '铜' | '钢' | '铠' | '裤' | '裙' | '袜' | '环' | '坠'
-            | '蓝' | '红' | '绿' | '黑'
+            | '谜' | '谁' | '哪' | '怎' | '从' | '别' | '强' | '实' | '历'
+            | '铁' | '银' | '铜' | '钢' | '铠' | '裤' | '袜' | '环' | '坠'
+            | '蓝' | '红' | '绿'
     )
 }
 
