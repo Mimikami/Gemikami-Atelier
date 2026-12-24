@@ -644,8 +644,8 @@ export default {
     targetLang: "Default Target Lang",
     promptPreset: "Prompt Style Preset",
     customPromptPlaceholder: "Enter custom system prompt...",
-    preserveCharacterNames: "Keep character names untranslated (glossary overrides)",
-    preserveCharacterNamesHint: "When enabled, proper personal names keep their original spelling for consistency, while kinship terms, titles, and roles (e.g. Daddy, Father, Uncle, Doctor) are still translated normally. Term glossary entries always take precedence.",
+    preserveCharacterNames: "Keep Latin/Cyrillic names untranslated (glossary overrides)",
+    preserveCharacterNamesHint: "When enabled, only Latin/Cyrillic proper character names (e.g. English/Russian) keep their original spelling. Japanese character names are still naturally translated into the target language (never romanized into English), and kinship terms, titles, and roles (e.g. Daddy, Uncle, Doctor) are translated normally. Term glossary entries always take precedence.",
     lookaheadPresetLabel: "Rolling Dialogue Lookahead",
     lookaheadPresetHint: "Pre-translates upcoming lines ahead of playback in Live AI mode. General LLMs receive the last 2–3 translated lines as read-only context (auto-skipped for SakuraLLM / dedicated MT models).",
     lookaheadPresets: {

@@ -644,8 +644,8 @@ export default {
     targetLang: "默认目标语言",
     promptPreset: "提示词风格预设",
     customPromptPlaceholder: "输入自定义系统提示词...",
-    preserveCharacterNames: "人名统一保留原文不翻译（术语表优先）",
-    preserveCharacterNamesHint: "开启后，仅真实人物专有姓名保留原文不音译（避免同一人名出现多种译法），Daddy/Father/Uncle 等亲属称谓与头衔身份词仍会正常翻译；若需指定人名译名可在术语表中设置。",
+    preserveCharacterNames: "外文人名保留原文（日文名正常译出，术语表优先）",
+    preserveCharacterNamesHint: "开启后，仅英文/俄文等拉丁或西里尔字母角色本名保留原文不音译；日文假名/汉字角色名仍会自然译为目标语言（不会改成英文名），亲属称谓与头衔（如 Daddy、Uncle、お父さん）也正常翻译；术语表指定译名始终最优先。",
     lookaheadPresetLabel: "对话滚动预翻译深度",
     lookaheadPresetHint: "实时 AI 模式下自动往后提前翻译即将到来的对话；通用大模型会自动附带前 2~3 句只读上文（SakuraLLM 等专用翻译模型自动跳过）。",
     lookaheadPresets: {

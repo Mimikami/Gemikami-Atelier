@@ -644,8 +644,8 @@ export default {
     targetLang: "翻訳先言語",
     promptPreset: "プロンプトプリセット",
     customPromptPlaceholder: "カスタムシステムプロンプトを入力...",
-    preserveCharacterNames: "人名は原文のまま保持（用語集を優先）",
-    preserveCharacterNamesHint: "オンにすると、実在する固有名の人名のみ原文のまま維持し、Daddy・Father・Uncle・お父さん・先生などの親族称謂や役職は通常通り翻訳します（用語集の指定訳が最優先）。",
+    preserveCharacterNames: "欧文人名は原文保持（日本語名は翻訳・用語集優先）",
+    preserveCharacterNamesHint: "オンにすると、英語・ロシア語などラテン/キリル文字の固有人名のみ原文のまま保持します。日本語（かな・漢字）のキャラ名は目標言語へ自然に翻訳され、英語名には変換されません。親族称謂・役職も通常通り翻訳され、用語集の指定訳が最優先です。",
     lookaheadPresetLabel: "セリフ先読み翻訳の深さ",
     lookaheadPresetHint: "リアルタイムAI有効時、先のセリフをバックグラウンドで先行翻訳します。汎用LLMには直近2〜3行の参照文脈を自動添付します（SakuraLLM等の専用翻訳モデルは自動スキップ）。",
     lookaheadPresets: {
