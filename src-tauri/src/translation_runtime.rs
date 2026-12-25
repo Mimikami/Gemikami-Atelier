@@ -13,7 +13,7 @@ use okm_core::glossary::GlossaryStore;
 use okm_core::session::SessionManager;
 use okm_core::translation::{
     collect_project_character_roster, heal_corrupted_control_code_entries,
-    heal_preserved_character_name_entries, is_already_target_chinese,
+    heal_escaped_bracket_duplicate_entries, heal_preserved_character_name_entries, is_already_target_chinese,
     is_eligible_auto_roster_name, is_translatable_text, load_or_create_project,
     load_or_create_project_in, merge_extracted_items, now_unix_secs, project_has_japanese_source,
     project_path_in, project_targets_chinese_with_default, prune_polluted_single_char_entries,
@@ -444,7 +444,8 @@ impl TranslationRuntime {
             return Ok(0);
         }
 
-        let mut healed = heal_corrupted_control_code_entries(proj);
+        let mut healed = heal_escaped_bracket_duplicate_entries(proj);
+        healed += heal_corrupted_control_code_entries(proj);
         if preserve_names {
             healed += heal_preserved_character_name_entries(proj, &custom_names, true);
         }
@@ -8596,6 +8597,7 @@ mod tests {
         assert!(q.pending_preload.is_empty());
 
         // 3. HealedFingerprint invalidates on preserve_character_names toggle
+        // and load-time self-heal cleans single-[ post-sub Ren'Py duplicates.
         let mut polluted = TranslationProject::new("commit3-heal", "Heal");
         polluted.entries.push(TranslationEntry {
             original: "Camila".into(),
@@ -8606,12 +8608,38 @@ mod tests {
             warning: None,
             updated_at: 1,
         });
+        polluted.entries.push(TranslationEntry {
+            original: "TV: [[HONEYBEE: secret sauce!]".into(),
+            translated: "电视：[[HONEYBEE：秘密酱料！]".into(),
+            context: "renpy.string".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        polluted.entries.push(TranslationEntry {
+            original: "TV: [HONEYBEE: secret sauce!]".into(),
+            translated: "电视：[HONEYBEE: secret sauce!]".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
         save_project_atomic_in(&base, &polluted).unwrap();
         let h1 = rt
             .heal_project_if_needed_in(&base, "commit3-heal", &mut polluted, "test", "t1")
             .unwrap();
-        assert_eq!(h1, 1);
+        assert_eq!(h1, 2);
         assert_eq!(polluted.entries[0].translated, "Camila");
+        assert!(!polluted
+            .entries
+            .iter()
+            .any(|e| e.original == "TV: [HONEYBEE: secret sauce!]"));
+        assert!(polluted
+            .entries
+            .iter()
+            .any(|e| e.original == "TV: [[HONEYBEE: secret sauce!]"));
         // Verify fingerprint field changes with preserve_character_names
         let fp_true = HealedFingerprint {
             file_mtime_nanos: 1,

@@ -246,25 +246,6 @@ fn is_renpy_ui_literal_noise(s: &str) -> bool {
     !stripped.chars().any(|c| c.is_alphabetic())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::is_renpy_ui_literal_noise;
-
-    #[test]
-    fn renpy_ui_literal_noise_preserves_escaped_brackets_and_skips_exprs() {
-        assert!(!is_renpy_ui_literal_noise("[[We want you! {b}Yay!{/b}]"));
-        assert!(!is_renpy_ui_literal_noise("[[beep]"));
-        assert!(!is_renpy_ui_literal_noise("{{ok}"));
-        assert!(!is_renpy_ui_literal_noise(r"\[CLICK!]"));
-        assert!(!is_renpy_ui_literal_noise(r"\{bold}"));
-        assert!(!is_renpy_ui_literal_noise("%H:%M [[something]"));
-        assert!(is_renpy_ui_literal_noise("[a if b else c]"));
-        assert!(is_renpy_ui_literal_noise("[player_name]"));
-        assert!(is_renpy_ui_literal_noise("[[[player_name]]"));
-        assert!(is_renpy_ui_literal_noise("%H:%M [note]"));
-    }
-}
-
 fn extract_renpy_ast_state(
     cls: &str,
     state: &PVal,
@@ -1324,4 +1305,23 @@ pub(crate) fn extract_rpa_title_image(rpa_path: &Path) -> Option<(String, Vec<u8
     let mut buf = vec![0u8; sz as usize];
     f.read_exact(&mut buf).ok()?;
     Some((name, buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_renpy_ui_literal_noise;
+
+    #[test]
+    fn renpy_ui_literal_noise_preserves_escaped_brackets_and_skips_exprs() {
+        assert!(!is_renpy_ui_literal_noise("[[We want you! {b}Yay!{/b}]"));
+        assert!(!is_renpy_ui_literal_noise("[[beep]"));
+        assert!(!is_renpy_ui_literal_noise("{{ok}"));
+        assert!(!is_renpy_ui_literal_noise(r"\[CLICK!]"));
+        assert!(!is_renpy_ui_literal_noise(r"\{bold}"));
+        assert!(!is_renpy_ui_literal_noise("%H:%M [[something]"));
+        assert!(is_renpy_ui_literal_noise("[a if b else c]"));
+        assert!(is_renpy_ui_literal_noise("[player_name]"));
+        assert!(is_renpy_ui_literal_noise("[[[player_name]]"));
+        assert!(is_renpy_ui_literal_noise("%H:%M [note]"));
+    }
 }

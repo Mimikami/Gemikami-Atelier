@@ -200,7 +200,7 @@ impl TranslationBackflowMatcher {
         let mut interp_patterns = Vec::new();
         let mut seen_parts: HashSet<Vec<String>> = HashSet::new();
 
-        let mut register_output = |val: &str| {
+        let mut register_exact = |val: &str| {
             if val.is_empty() {
                 return;
             }
@@ -223,30 +223,29 @@ impl TranslationBackflowMatcher {
                     }
                 }
             }
-            for cand in [val, tr_s] {
-                if cand.is_empty() || (!cand.contains('[') && !cand.contains('<')) {
-                    continue;
-                }
-                if let Some(parts) = split_interp_parts(cand) {
-                    let non_ws: usize = parts
-                        .iter()
-                        .map(|p| p.chars().filter(|c| !c.is_whitespace()).count())
-                        .sum();
-                    if non_ws < 3 {
-                        continue;
-                    }
-                    let anchor = parts
-                        .iter()
-                        .max_by_key(|p| p.trim().chars().count())
-                        .map(|p| p.as_str())
-                        .unwrap_or("");
-                    if anchor.trim().chars().count() < 2 {
-                        continue;
-                    }
-                    if interp_patterns.len() < 4000 && seen_parts.insert(parts.clone()) {
-                        interp_patterns.push((anchor.to_string(), parts));
-                    }
-                }
+        };
+
+        let mut register_interp_parts = |parts: Vec<String>| {
+            let non_ws: usize = parts
+                .iter()
+                .map(|p| p.chars().filter(|c| !c.is_whitespace()).count())
+                .sum();
+            if non_ws < 3 {
+                return;
+            }
+            let anchor = parts
+                .iter()
+                .max_by_key(|p| p.trim().chars().count())
+                .map(|p| p.as_str())
+                .unwrap_or("");
+            let anchor_trim = anchor.trim();
+            if anchor_trim.chars().count() < 2
+                || !anchor_trim.chars().any(|c| c.is_alphanumeric())
+            {
+                return;
+            }
+            if interp_patterns.len() < 4000 && seen_parts.insert(parts.clone()) {
+                interp_patterns.push((anchor.to_string(), parts));
             }
         };
 
@@ -255,11 +254,32 @@ impl TranslationBackflowMatcher {
             if tr.is_empty() || tr == e.original.trim() {
                 continue;
             }
-            register_output(tr);
-            if tr.contains("[[") {
+            register_exact(tr);
+            let has_esc_br = tr.contains("[[");
+            if has_esc_br {
                 let unesc = unescape_renpy_double_brackets(tr);
                 if unesc != tr {
-                    register_output(unesc.trim());
+                    register_exact(unesc.trim());
+                }
+            }
+            // Split real interpolations ONLY on the pre-unescape text so literal
+            // [[...] spans never become wildcard interpolation holes.
+            let stripped = strip_markup_for_backflow(tr);
+            let tr_s = stripped.trim();
+            for cand in [tr, tr_s] {
+                if cand.is_empty() || (!cand.contains('[') && !cand.contains('<')) {
+                    continue;
+                }
+                if let Some(parts) = split_interp_parts(cand) {
+                    let parts_have_esc = parts.iter().any(|p| p.contains("[["));
+                    register_interp_parts(parts.clone());
+                    if parts_have_esc {
+                        let unesc_parts: Vec<String> = parts
+                            .into_iter()
+                            .map(|p| unescape_renpy_double_brackets(&p))
+                            .collect();
+                        register_interp_parts(unesc_parts);
+                    }
                 }
             }
         }

@@ -1238,10 +1238,35 @@ use super::mvmz_extract::extract_json_value_recursive;
             warning: None,
             updated_at: now,
         });
+        bf_proj.entries.push(TranslationEntry {
+            original: "TV: [[HONEYBEE: the home of the one-and-only secret sauce!]".into(),
+            translated: "电视：[[HONEYBEE：独一无二的秘密酱料之家！]".into(),
+            context: "renpy.string".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        bf_proj.entries.push(TranslationEntry {
+            original: "[[[player_name]]".into(),
+            translated: "[[[player_name]]_shown".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
         let matcher = TranslationBackflowMatcher::from_project(&bf_proj);
         assert!(matcher.matches("[[我们要你！{b}耶！{/b}]"));
         assert!(matcher.matches("[我们要你！{b}耶！{/b}]"));
         assert!(matcher.matches("[我们要你！耶！]"));
         assert!(matcher.matches("[通知] 欢迎来到班级 Alice"));
+        // Literal [[...] must NOT turn into wildcard holes matching unrelated text
+        assert!(!matcher.matches("[别的东西] 欢迎来到班级 Alice"));
+        assert!(!matcher.matches("大家 欢迎来到班级 吧"));
+        assert!(matcher.matches("电视：[HONEYBEE：独一无二的秘密酱料之家！]"));
+        assert!(!matcher.matches("电视：今晚有暴雨。"));
+        assert!(!matcher.matches("电视：[DIFFERENT UNTRANSLATED AD]"));
+        assert!(!matcher.matches("[[Anything else]"));
         assert!(matcher.matches("第一行\n第二行 [好的]"));
     }
