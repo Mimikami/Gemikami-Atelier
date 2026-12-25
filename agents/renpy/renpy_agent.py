@@ -1245,7 +1245,7 @@ def _is_console_screen_obj(node):
             sn2 = _normalize_screen_name(getattr(scr, "screen_name", None))
             if sn2 in _CONSOLE_SCREEN_NAMES:
                 return True
-            if _safe_text(getattr(scr, "name", "") or "") in _CONSOLE_SCREEN_NAMES:
+            if _normalize_screen_name(getattr(scr, "name", None)) in _CONSOLE_SCREEN_NAMES:
                 return True
     except Exception:
         pass
@@ -1312,7 +1312,7 @@ def _is_in_console_screen(r):
     return False
 
 
-def _extract_input_bound_vars(obj, scope=None):
+def _extract_input_bound_vars(obj, scope=None, dict_only=False):
     bound = set()
     if obj is None:
         return bound
@@ -1320,15 +1320,16 @@ def _extract_input_bound_vars(obj, scope=None):
         cls_names = [getattr(b, "__name__", "") for b in getattr(type(obj), "__mro__", ())]
     except Exception:
         cls_names = [getattr(type(obj), "__name__", "")]
-    try:
-        if "ScreenVariableInputValue" in cls_names:
-            var_name = getattr(obj, "variable", None)
-            if isinstance(var_name, (_TEXT_TYPE, bytes)):
-                vn = _safe_text(var_name)
-                if vn:
-                    bound.add(vn)
-    except Exception:
-        pass
+    if not dict_only:
+        try:
+            if "ScreenVariableInputValue" in cls_names:
+                var_name = getattr(obj, "variable", None)
+                if isinstance(var_name, (_TEXT_TYPE, bytes)):
+                    vn = _safe_text(var_name)
+                    if vn:
+                        bound.add(vn)
+        except Exception:
+            pass
     try:
         if "DictInputValue" in cls_names:
             target_dict = getattr(obj, "dict", None)
@@ -1357,12 +1358,47 @@ def _has_active_input(live_inputs):
     return False
 
 
-def _collect_live_tree_ex(r):
+def _iter_displayable_children(node):
+    out = []
+    try:
+        child = getattr(node, "child", None)
+        if child is not None:
+            out.append(child)
+    except Exception:
+        pass
+    try:
+        disp_child = getattr(node, "displayable", None)
+        if disp_child is not None:
+            out.append(disp_child)
+    except Exception:
+        pass
+    for seq_attr in ("children", "contents"):
+        try:
+            seq = getattr(node, seq_attr, None)
+            if isinstance(seq, (list, tuple)):
+                out.extend(seq)
+        except Exception:
+            pass
+    try:
+        widgets = getattr(node, "widgets", None)
+        if isinstance(widgets, dict):
+            out.extend(widgets.values())
+    except Exception:
+        pass
+    return out
+
+
+def _collect_live_tree_state(r):
     live_screens = []
     tree_texts = []
     live_inputs = []
     screen_bound_vars = {}
     screen_scopes = {}
+    screen_roots = []
+    screen_node_owner = {}
+    input_nodes = {}
+    child_edges = {}
+    console_excluded_ids = set()
     unresolved_input_vals = []
     seen_ids = set()
     queue = []
@@ -1376,14 +1412,173 @@ def _collect_live_tree_ex(r):
             screen_bound_vars[owner_id] = cur
         cur.update(bound_set)
 
+    def _mark_console_subtree(root_node, edge_map=None):
+        if root_node is None:
+            return
+        c_queue = [root_node]
+        c_idx = 0
+        while c_idx < len(c_queue) and len(console_excluded_ids) < 2000:
+            c_node = c_queue[c_idx]
+            c_idx += 1
+            if c_node is None:
+                continue
+            cid = id(c_node)
+            if cid in console_excluded_ids:
+                continue
+            console_excluded_ids.add(cid)
+            if hasattr(c_node, "set_text") and callable(getattr(c_node, "set_text", None)):
+                try:
+                    c_node._okm_skip_translate = True
+                except Exception:
+                    pass
+            for ch in _iter_displayable_children(c_node):
+                if ch is None:
+                    continue
+                if id(ch) not in console_excluded_ids:
+                    if id(ch) in screen_node_owner and not _is_console_screen_obj(ch):
+                        continue
+                    c_queue.append(ch)
+            if edge_map is not None:
+                for ch in (edge_map.get(cid) or ()):
+                    if ch is None:
+                        continue
+                    if id(ch) not in console_excluded_ids:
+                        if id(ch) in screen_node_owner and not _is_console_screen_obj(ch):
+                            continue
+                        c_queue.append(ch)
+
     def _push(obj, depth, owner_screen_id=None):
         if obj is None or depth > 24 or len(seen_ids) >= 600:
             return
         oid = id(obj)
-        if oid in seen_ids:
+        if oid in console_excluded_ids or oid in seen_ids:
             return
         seen_ids.add(oid)
         queue.append((obj, depth, owner_screen_id))
+
+    get_screen_fn = getattr(r, "get_screen", None)
+    if callable(get_screen_fn):
+        for cname in _CONSOLE_SCREEN_NAMES:
+            try:
+                cs = get_screen_fn(cname)
+                if cs is not None:
+                    _mark_console_subtree(cs)
+            except Exception:
+                pass
+
+    disp_pkg = getattr(r, "display", None)
+    scr_mod = getattr(disp_pkg, "screen", None) if disp_pkg is not None else None
+    cur_scr = getattr(scr_mod, "current_screen", None) if scr_mod is not None else None
+    if callable(cur_scr):
+        try:
+            cur_scr = cur_scr()
+        except Exception:
+            cur_scr = None
+    if cur_scr is not None:
+        if _is_console_screen_obj(cur_scr):
+            _mark_console_subtree(cur_scr)
+        else:
+            _push(cur_scr, 0, None)
+
+    if callable(get_screen_fn):
+        for sname in (
+            "input",
+            "say",
+            "choice",
+            "confirm",
+            "notify",
+            "load",
+            "save",
+            "navigation",
+            "preferences",
+            "main_menu",
+            "game_menu",
+            "quick_menu",
+            "nvl",
+        ):
+            try:
+                _push(get_screen_fn(sname), 0, None)
+            except Exception:
+                pass
+
+    text_pkg = getattr(r, "text", None)
+    text_mod = (getattr(text_pkg, "text", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.text")
+    text_cls = getattr(text_mod, "Text", None) if text_mod is not None else None
+
+    def _drain_queue():
+        q_idx = 0
+        while q_idx < len(queue):
+            node, depth, owner_screen_id = queue[q_idx]
+            q_idx += 1
+            nid = id(node)
+            if nid in console_excluded_ids or _is_console_screen_obj(node):
+                if _is_console_screen_obj(node):
+                    _mark_console_subtree(node, child_edges)
+                continue
+            cur_owner_id = owner_screen_id
+            try:
+                node_scope = getattr(node, "scope", None)
+                if isinstance(node_scope, dict):
+                    scr_obj = node
+                    scr_scope = node_scope
+                else:
+                    scr_candidate = getattr(node, "screen", None)
+                    cand_scope = getattr(scr_candidate, "scope", None) if scr_candidate is not None else None
+                    if isinstance(cand_scope, dict):
+                        scr_obj = scr_candidate
+                        scr_scope = cand_scope
+                    else:
+                        scr_obj = None
+                        scr_scope = None
+                if scr_obj is not None and scr_scope is not None:
+                    live_screens.append(node)
+                    cur_owner_id = id(scr_obj)
+                    screen_scopes[cur_owner_id] = scr_scope
+                    screen_roots.append((cur_owner_id, node))
+                    screen_node_owner[nid] = cur_owner_id
+                    screen_node_owner[id(scr_obj)] = cur_owner_id
+                    for sv in scr_scope.values():
+                        _add_bound_var_map(cur_owner_id, _extract_input_bound_vars(sv, scr_scope))
+                    kw_val = scr_scope.get("_kwargs")
+                    if isinstance(kw_val, dict):
+                        for kv in kw_val.values():
+                            _add_bound_var_map(cur_owner_id, _extract_input_bound_vars(kv, scr_scope))
+            except Exception:
+                pass
+            if _is_renpy_input_widget(node, r):
+                live_inputs.append(node)
+                input_nodes[nid] = node
+                try:
+                    val_obj = getattr(node, "value", None)
+                    if val_obj is not None:
+                        owner_scope = screen_scopes.get(cur_owner_id) if cur_owner_id is not None else None
+                        bound = _extract_input_bound_vars(val_obj, owner_scope)
+                        if bound and cur_owner_id is not None:
+                            _add_bound_var_map(cur_owner_id, bound)
+                        elif owner_scope is None:
+                            unresolved_input_vals.append(val_obj)
+                except Exception:
+                    pass
+                continue
+            try:
+                is_text = (text_cls is not None and isinstance(node, text_cls)) or (
+                    hasattr(node, "text") and callable(getattr(node, "set_text", None))
+                )
+                if is_text:
+                    tree_texts.append(node)
+            except Exception:
+                pass
+            children = _iter_displayable_children(node)
+            if children:
+                child_edges[nid] = children
+            if depth >= 24 or len(seen_ids) >= 600:
+                continue
+            for ch in children:
+                _push(ch, depth + 1, cur_owner_id)
+        del queue[:]
+
+    # Drain active screens and their descendants first so scene_lists cannot starve them at the 600-node cap
+    _drain_queue()
 
     game = getattr(r, "game", None)
     contexts = []
@@ -1414,135 +1609,60 @@ def _collect_live_tree_ex(r):
                     for sle in layer_items:
                         _push(getattr(sle, "displayable", sle), 0, None)
 
-    get_screen_fn = getattr(r, "get_screen", None)
-    if callable(get_screen_fn):
-        for sname in (
-            "say",
-            "choice",
-            "confirm",
-            "notify",
-            "load",
-            "save",
-            "navigation",
-            "preferences",
-            "main_menu",
-            "game_menu",
-            "quick_menu",
-            "nvl",
-            "input",
-        ):
-            try:
-                _push(get_screen_fn(sname), 0, None)
-            except Exception:
-                pass
+    _drain_queue()
 
-    disp_pkg = getattr(r, "display", None)
-    scr_mod = getattr(disp_pkg, "screen", None) if disp_pkg is not None else None
-    cur_scr = getattr(scr_mod, "current_screen", None) if scr_mod is not None else None
-    if callable(cur_scr):
-        try:
-            cur_scr = cur_scr()
-        except Exception:
-            cur_scr = None
-    if cur_scr is not None:
-        _push(cur_scr, 0, None)
+    if console_excluded_ids:
+        live_screens = [n for n in live_screens if id(n) not in console_excluded_ids]
+        tree_texts = [n for n in tree_texts if id(n) not in console_excluded_ids]
+        live_inputs = [n for n in live_inputs if id(n) not in console_excluded_ids]
+        screen_roots = [pair for pair in screen_roots if id(pair[1]) not in console_excluded_ids and pair[0] not in console_excluded_ids]
 
-    text_pkg = getattr(r, "text", None)
-    text_mod = (getattr(text_pkg, "text", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.text")
-    text_cls = getattr(text_mod, "Text", None) if text_mod is not None else None
-
-    idx = 0
-    while idx < len(queue):
-        node, depth, owner_screen_id = queue[idx]
-        idx += 1
-        if _is_console_screen_obj(node):
-            continue
-        cur_owner_id = owner_screen_id
-        try:
-            node_scope = getattr(node, "scope", None)
-            if isinstance(node_scope, dict):
-                scr_obj = node
-                scr_scope = node_scope
-            else:
-                scr_candidate = getattr(node, "screen", None)
-                cand_scope = getattr(scr_candidate, "scope", None) if scr_candidate is not None else None
-                if isinstance(cand_scope, dict):
-                    scr_obj = scr_candidate
-                    scr_scope = cand_scope
-                else:
-                    scr_obj = None
-                    scr_scope = None
-            if scr_obj is not None and scr_scope is not None:
-                live_screens.append(node)
-                cur_owner_id = id(scr_obj)
-                screen_scopes[cur_owner_id] = scr_scope
-                for sv in scr_scope.values():
-                    _add_bound_var_map(cur_owner_id, _extract_input_bound_vars(sv, scr_scope))
-                kw_val = scr_scope.get("_kwargs")
-                if isinstance(kw_val, dict):
-                    for kv in kw_val.values():
-                        _add_bound_var_map(cur_owner_id, _extract_input_bound_vars(kv, scr_scope))
-        except Exception:
-            pass
-        if _is_renpy_input_widget(node, r):
-            live_inputs.append(node)
-            try:
-                val_obj = getattr(node, "value", None)
-                if val_obj is not None:
-                    owner_scope = screen_scopes.get(cur_owner_id) if cur_owner_id is not None else None
-                    bound = _extract_input_bound_vars(val_obj, owner_scope)
-                    if bound:
-                        _add_bound_var_map(cur_owner_id, bound)
-                    elif owner_scope is None:
-                        unresolved_input_vals.append(val_obj)
-            except Exception:
-                pass
-            continue
-        try:
-            is_text = (text_cls is not None and isinstance(node, text_cls)) or (
-                hasattr(node, "text") and callable(getattr(node, "set_text", None))
-            )
-            if is_text:
-                tree_texts.append(node)
-        except Exception:
-            pass
-        if depth >= 24 or len(seen_ids) >= 600:
-            continue
-        try:
-            child = getattr(node, "child", None)
-            if child is not None:
-                _push(child, depth + 1, cur_owner_id)
-        except Exception:
-            pass
-        try:
-            disp_child = getattr(node, "displayable", None)
-            if disp_child is not None:
-                _push(disp_child, depth + 1, cur_owner_id)
-        except Exception:
-            pass
-        for seq_attr in ("children", "contents"):
-            try:
-                seq = getattr(node, seq_attr, None)
-                if isinstance(seq, (list, tuple)):
-                    for item in seq:
-                        _push(item, depth + 1, cur_owner_id)
-            except Exception:
-                pass
-        try:
-            widgets = getattr(node, "widgets", None)
-            if isinstance(widgets, dict):
-                for w in widgets.values():
-                    _push(w, depth + 1, cur_owner_id)
-        except Exception:
-            pass
+    if screen_roots and input_nodes:
+        for sid, snode in screen_roots:
+            s_scope = screen_scopes.get(sid)
+            if s_scope is None:
+                continue
+            p_seen = set([id(snode)])
+            p_queue = list(child_edges.get(id(snode)) or _iter_displayable_children(snode))
+            p_idx = 0
+            while p_idx < len(p_queue) and len(p_seen) < 600:
+                ch = p_queue[p_idx]
+                p_idx += 1
+                if ch is None:
+                    continue
+                cid = id(ch)
+                if cid in p_seen or cid in console_excluded_ids:
+                    continue
+                if cid in screen_node_owner and screen_node_owner[cid] != sid:
+                    continue
+                p_seen.add(cid)
+                inp = input_nodes.get(cid)
+                if inp is not None:
+                    try:
+                        val_obj = getattr(inp, "value", None)
+                        if val_obj is not None:
+                            _add_bound_var_map(sid, _extract_input_bound_vars(val_obj, s_scope))
+                    except Exception:
+                        pass
+                    continue
+                for gch in (child_edges.get(cid) or ()):
+                    if id(gch) not in p_seen:
+                        p_queue.append(gch)
 
     if unresolved_input_vals and screen_scopes:
         for val_obj in unresolved_input_vals:
             for sid, sc in screen_scopes.items():
-                fb = _extract_input_bound_vars(val_obj, sc)
+                if sid in console_excluded_ids:
+                    continue
+                fb = _extract_input_bound_vars(val_obj, sc, dict_only=True)
                 if fb:
                     _add_bound_var_map(sid, fb)
 
+    return live_screens, tree_texts, live_inputs, screen_bound_vars, console_excluded_ids
+
+
+def _collect_live_tree_ex(r):
+    live_screens, tree_texts, live_inputs, screen_bound_vars, _ = _collect_live_tree_state(r)
     return live_screens, tree_texts, live_inputs, screen_bound_vars
 
 
@@ -1570,7 +1690,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
     redraw_fn = getattr(render_mod, "redraw", None) if render_mod is not None else None
     invalidate_fn = getattr(render_mod, "invalidate", None) if render_mod is not None else None
 
-    live_screens, tree_texts, live_inputs, screen_bound_vars = _collect_live_tree_ex(r)
+    live_screens, tree_texts, live_inputs, screen_bound_vars, console_excluded_ids = _collect_live_tree_state(r)
 
     def _record_err(exc):
         if not _TRANS["refresh_last_err"]:
@@ -1731,6 +1851,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
         try:
             if (
                 getattr(t_obj, "_okm_skip_translate", False)
+                or id(t_obj) in console_excluded_ids
                 or _is_renpy_input_widget(t_obj, r)
                 or _is_console_screen_obj(t_obj)
             ):
@@ -2064,6 +2185,7 @@ def _install_translation_hooks():
                 is_input_widget = _is_renpy_input_widget(self, r)
                 is_console_widget = (
                     _is_in_console_screen(r)
+                    or _is_console_screen_obj(self)
                     or _safe_text(kwargs.get("style_prefix") or "") in _CONSOLE_SCREEN_NAMES
                 )
                 if is_input_widget or is_console_widget:

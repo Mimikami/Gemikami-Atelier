@@ -1366,6 +1366,88 @@ try:
     pump_fn()  # ticks -> 5, triggers periodic refresh & flush
     assert renpy_mod.restart_count == 1
     assert renpy_agent._TRANS["deferred_restart_for_input"] is False
+
+    # Scenario 7: Order-independence, tuple scr.name, pre-styled console Text, live_texts console ref, and 600-cap priority
+    class FlatContainer(object):
+        def __init__(self, children):
+            self.children = children
+    class FlatSceneLists(object):
+        def __init__(self, disps):
+            self._disps = disps
+            self.layers = {}
+            self.transient_layers = {}
+        def get_all_displayables(self):
+            return self._disps
+    class FlatCtx(object):
+        def __init__(self, disps):
+            self.scene_lists = FlatSceneLists(disps)
+
+    # 7a) ScreenVariableInputValue survives when get_all_displayables() yields [container, input, screen]
+    flat_sv_inp = MockInput("Start", editable=False, value=ScreenVariableInputValue("text"))
+    flat_sv_box = FlatContainer([flat_sv_inp])
+    flat_sv_scr = PreInputScreen([flat_sv_box])
+    flat_sv_scr.screen_name = ("custom_input_order",)
+    flat_sv_scr.scope = {"screen_name": "custom_input_order", "text": "Start", "_kwargs": {"text": "Start"}}
+    renpy_mod.game.context = lambda: FlatCtx([flat_sv_box, flat_sv_inp, flat_sv_scr])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=True)
+    assert flat_sv_scr.scope["text"] == "Start", "ScreenVariableInputValue must survive flat traversal order"
+    assert flat_sv_scr.scope["_kwargs"]["text"] == "Start"
+
+    # 7b) Console Text survives when get_all_displayables() yields [container, text, _console] AND when already in live_texts
+    call_rpc("translation.pollCaptured", {"limit": 500})
+    flat_c_txt = object.__new__(MockText)
+    flat_c_txt.style = MockStyle()
+    flat_c_txt.text = "store.gold = 999"
+    flat_c_txt.set_calls = 0
+    flat_c_txt.updated = 0
+    renpy_agent._track_live_text(flat_c_txt)
+    flat_c_box = FlatContainer([flat_c_txt])
+    flat_c_scr = ConsoleScreenObj(("_console",), [flat_c_box])
+    renpy_mod.game.context = lambda: FlatCtx([flat_c_box, flat_c_txt, flat_c_scr])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=True)
+    assert flat_c_txt.text == "store.gold = 999", "Console Text must not translate even if yielded before _console or in live_texts"
+    assert getattr(flat_c_txt, "_okm_skip_translate", False) is True
+    assert call_rpc("translation.pollCaptured", {"limit": 100})["items"] == []
+
+    # 7c) Nested screen boundary: inner ScreenVariableInputValue must NOT protect outer screen's same-named var
+    inner_sv_inp = MockInput("Start", editable=False, value=ScreenVariableInputValue("text"))
+    inner_sv_scr = PreInputScreen([inner_sv_inp])
+    inner_sv_scr.screen_name = ("inner_input",)
+    inner_sv_scr.scope = {"screen_name": "inner_input", "text": "Start"}
+    outer_sv_scr = PreInputScreen([inner_sv_scr])
+    outer_sv_scr.screen_name = ("outer_display",)
+    outer_sv_scr.scope = {"screen_name": "outer_display", "text": "Start"}
+    renpy_mod.game.context = lambda: FlatCtx([inner_sv_inp, inner_sv_scr, outer_sv_scr])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert inner_sv_scr.scope["text"] == "Start"
+    assert outer_sv_scr.scope["text"] == "开始", "Inner screen input binding must not leak to outer screen"
+
+    # 7d) _is_console_screen_obj recognizes tuple scr.name == ("_console",)
+    class _TupleNameScr(object):
+        name = ("_console",)
+    class _TupleNameWrap(object):
+        screen = _TupleNameScr()
+    assert renpy_agent._is_console_screen_obj(_TupleNameWrap()) is True
+
+    # 7e) hooked_text_init respects _is_console_screen_obj(self) when style_prefix/screen already set
+    pre_styled_ct = object.__new__(MockText)
+    pre_styled_ct.style = MockStyle()
+    pre_styled_ct.style_prefix = "_console"
+    MockText.__init__(pre_styled_ct, "store.gold = 999")
+    assert pre_styled_ct.text == "store.gold = 999"
+    assert getattr(pre_styled_ct, "_okm_skip_translate", False) is True
+
+    # 7f) get_screen("input") takes priority over >600 scene_lists displayables
+    cap_inp = MockInput("Al", editable=True)
+    cap_scr = PreInputScreen([cap_inp])
+    cap_scr.scope = {"screen_name": "input"}
+    renpy_mod.get_screen = lambda name: cap_scr if name == "input" else None
+    renpy_mod.game.context = lambda: FlatCtx([FlatContainer([]) for _ in range(605)])
+    renpy_mod.restart_count = 0
+    renpy_agent._TRANS["deferred_restart_for_input"] = False
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=True, allow_capture=False)
+    assert renpy_mod.restart_count == 0, "Active Input in get_screen('input') must not be starved by 600-node cap"
+    assert renpy_agent._TRANS["deferred_restart_for_input"] is True
 finally:
     renpy_mod.game.context = orig_ctx_for_inp
     renpy_scr_mod.current_screen = None
