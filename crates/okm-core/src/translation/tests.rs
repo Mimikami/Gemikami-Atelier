@@ -930,7 +930,7 @@ use super::mvmz_extract::extract_json_value_recursive;
     #[test]
     fn commit3_context_upgrade_roster_hard_preserve_and_self_heal() {
         use std::collections::HashSet;
-        assert_eq!(HEAL_VALIDATOR_VERSION, 4);
+        assert_eq!(HEAL_VALIDATOR_VERSION, 5);
 
         let mut proj = TranslationProject::new("commit3-test", "Commit3");
         proj.entries.push(TranslationEntry {
@@ -1093,4 +1093,155 @@ use super::mvmz_extract::extract_json_value_recursive;
         assert_eq!(proj.entries[7].translated, "锁定名");
         assert_eq!(proj.entries[8].translated, "审核名");
         assert_eq!(proj.entries[9].translated, "覆盖译名");
+    }
+
+    #[test]
+    fn bracket_filters_file_time_escaped_dup_heal_and_backflow_post_sub() {
+        // 1. Broad bracket-filter fix in is_translatable_text
+        assert!(is_translatable_text("[[We want you! {b}Yay!{/b}]"));
+        assert!(is_translatable_text("[Press Enter]"));
+        assert!(is_translatable_text("[Key Item]"));
+        assert!(is_translatable_text("[メインメニュー]"));
+        assert!(is_translatable_text("[[beep]"));
+        assert!(is_translatable_text("{{ok}"));
+        assert!(is_translatable_text(r"\[CLICK!]"));
+        assert!(!is_translatable_text("[player_name]"));
+        assert!(!is_translatable_text("{player}"));
+        assert!(!is_translatable_text("{0}"));
+
+        // 2. is_renpy_file_time_text skips [[, {{, \[, \{
+        assert!(!is_renpy_file_time_text("%H:%M [[something]"));
+        assert!(!is_renpy_file_time_text("%H:%M {{note}"));
+        assert!(!is_renpy_file_time_text(r"%H:%M \[note]"));
+        assert!(!is_renpy_file_time_text(r"%H:%M \{note}"));
+        assert!(is_renpy_file_time_text("%H:%M [note]"));
+        assert!(is_renpy_file_time_text("{#file_time}%H:%M"));
+
+        // 3. heal_escaped_bracket_duplicate_entries removes unlocked non-Reviewed single-[ dup only
+        let mut proj = TranslationProject::new("esc-dup", "EscDup");
+        let now = now_unix_secs();
+        let mut push = |orig: &str, tr: &str, ctx: &str, status: TranslationStatus, locked: bool| {
+            proj.entries.push(TranslationEntry {
+                original: orig.into(),
+                translated: tr.into(),
+                context: ctx.into(),
+                status,
+                locked,
+                warning: None,
+                updated_at: now,
+            });
+        };
+        push(
+            "TV: [[HONEYBEE: Don't miss it!]",
+            "电视：[[HONEYBEE：别错过！]",
+            "renpy.string",
+            TranslationStatus::Machine,
+            false,
+        );
+        push(
+            "TV: [HONEYBEE: Don't miss it!]",
+            "电视：[HONEYBEE: Don't miss it!]",
+            "renpy.say",
+            TranslationStatus::Machine,
+            false,
+        );
+        push(
+            "[[Locked dup]",
+            "[[锁定]",
+            "renpy.string",
+            TranslationStatus::Machine,
+            false,
+        );
+        push(
+            "[Locked dup]",
+            "[锁定]",
+            "renpy.say",
+            TranslationStatus::Machine,
+            true,
+        );
+        push(
+            "[[Reviewed dup]",
+            "[[已审核]",
+            "renpy.string",
+            TranslationStatus::Machine,
+            false,
+        );
+        push(
+            "[Reviewed dup]",
+            "[已审核]",
+            "renpy.say",
+            TranslationStatus::Reviewed,
+            false,
+        );
+        push(
+            "[[Non-renpy dup]",
+            "[[非RenPy]",
+            "renpy.string",
+            TranslationStatus::Machine,
+            false,
+        );
+        push(
+            "[Non-renpy dup]",
+            "[非RenPy]",
+            "drawText",
+            TranslationStatus::Machine,
+            false,
+        );
+        push(
+            "[[We want you! {b}Yay!{/b}]",
+            "[[我们要你！{b}耶！{/b}]",
+            "renpy.say",
+            TranslationStatus::Machine,
+            false,
+        );
+
+        let removed = heal_escaped_bracket_duplicate_entries(&mut proj);
+        assert_eq!(removed, 1);
+        assert!(!proj
+            .entries
+            .iter()
+            .any(|e| e.original == "TV: [HONEYBEE: Don't miss it!]"));
+        assert!(proj
+            .entries
+            .iter()
+            .any(|e| e.original == "TV: [[HONEYBEE: Don't miss it!]"));
+        assert!(proj.entries.iter().any(|e| e.original == "[Locked dup]"));
+        assert!(proj.entries.iter().any(|e| e.original == "[Reviewed dup]"));
+        assert!(proj.entries.iter().any(|e| e.original == "[Non-renpy dup]"));
+
+        // 4. TranslationBackflowMatcher recognizes unescaped [[ -> [ post-substitute outputs
+        let mut bf_proj = TranslationProject::new("esc-bf", "EscBf");
+        bf_proj.entries.push(TranslationEntry {
+            original: "[[We want you! {b}Yay!{/b}]".into(),
+            translated: "[[我们要你！{b}耶！{/b}]".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        bf_proj.entries.push(TranslationEntry {
+            original: "[[Notice] Welcome to class [player]".into(),
+            translated: "[[通知] 欢迎来到班级 [player]".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        bf_proj.entries.push(TranslationEntry {
+            original: "Line 1\nSecond line [[ok]".into(),
+            translated: "第一行\n第二行 [[好的]".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: now,
+        });
+        let matcher = TranslationBackflowMatcher::from_project(&bf_proj);
+        assert!(matcher.matches("[[我们要你！{b}耶！{/b}]"));
+        assert!(matcher.matches("[我们要你！{b}耶！{/b}]"));
+        assert!(matcher.matches("[我们要你！耶！]"));
+        assert!(matcher.matches("[通知] 欢迎来到班级 Alice"));
+        assert!(matcher.matches("第一行\n第二行 [好的]"));
     }

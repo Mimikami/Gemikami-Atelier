@@ -65,6 +65,11 @@ fn strip_markup_for_backflow(s: &str) -> String {
                 }
             }
         }
+        if ch == '[' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            out.push_str("[[");
+            i += 2;
+            continue;
+        }
         if ch == '{' {
             if i + 1 < chars.len() && chars[i + 1] == '{' {
                 out.push_str("{{");
@@ -195,19 +200,18 @@ impl TranslationBackflowMatcher {
         let mut interp_patterns = Vec::new();
         let mut seen_parts: HashSet<Vec<String>> = HashSet::new();
 
-        for e in &project.entries {
-            let tr = e.translated.trim();
-            if tr.is_empty() || tr == e.original.trim() {
-                continue;
+        let mut register_output = |val: &str| {
+            if val.is_empty() {
+                return;
             }
-            exact_outputs.insert(tr.to_string());
-            let stripped = strip_markup_for_backflow(tr);
+            exact_outputs.insert(val.to_string());
+            let stripped = strip_markup_for_backflow(val);
             let tr_s = stripped.trim();
             if !tr_s.is_empty() {
                 exact_outputs.insert(tr_s.to_string());
             }
-            if tr.contains('\n') {
-                for ln in tr.lines() {
+            if val.contains('\n') {
+                for ln in val.lines() {
                     let lt = ln.trim();
                     if lt.chars().count() >= 3 {
                         line_outputs.insert(lt.to_string());
@@ -219,7 +223,7 @@ impl TranslationBackflowMatcher {
                     }
                 }
             }
-            for cand in [tr, tr_s] {
+            for cand in [val, tr_s] {
                 if cand.is_empty() || (!cand.contains('[') && !cand.contains('<')) {
                     continue;
                 }
@@ -242,6 +246,20 @@ impl TranslationBackflowMatcher {
                     if interp_patterns.len() < 4000 && seen_parts.insert(parts.clone()) {
                         interp_patterns.push((anchor.to_string(), parts));
                     }
+                }
+            }
+        };
+
+        for e in &project.entries {
+            let tr = e.translated.trim();
+            if tr.is_empty() || tr == e.original.trim() {
+                continue;
+            }
+            register_output(tr);
+            if tr.contains("[[") {
+                let unesc = unescape_renpy_double_brackets(tr);
+                if unesc != tr {
+                    register_output(unesc.trim());
                 }
             }
         }

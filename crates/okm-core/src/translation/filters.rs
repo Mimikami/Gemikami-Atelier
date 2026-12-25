@@ -58,6 +58,10 @@ fn is_pure_number_time_or_ratio(trimmed: &str) -> bool {
     })
 }
 
+pub(crate) fn unescape_renpy_double_brackets(s: &str) -> String {
+    s.replace("[[", "[")
+}
+
 pub fn is_renpy_file_time_text(raw: &str) -> bool {
     if raw.contains("{#file_time}") {
         return true;
@@ -67,6 +71,18 @@ pub fn is_renpy_file_time_text(raw: &str) -> bool {
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '[' | '{' | '\\') {
+            no_tags.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if i + 1 < chars.len()
+            && ((c == '[' && chars[i + 1] == '[') || (c == '{' && chars[i + 1] == '{'))
+        {
+            no_tags.push(c);
+            i += 2;
+            continue;
+        }
         if c == '[' || c == '{' {
             let close = if c == '[' { ']' } else { '}' };
             if let Some(rel_end) = chars[i + 1..].iter().position(|&ch| ch == close) {
@@ -153,19 +169,46 @@ fn strip_common_placeholders(s: &str) -> (String, bool) {
                 }
                 continue;
             }
+            if matches!(next, '[' | ']') {
+                out.push(next);
+                i += 2;
+                continue;
+            }
             if matches!(next, '.' | '|' | '^' | '!' | '<' | '>' | '$' | '{' | '}' | '\\') {
                 had_placeholder = true;
                 i += 2;
                 continue;
             }
         }
-        // Ren'Py [var] or {tag}
+        // Ren'Py literal escaped brackets/braces ([[, {{)
+        if i + 1 < chars.len()
+            && ((c == '[' && chars[i + 1] == '[') || (c == '{' && chars[i + 1] == '{'))
+        {
+            out.push(c);
+            i += 2;
+            continue;
+        }
+        // Single [var] or {tag}: strip only placeholder/control tokens, preserving UI labels
         if c == '[' || c == '{' {
-            let close = if c == '[' { ']' } else { '}' };
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&ch| ch == close) {
-                had_placeholder = true;
-                i = i + 1 + rel_end + 1;
-                continue;
+            let close_idx_opt = if c == '[' {
+                crate::ai_client::find_matching_bracket(&chars, i)
+            } else {
+                crate::ai_client::find_matching_brace(&chars, i)
+            };
+            if let Some(close_idx) = close_idx_opt {
+                let inner: String = chars[i + 1..close_idx].iter().collect();
+                let is_ctrl = if c == '[' {
+                    crate::ai_client::is_non_renpy_control_bracket_inner(&inner)
+                        || crate::ai_client::is_strippable_unbounded_bracket_var(&inner)
+                } else {
+                    crate::ai_client::is_control_brace_inner(&inner)
+                        || crate::ai_client::is_strippable_unbounded_brace_tag(&inner)
+                };
+                if is_ctrl {
+                    had_placeholder = true;
+                    i = close_idx + 1;
+                    continue;
+                }
             }
         }
         out.push(c);
@@ -267,7 +310,7 @@ pub fn heal_corrupted_renpy_markup_entries(project: &mut TranslationProject) -> 
     (repaired_count, cleared_count)
 }
 
-pub const HEAL_VALIDATOR_VERSION: u32 = 4;
+pub const HEAL_VALIDATOR_VERSION: u32 = 5;
 
 fn is_foreign_name_only_script(s: &str) -> bool {
     let t = s.trim();
@@ -631,6 +674,38 @@ pub fn heal_corrupted_control_code_entries(project: &mut TranslationProject) -> 
     cleared_count
 }
 
+/// Removes unlocked non-Reviewed Ren'Py entries whose single-`[` original is the
+/// post-substitute duplicate of a matching `[[` Ren'Py entry in the same project.
+pub fn heal_escaped_bracket_duplicate_entries(project: &mut TranslationProject) -> usize {
+    let mut escaped_unescaped: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for e in &project.entries {
+        if crate::ai_client::is_renpy_context(&e.context) && e.original.contains("[[") {
+            escaped_unescaped.insert(unescape_renpy_double_brackets(e.original.trim()));
+        }
+    }
+    if escaped_unescaped.is_empty() {
+        return 0;
+    }
+    let before = project.entries.len();
+    project.entries.retain(|e| {
+        if e.locked || e.status == TranslationStatus::Reviewed {
+            return true;
+        }
+        if !crate::ai_client::is_renpy_context(&e.context) {
+            return true;
+        }
+        if e.original.contains("[[") || !e.original.contains('[') {
+            return true;
+        }
+        !escaped_unescaped.contains(e.original.trim())
+    });
+    let pruned = before.saturating_sub(project.entries.len());
+    if pruned > 0 {
+        project.updated_at = now_unix_secs();
+    }
+    pruned
+}
+
 pub fn prune_polluted_single_char_entries(project: &mut TranslationProject) -> usize {
     let before = project.entries.len();
     project.entries.retain(|e| {
@@ -664,10 +739,11 @@ pub fn prune_polluted_single_char_entries(project: &mut TranslationProject) -> u
     if pruned > 0 {
         project.updated_at = now_unix_secs();
     }
+    let esc_dups = heal_escaped_bracket_duplicate_entries(project);
     let (repaired, cleared) = heal_corrupted_renpy_markup_entries(project);
     let healed_codes = heal_corrupted_control_code_entries(project);
     let backflow_pruned = prune_chinese_backflow_entries(project);
-    pruned + repaired + cleared + healed_codes + backflow_pruned
+    pruned + esc_dups + repaired + cleared + healed_codes + backflow_pruned
 }
 
 pub fn prune_garbled_untranslated_entries(

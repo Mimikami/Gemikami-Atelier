@@ -177,7 +177,13 @@ fn is_renpy_non_text_token(s: &str) -> bool {
     if t.starts_with('#') && t.len() <= 9 && t[1..].chars().all(|c| c.is_ascii_hexdigit()) {
         return true;
     }
-    if (t.contains('/') || t.contains('\\')) && !t.contains(' ') && !has_cjk_or_kana(t) {
+    let has_path_sep = t.contains('/')
+        || t.replace(r"\[", "")
+            .replace(r"\]", "")
+            .replace(r"\{", "")
+            .replace(r"\}", "")
+            .contains('\\');
+    if has_path_sep && !t.contains(' ') && !has_cjk_or_kana(t) {
         return true;
     }
     if !t.contains(' ') && !has_cjk_or_kana(t) && t.contains('_')
@@ -194,11 +200,24 @@ fn is_renpy_ui_literal_noise(s: &str) -> bool {
         return true;
     }
     // Strip [interp], {tag}, and strftime specifiers like %Y %m %d %H %M %S %A %B
+    // while keeping escaped Ren'Py literal brackets/braces (\[, \{, [[, {{).
     let mut stripped = String::with_capacity(t.len());
     let chars: Vec<char> = t.chars().collect();
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '[' | '{' | '\\') {
+            stripped.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if i + 1 < chars.len()
+            && ((c == '[' && chars[i + 1] == '[') || (c == '{' && chars[i + 1] == '{'))
+        {
+            stripped.push(c);
+            i += 2;
+            continue;
+        }
         if c == '[' {
             while i < chars.len() && chars[i] != ']' {
                 i += 1;
@@ -225,6 +244,25 @@ fn is_renpy_ui_literal_noise(s: &str) -> bool {
         i += 1;
     }
     !stripped.chars().any(|c| c.is_alphabetic())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_renpy_ui_literal_noise;
+
+    #[test]
+    fn renpy_ui_literal_noise_preserves_escaped_brackets_and_skips_exprs() {
+        assert!(!is_renpy_ui_literal_noise("[[We want you! {b}Yay!{/b}]"));
+        assert!(!is_renpy_ui_literal_noise("[[beep]"));
+        assert!(!is_renpy_ui_literal_noise("{{ok}"));
+        assert!(!is_renpy_ui_literal_noise(r"\[CLICK!]"));
+        assert!(!is_renpy_ui_literal_noise(r"\{bold}"));
+        assert!(!is_renpy_ui_literal_noise("%H:%M [[something]"));
+        assert!(is_renpy_ui_literal_noise("[a if b else c]"));
+        assert!(is_renpy_ui_literal_noise("[player_name]"));
+        assert!(is_renpy_ui_literal_noise("[[[player_name]]"));
+        assert!(is_renpy_ui_literal_noise("%H:%M [note]"));
+    }
 }
 
 fn extract_renpy_ast_state(
