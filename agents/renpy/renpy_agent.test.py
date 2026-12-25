@@ -1534,12 +1534,35 @@ try:
     assert renpy_agent._strip_balanced_outer_renpy_tag(good_outer) == ("{color=#c55ffc}", "Camila", "{/color}")
     assert renpy_agent._translate_renpy_text_arg(good_outer, "renpy.text", True) == "{color=#c55ffc}卡米拉{/color}"
 
-    # 8d) Speaker Text detection via style="say_label" and active_say_who inside do_display
+    # 8d) Speaker Text detection via style="say_label", tuple style.name, active_say_who inside do_display, and set_text
     call_rpc("translation.pollCaptured", {"limit": 500})
     lbl_t = renpy_text_mod.Text("BrandNewSpeakerLabel", style="say_label")
     polled_lbl = call_rpc("translation.pollCaptured", {"limit": 100})
     lbl_hits = [it for it in polled_lbl["items"] if it["original"] == "BrandNewSpeakerLabel"]
     assert len(lbl_hits) == 1 and lbl_hits[0]["context"] == "renpy.who", lbl_hits
+    # Tuple style.name = ("say_label",) and reused set_text must stay "renpy.who"
+    lbl_t.set_text("ReusedWhoSpeaker")
+    polled_reused = call_rpc("translation.pollCaptured", {"limit": 100})
+    reused_hits = [it for it in polled_reused["items"] if it["original"] == "ReusedWhoSpeaker"]
+    assert len(reused_hits) == 1 and reused_hits[0]["context"] == "renpy.who", reused_hits
+    assert renpy_agent._is_say_label_style(("say_label",)) is True
+    assert renpy_agent._is_say_label_style(("button_text",)) is False
+    # active_say_who match inside ADVCharacter.do_display without id="who" / style="say_label"
+    orig_adv_dd = ADVCharacter.do_display
+    def _mock_dd_spawn_plain_who(self, who, what, *args, **kwargs):
+        renpy_text_mod.Text(who)
+        return None
+    ADVCharacter.do_display = _mock_dd_spawn_plain_who
+    renpy_agent._TRANS["hooked"] = False
+    renpy_agent._install_translation_hooks()
+    try:
+        ADVCharacter().do_display("PlainDoDisplayWho", "Hello line")
+    finally:
+        ADVCharacter.do_display = orig_adv_dd
+        renpy_agent._TRANS["hooked"] = True
+    polled_dd = call_rpc("translation.pollCaptured", {"limit": 100})
+    dd_hits = [it for it in polled_dd["items"] if it["original"] == "PlainDoDisplayWho"]
+    assert len(dd_hits) == 1 and dd_hits[0]["context"] == "renpy.who", dd_hits
 
     # 8e) extractRuntime resolves AST Say.who and discovers both ADVCharacter & NVLCharacter
     class NVLCharacter(object):

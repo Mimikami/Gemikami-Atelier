@@ -312,9 +312,44 @@ fn glossary_lookup_ci<'a>(
     }
     glossary
         .iter()
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case(target))
+        .find(|(k, _)| crate::ai_client::eq_ignore_case_unicode(k.trim(), target))
         .map(|(_, v)| v.trim())
         .filter(|vt| !vt.is_empty())
+}
+
+fn push_roster_tail_if_eligible(
+    raw: &str,
+    term_glossary: &std::collections::HashMap<String, String>,
+    push_name: &mut impl FnMut(&str, bool),
+) {
+    let t = raw.trim();
+    if t.is_empty() || !is_foreign_name_only_script(t) {
+        return;
+    }
+    if !crate::ai_client::has_translatable_kinship_or_role(t) {
+        push_name(t, false);
+        return;
+    }
+    // Do NOT hard-preserve "Professor Burke" itself (title must translate),
+    // but DO seed the unambiguous proper-name tail "Burke" into the roster
+    // unless the full phrase has an explicit translation override in glossary.
+    if let Some(tv) = glossary_lookup_ci(term_glossary, t) {
+        if !crate::ai_client::eq_ignore_case_unicode(tv, t) {
+            return;
+        }
+    }
+    if let Some(tail) = crate::ai_client::extract_title_name_tail(t) {
+        let tw: Vec<&str> = tail.split_whitespace().collect();
+        let tail_identity_locked = glossary_lookup_ci(term_glossary, &tail)
+            .is_some_and(|tv| crate::ai_client::eq_ignore_case_unicode(tv, &tail));
+        if tw.len() == 1
+            && crate::ai_client::is_ambiguous_common_english_name_word(tw[0])
+            && !tail_identity_locked
+        {
+            return;
+        }
+        push_name(&tail, false);
+    }
 }
 
 pub fn collect_project_character_roster(
@@ -335,7 +370,7 @@ pub fn collect_project_character_roster(
         }
         // Explicit translation override in term_glossary excludes from auto-preservation roster.
         if let Some(tv) = glossary_lookup_ci(&project.term_glossary, t) {
-            if !tv.eq_ignore_ascii_case(t) {
+            if !crate::ai_client::eq_ignore_case_unicode(tv, t) {
                 return;
             }
         }
@@ -346,8 +381,13 @@ pub fn collect_project_character_roster(
         out.push(t.to_string());
     };
 
-    // Always include explicit player-entered custom names.
-    let mut sorted_custom: Vec<&String> = custom_names.iter().collect();
+    // Always include explicit player-entered custom names (persisted + current session).
+    let mut sorted_custom: Vec<&str> = project
+        .custom_character_names
+        .iter()
+        .chain(custom_names.iter())
+        .map(String::as_str)
+        .collect();
     sorted_custom.sort();
     for cn in sorted_custom {
         push_name(cn, true);
@@ -360,7 +400,7 @@ pub fn collect_project_character_roster(
         let kt = k.trim();
         let vt = v.trim();
         if !kt.is_empty()
-            && kt.eq_ignore_ascii_case(vt)
+            && crate::ai_client::eq_ignore_case_unicode(kt, vt)
             && is_foreign_name_only_script(kt)
             && !crate::ai_client::is_common_english_ui_word(kt)
         {
@@ -368,9 +408,9 @@ pub fn collect_project_character_roster(
         }
     }
 
-    // Include persisted auto-discovered character names.
+    // Include persisted auto-discovered character names (extracting proper-name tail from Title + Name).
     for an in &project.auto_character_names {
-        push_name(an, false);
+        push_roster_tail_if_eligible(an, &project.term_glossary, &mut push_name);
     }
 
     // Include speaker-context entries from the project itself.
@@ -386,10 +426,10 @@ pub fn collect_project_character_roster(
         let norm = body.split_whitespace().collect::<Vec<_>>().join(" ");
         if norm.contains('/') {
             for part in norm.split('/').map(str::trim) {
-                push_name(part, false);
+                push_roster_tail_if_eligible(part, &project.term_glossary, &mut push_name);
             }
         } else {
-            push_name(&norm, false);
+            push_roster_tail_if_eligible(&norm, &project.term_glossary, &mut push_name);
         }
     }
 
@@ -407,12 +447,16 @@ pub fn should_hard_preserve_standalone_name(
     if !preserve_names {
         return false;
     }
-    let roster = collect_project_character_roster(project, custom_names);
+    let mut all_custom = custom_names.clone();
+    for cn in &project.custom_character_names {
+        all_custom.insert(cn.clone());
+    }
+    let roster = collect_project_character_roster(project, &all_custom);
     should_hard_preserve_standalone_name_with_roster(
         original,
         context,
         &project.term_glossary,
-        custom_names,
+        &all_custom,
         &roster,
         preserve_names,
     )
@@ -441,24 +485,21 @@ pub fn should_hard_preserve_standalone_name_with_roster(
 
     // Explicit term_glossary override always takes precedence.
     if let Some(tv) = glossary_lookup_ci(term_glossary, orig_trim) {
-        return tv.eq_ignore_ascii_case(orig_trim);
+        return crate::ai_client::eq_ignore_case_unicode(tv, orig_trim);
     }
     if !body.is_empty() && body != orig_trim {
         if let Some(tv) = glossary_lookup_ci(term_glossary, &body) {
-            return tv.eq_ignore_ascii_case(&body);
+            return crate::ai_client::eq_ignore_case_unicode(tv, &body);
         }
     }
 
     // Player-entered custom names are unconditionally hard-preserved.
     let orig_low = orig_trim.to_lowercase();
     let body_low = body.to_lowercase();
-    if custom_names
-        .iter()
-        .any(|c| {
-            let cl = c.trim().to_lowercase();
-            !cl.is_empty() && (cl == orig_low || (!body_low.is_empty() && cl == body_low))
-        })
-    {
+    if custom_names.iter().any(|c| {
+        let cl = c.trim().to_lowercase();
+        !cl.is_empty() && (cl == orig_low || (!body_low.is_empty() && cl == body_low))
+    }) {
         return true;
     }
 
@@ -470,8 +511,14 @@ pub fn should_hard_preserve_standalone_name_with_roster(
     {
         return false;
     }
-    // Check paired or standalone match against auto-discovered project roster across ALL contexts.
-    if crate::ai_client::is_standalone_roster_match(original, context, roster) {
+    // Check paired or standalone match against auto-discovered project roster
+    // (skipping ambiguous common English words in non-speaker contexts unless identity-locked).
+    if crate::ai_client::is_standalone_roster_match_for_context(
+        original,
+        context,
+        roster,
+        Some(term_glossary),
+    ) {
         return true;
     }
     // Speaker-context confirmed proper-name speakers (e.g. single/two/three-word or paired foreign names).
@@ -491,7 +538,11 @@ pub fn heal_preserved_character_name_entries(
     if !preserve_names {
         return 0;
     }
-    let roster = collect_project_character_roster(project, custom_names);
+    let mut all_custom = custom_names.clone();
+    for cn in &project.custom_character_names {
+        all_custom.insert(cn.clone());
+    }
+    let roster = collect_project_character_roster(project, &all_custom);
     let glossary = project.term_glossary.clone();
     let mut healed = 0usize;
     let now = now_unix_secs();
@@ -509,7 +560,7 @@ pub fn heal_preserved_character_name_entries(
             &e.original,
             &e.context,
             &glossary,
-            custom_names,
+            &all_custom,
             &roster,
             true,
         ) {

@@ -1,6 +1,7 @@
 use okm_core::ai_client::{
     check_control_token_mismatch, check_critical_control_code_corruption,
-    check_preserved_name_violation, check_renpy_markup_safety, fetch_provider_models,
+    check_preserved_name_violation, check_renpy_markup_safety, eq_ignore_case_unicode,
+    extract_title_name_tail, fetch_provider_models, is_ambiguous_common_english_name_word,
     is_renpy_context, test_provider_connection, translate_batch_with_roster, BatchTranslateItem,
     BatchTranslateOutput, PreviousContextLine, ProviderTestResult,
 };
@@ -266,6 +267,17 @@ impl TranslationRuntime {
             .ok()
             .and_then(|g| g.get(project_id).cloned())
             .unwrap_or_default()
+    }
+
+    fn effective_custom_names(&self, project_id: &str, proj: &TranslationProject) -> HashSet<String> {
+        let mut set = self.snapshot_custom_names(project_id);
+        for cn in &proj.custom_character_names {
+            let t = cn.trim();
+            if !t.is_empty() && !t.contains('\n') && !t.contains('\r') {
+                set.insert(t.to_string());
+            }
+        }
+        set
     }
 
     pub fn record_custom_names(
@@ -1064,12 +1076,12 @@ impl TranslationRuntime {
                 (false, None, String::new())
             };
             let (eff_src, eff_tgt) = resolve_project_langs(&proj, &src_lang, &tgt_lang);
-            let custom_names = self.snapshot_custom_names(project_id);
+            let custom_names = self.effective_custom_names(project_id, &proj);
             let roster = collect_project_character_roster(&proj, &custom_names);
             let gloss_hit = proj
                 .term_glossary
                 .iter()
-                .find(|(k, v)| k.trim().eq_ignore_ascii_case(original.trim()) && !v.trim().is_empty())
+                .find(|(k, v)| eq_ignore_case_unicode(k.trim(), original.trim()) && !v.trim().is_empty())
                 .map(|(_, v)| v.trim().to_string());
             let short_circuit_tr = if let Some(gt) = gloss_hit {
                 Some(gt)
@@ -1270,7 +1282,7 @@ impl TranslationRuntime {
                 self.release_batch_job_if_matches(&project_id, job_id).await;
                 return Err(e);
             }
-            let custom_names = self.snapshot_custom_names(&project_id);
+            let custom_names = self.effective_custom_names(&project_id, &proj);
             let roster = collect_project_character_roster(&proj, &custom_names);
             let glossary_snapshot = proj.term_glossary.clone();
             let now = now_unix_secs();
@@ -1293,7 +1305,7 @@ impl TranslationRuntime {
                 let gloss_hit = glossary_snapshot
                     .iter()
                     .find(|(k, v)| {
-                        k.trim().eq_ignore_ascii_case(entry.original.trim()) && !v.trim().is_empty()
+                        eq_ignore_case_unicode(k.trim(), entry.original.trim()) && !v.trim().is_empty()
                     })
                     .map(|(_, v)| v.trim().to_string());
                 let direct_tr = if let Some(gt) = gloss_hit {
@@ -3185,27 +3197,43 @@ impl TranslationRuntime {
                                         let mut roster_changed = false;
                                         for cn in &incoming_custom_names {
                                             if !proj
-                                                .auto_character_names
+                                                .custom_character_names
                                                 .iter()
-                                                .any(|x| x.eq_ignore_ascii_case(cn))
+                                                .any(|x| eq_ignore_case_unicode(x, cn))
                                             {
-                                                proj.auto_character_names.push(cn.clone());
+                                                proj.custom_character_names.push(cn.clone());
                                                 roster_changed = true;
                                             }
                                         }
                                         for cn in &incoming_cast_names {
-                                            if is_eligible_auto_roster_name(cn)
-                                                && !proj
+                                            let cand = if is_eligible_auto_roster_name(cn) {
+                                                Some(cn.clone())
+                                            } else if let Some(tail) = extract_title_name_tail(cn) {
+                                                let tw: Vec<&str> = tail.split_whitespace().collect();
+                                                if (tw.len() > 1
+                                                    || !is_ambiguous_common_english_name_word(tw[0]))
+                                                    && is_eligible_auto_roster_name(&tail)
+                                                {
+                                                    Some(tail)
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            };
+                                            if let Some(name) = cand {
+                                                if !proj
                                                     .auto_character_names
                                                     .iter()
-                                                    .any(|x| x.eq_ignore_ascii_case(cn))
-                                            {
-                                                proj.auto_character_names.push(cn.clone());
-                                                roster_changed = true;
+                                                    .any(|x| eq_ignore_case_unicode(x, &name))
+                                                {
+                                                    proj.auto_character_names.push(name);
+                                                    roster_changed = true;
+                                                }
                                             }
                                         }
                                         let capture_preserve_names = runtime.get_preserve_character_names();
-                                        let capture_custom_names = runtime.snapshot_custom_names(&project_id);
+                                        let capture_custom_names = runtime.effective_custom_names(&project_id, &proj);
                                         let capture_roster =
                                             collect_project_character_roster(&proj, &capture_custom_names);
                                         queues.preserve_names = capture_preserve_names;
@@ -4748,12 +4776,12 @@ fn apply_realtime_batch_items_guarded_with_persisted_in(
                     preserve_names
                         && should_hard_preserve_standalone_name(
                             ol,
-                            "",
+                            ctx,
                             &proj,
                             custom_names,
                             preserve_names,
                         )
-                        && !tl.trim().eq_ignore_ascii_case(ol.trim())
+                        && !eq_ignore_case_unicode(tl.trim(), ol.trim())
                 });
                 if !ol.trim().is_empty()
                     && !tl.trim().is_empty()
@@ -8598,6 +8626,153 @@ mod tests {
             ..fp_true
         };
         assert_ne!(fp_true, fp_false);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn review_fixes_title_tail_roster_ambiguity_custom_persist_and_renpy_split() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_review_fixes_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let pid = "review-fixes";
+        let ai_path = base.join("ai.json");
+        let rt = TranslationRuntime::new_with_path(ai_path);
+
+        let mut proj = TranslationProject::new(pid, "ReviewFixes");
+        // Seed speaker "Professor Burke" + ambiguous character "Summer" + non-Title-case custom names
+        proj.entries.push(TranslationEntry {
+            original: "Professor Burke".into(),
+            translated: String::new(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Summer".into(),
+            translated: "夏天".into(),
+            context: "renpy.menu".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Summer".into(),
+            translated: "萨默".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.auto_character_names.push("Summer".into());
+        proj.auto_character_names.push("Camila".into());
+        // Persisted custom names that would FAIL is_eligible_auto_roster_name after restart
+        proj.custom_character_names.push("mimikami".into());
+        proj.custom_character_names.push("JOE".into());
+        proj.custom_character_names.push("Kira99".into());
+        proj.entries.push(TranslationEntry {
+            original: "JOE".into(),
+            translated: "乔".into(),
+            context: "renpy.text".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "mimikami".into(),
+            translated: "耳神".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        save_project_atomic_in(&base, &proj).unwrap();
+
+        // 1. Title + Name: "Professor Burke" MUST NOT be hard-preserved standalone,
+        //    but its tail "Burke" MUST enter the roster and catch "伯克教授"!
+        let empty_session_custom = HashSet::new();
+        let roster = collect_project_character_roster(&proj, &empty_session_custom);
+        assert!(
+            roster.iter().any(|r| r == "Burke"),
+            "Expected Burke extracted from Professor Burke, got {roster:?}"
+        );
+        assert!(!roster.iter().any(|r| r == "Professor Burke"));
+        assert!(!should_hard_preserve_standalone_name(
+            "Professor Burke",
+            "renpy.who",
+            &proj,
+            &empty_session_custom,
+            true,
+        ));
+        assert_eq!(
+            check_preserved_name_violation(
+                "I asked Professor Burke.",
+                "我问了伯克教授。",
+                "zh-CN",
+                "renpy.say",
+                true,
+                &roster,
+                Some(&proj.term_glossary),
+            ),
+            vec!["Burke".to_string()]
+        );
+
+        // 2. Ambiguous roster word "Summer": NOT hard-preserved or healed in renpy.menu,
+        //    while healed in renpy.who; persisted custom names (JOE, mimikami, Kira99) survive empty session!
+        let healed = heal_preserved_character_name_entries(&mut proj, &empty_session_custom, true);
+        assert_eq!(healed, 3, "Expected Summer(who), JOE, mimikami healed; Summer(menu) untouched");
+        assert_eq!(proj.entries[1].translated, "夏天");
+        assert_eq!(proj.entries[2].translated, "Summer");
+        assert_eq!(proj.entries[3].translated, "JOE");
+        assert_eq!(proj.entries[4].translated, "mimikami");
+        assert!(should_hard_preserve_standalone_name(
+            "Kira99",
+            "renpy.text",
+            &proj,
+            &empty_session_custom,
+            true,
+        ));
+
+        // 3. Pass-2 multiline split guard passes ctx so Ren'Py markup tags/vars are stripped properly
+        let block = "{color=#c55ffc}Camila{/color} [MC]\nOnline";
+        let items = vec![QueuedRealtimeItem {
+            original: block.into(),
+            context: "renpy.text".into(),
+            allow_insert_on_save: true,
+        }];
+        let mut trs = HashMap::new();
+        trs.insert(0usize, "{color=#c55ffc}卡米拉{/color} [MC]\n在线".to_string());
+        let out = BatchTranslateOutput {
+            translations: trs,
+            warnings: HashMap::new(),
+        };
+        let (_, _, delta, _) = apply_realtime_batch_and_bump_revisions_in(
+            &rt,
+            &base,
+            pid,
+            "ReviewFixes",
+            &items,
+            &out,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !delta.contains_key("{color=#c55ffc}Camila{/color} [MC]"),
+            "Ren'Py markup-wrapped roster line must be blocked in Pass-2 split"
+        );
+        assert_eq!(delta.get("Online").and_then(|v| v.as_str()), Some("在线"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

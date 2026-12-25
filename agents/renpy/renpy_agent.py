@@ -382,6 +382,16 @@ def _record_cast_name(val):
         return False
 
 
+def _is_say_label_style(style_val):
+    if isinstance(style_val, (_TEXT_TYPE, bytes)):
+        return _safe_text(style_val) == "say_label"
+    if isinstance(style_val, (tuple, list)):
+        for part in style_val:
+            if isinstance(part, (_TEXT_TYPE, bytes)) and _safe_text(part) == "say_label":
+                return True
+    return False
+
+
 def _is_renpy_predicting(r):
     try:
         disp = getattr(r, "display", None) if r is not None else None
@@ -2337,23 +2347,27 @@ def _install_translation_hooks():
         input_targets.append(exp_mod)
     if hasattr(r, "input") and r is not exp_mod:
         input_targets.append(r)
-    if input_targets:
-        orig_inp_fn = getattr(exp_mod, "input", None) if exp_mod is not None else getattr(r, "input", None)
+    for host in input_targets:
+        orig_inp_fn = getattr(host, "input", None)
         if orig_inp_fn is not None and not getattr(orig_inp_fn, "_okm_input_hooked", False):
-            _TRANS["orig_input"] = orig_inp_fn
-            def hooked_input(*args, **kwargs):
-                ret = orig_inp_fn(*args, **kwargs)
-                if isinstance(ret, (_TEXT_TYPE, bytes)):
-                    _record_custom_name(ret)
-                return ret
-            try:
-                hooked_input._okm_input_hooked = True
-            except Exception:
-                pass
-            for host in input_targets:
+            if _TRANS["orig_input"] is None:
+                _TRANS["orig_input"] = orig_inp_fn
+            def _make_hooked_input(fn):
+                def hooked_input(*args, **kwargs):
+                    ret = fn(*args, **kwargs)
+                    if isinstance(ret, (_TEXT_TYPE, bytes)):
+                        _record_custom_name(ret)
+                    return ret
                 try:
-                    if getattr(host, "input", None) is orig_inp_fn:
-                        host.input = hooked_input
+                    hooked_input._okm_input_hooked = True
+                except Exception:
+                    pass
+                return hooked_input
+            wrapped_inp = _make_hooked_input(orig_inp_fn)
+            for h2 in input_targets:
+                try:
+                    if getattr(h2, "input", None) is orig_inp_fn:
+                        h2.input = wrapped_inp
                 except Exception:
                     pass
     char_mod = getattr(r, "character", None) or sys.modules.get("renpy.character")
@@ -2457,7 +2471,8 @@ def _install_translation_hooks():
                 except Exception:
                     pass
                 style_kw = kwargs.get("style")
-                style_name = _safe_text(style_kw) if isinstance(style_kw, (_TEXT_TYPE, bytes)) else _safe_text(getattr(getattr(self, "style", None), "name", "") or "")
+                style_obj_name = getattr(getattr(self, "style", None), "name", "") or ""
+                is_say_label = _is_say_label_style(style_kw) or _is_say_label_style(style_obj_name)
                 raw_stripped = _safe_text(raw_text).strip() if isinstance(raw_text, (_TEXT_TYPE, bytes)) else ""
                 active_who_match = bool(
                     _TRANS["in_do_display"] > 0
@@ -2465,7 +2480,11 @@ def _install_translation_hooks():
                     and raw_stripped
                     and raw_stripped == _TRANS["active_say_who"]
                 )
-                is_who_widget = (kwargs.get("id") == "who" or style_name == "say_label" or active_who_match)
+                is_who_widget = (kwargs.get("id") == "who" or is_say_label or active_who_match)
+                try:
+                    self._okm_is_who = is_who_widget
+                except Exception:
+                    pass
                 if not _TRANS["in_hook"]:
                     if _TRANS["enabled"] and not is_what_widget and kwargs.get("substitute", True) is not False:
                         raw_text = _resolve_renpy_active_lang(raw_text)
@@ -2529,7 +2548,15 @@ def _install_translation_hooks():
                     if _TRANS["enabled"] and not getattr(self, "_okm_is_what", False):
                         _TRANS["in_hook"] = True
                         try:
-                            text = _translate_renpy_text_arg(text, "renpy.text")
+                            raw_stripped = _safe_text(raw_text).strip() if isinstance(raw_text, (_TEXT_TYPE, bytes)) else ""
+                            active_who_match = bool(
+                                _TRANS["in_do_display"] > 0
+                                and _TRANS["active_say_who"] is not None
+                                and raw_stripped
+                                and raw_stripped == _TRANS["active_say_who"]
+                            )
+                            text_ctx = "renpy.who" if (getattr(self, "_okm_is_who", False) or active_who_match) else "renpy.text"
+                            text = _translate_renpy_text_arg(text, text_ctx)
                         finally:
                             _TRANS["in_hook"] = False
                     try:

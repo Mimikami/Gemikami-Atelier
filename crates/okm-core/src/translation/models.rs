@@ -46,6 +46,8 @@ pub struct TranslationProject {
     #[serde(default)]
     pub auto_character_names: Vec<String>,
     #[serde(default)]
+    pub custom_character_names: Vec<String>,
+    #[serde(default)]
     pub updated_at: u64,
 }
 
@@ -134,6 +136,7 @@ impl TranslationProject {
             entries: Vec::new(),
             term_glossary: HashMap::new(),
             auto_character_names: Vec::new(),
+            custom_character_names: Vec::new(),
             updated_at: now_unix_secs(),
         }
     }

@@ -2499,6 +2499,21 @@ pub fn check_translation_quality_issue(
     )
 }
 
+pub fn eq_ignore_case_unicode(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    let mut ai = a.chars().flat_map(|c| c.to_lowercase());
+    let mut bi = b.chars().flat_map(|c| c.to_lowercase());
+    loop {
+        match (ai.next(), bi.next()) {
+            (Some(ac), Some(bc)) if ac == bc => continue,
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
 fn lookup_glossary_ci<'a>(
     term_glossary: Option<&'a HashMap<String, String>>,
     key: &str,
@@ -2513,7 +2528,7 @@ fn lookup_glossary_ci<'a>(
     }
     glossary
         .iter()
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case(target))
+        .find(|(k, _)| eq_ignore_case_unicode(k.trim(), target))
         .map(|(k, v)| (k.as_str(), v.as_str()))
 }
 
@@ -2560,7 +2575,7 @@ fn is_cjk_like(c: char) -> bool {
     )
 }
 
-fn extract_title_name_tail(name: &str) -> Option<String> {
+pub fn extract_title_name_tail(name: &str) -> Option<String> {
     let words: Vec<&str> = name.split_whitespace().collect();
     if words.len() < 2 {
         return None;
@@ -2632,7 +2647,7 @@ pub fn check_preserved_name_violation(
                 let tvt = tv.trim();
                 if tvt.is_empty() {
                     false
-                } else if tvt.eq_ignore_ascii_case(name) {
+                } else if eq_ignore_case_unicode(tvt, name) {
                     true
                 } else {
                     // Explicit translation override in term_glossary takes precedence
@@ -2643,12 +2658,12 @@ pub fn check_preserved_name_violation(
         };
         let words: Vec<&str> = name.split_whitespace().collect();
         // Standalone / wrapped exact match check (even if ambiguous word, when it's literally alone)
-        let is_standalone_match = orig_body.eq_ignore_ascii_case(name)
+        let is_standalone_match = eq_ignore_case_unicode(&orig_body, name)
             || (orig_body.contains('/')
                 && orig_body
                     .split('/')
                     .map(str::trim)
-                    .any(|p| p.eq_ignore_ascii_case(name)));
+                    .any(|p| eq_ignore_case_unicode(p, name)));
         if is_standalone_match {
             if !has_translatable_kinship_or_role(name)
                 && !contains_term_ci_boundary(&trans_body, name)
@@ -2663,13 +2678,13 @@ pub fn check_preserved_name_violation(
                 continue;
             }
             if let Some((_, tv)) = lookup_glossary_ci(term_glossary, &tail) {
-                if !tv.trim().eq_ignore_ascii_case(&tail) {
+                if !eq_ignore_case_unicode(tv.trim(), &tail) {
                     continue;
                 }
             }
             let tail_words: Vec<&str> = tail.split_whitespace().collect();
             let tail_identity_locked = lookup_glossary_ci(term_glossary, &tail)
-                .is_some_and(|(_, tv)| tv.trim().eq_ignore_ascii_case(&tail));
+                .is_some_and(|(_, tv)| eq_ignore_case_unicode(tv.trim(), &tail));
             if tail_words.len() == 1
                 && is_ambiguous_common_english_name_word(tail_words[0])
                 && !tail_identity_locked
@@ -2678,7 +2693,7 @@ pub fn check_preserved_name_violation(
                 continue;
             }
             if !contains_term_ci_boundary(&trans_body, &tail)
-                && !violated.iter().any(|v| v.eq_ignore_ascii_case(&tail))
+                && !violated.iter().any(|v| eq_ignore_case_unicode(v, &tail))
             {
                 violated.push(tail);
             }
@@ -2709,6 +2724,15 @@ pub fn is_standalone_roster_match(
     context: &str,
     roster: &[String],
 ) -> bool {
+    is_standalone_roster_match_for_context(original, context, roster, None)
+}
+
+pub fn is_standalone_roster_match_for_context(
+    original: &str,
+    context: &str,
+    roster: &[String],
+    term_glossary: Option<&HashMap<String, String>>,
+) -> bool {
     let is_renpy = is_renpy_context(context);
     let orig_body = normalize_ws(&strip_control_tokens_keep_wrapper_text_for_mode(
         original, true, is_renpy,
@@ -2721,11 +2745,25 @@ pub fn is_standalone_roster_match(
     } else {
         vec![orig_body.as_str()]
     };
-    !parts.is_empty()
-        && parts.iter().all(|part| {
-            !part.is_empty()
-                && roster.iter().any(|r| r.trim().eq_ignore_ascii_case(part))
+    if parts.is_empty()
+        || !parts.iter().all(|part| {
+            !part.is_empty() && roster.iter().any(|r| eq_ignore_case_unicode(r.trim(), part))
         })
+    {
+        return false;
+    }
+    if !is_standalone_speaker_context(context) {
+        let all_ambiguous_unlocked = parts.iter().all(|part| {
+            let pw: Vec<&str> = part.split_whitespace().collect();
+            let is_identity_locked = lookup_glossary_ci(term_glossary, part)
+                .is_some_and(|(_, tv)| eq_ignore_case_unicode(tv.trim(), part));
+            pw.len() == 1 && is_ambiguous_common_english_name_word(pw[0]) && !is_identity_locked
+        });
+        if all_ambiguous_unlocked {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn check_translation_quality_issue_with_glossary(
@@ -2760,14 +2798,14 @@ pub fn check_translation_quality_issue_with_glossary(
 
     // Glossary identity bypass FIRST (case-insensitive o & t match)
     if let Some((_, tv)) = lookup_glossary_ci(term_glossary, o) {
-        if tv.trim().eq_ignore_ascii_case(o) && t.eq_ignore_ascii_case(o) {
+        if eq_ignore_case_unicode(tv.trim(), o) && eq_ignore_case_unicode(t, o) {
             return None;
         }
     }
     if !orig_body.is_empty() && orig_body != o {
         if let Some((_, tv)) = lookup_glossary_ci(term_glossary, &orig_body) {
-            if tv.trim().eq_ignore_ascii_case(&orig_body)
-                && trans_body.eq_ignore_ascii_case(&orig_body)
+            if eq_ignore_case_unicode(tv.trim(), &orig_body)
+                && eq_ignore_case_unicode(&trans_body, &orig_body)
             {
                 return None;
             }
@@ -2784,7 +2822,7 @@ pub fn check_translation_quality_issue_with_glossary(
     {
         return Some(rom_issue);
     }
-    if !orig_body.is_empty() && trans_body.eq_ignore_ascii_case(&orig_body) {
+    if !orig_body.is_empty() && eq_ignore_case_unicode(&trans_body, &orig_body) {
         if has_translatable_kinship_or_role(&orig_body) {
             return Some("untranslated_echo");
         }
@@ -2849,7 +2887,7 @@ pub fn build_quality_retry_instruction_for_batch(
             let mut uniq: Vec<String> = Vec::new();
             for n in violated_names {
                 let nt = n.trim();
-                if !nt.is_empty() && !uniq.iter().any(|u| u.eq_ignore_ascii_case(nt)) {
+                if !nt.is_empty() && !uniq.iter().any(|u| eq_ignore_case_unicode(u, nt)) {
                     uniq.push(nt.to_string());
                 }
             }
@@ -3010,7 +3048,7 @@ pub fn build_batch_prompts_with_context_and_roster(
                 continue;
             }
             if let Some((_, tv)) = lookup_glossary_ci(Some(term_glossary), rname) {
-                if !tv.trim().eq_ignore_ascii_case(rname) {
+                if !eq_ignore_case_unicode(tv.trim(), rname) {
                     continue;
                 }
             }
@@ -3021,10 +3059,10 @@ pub fn build_batch_prompts_with_context_and_roster(
                     true,
                     is_renpy_context(&it.context),
                 ));
-                body.eq_ignore_ascii_case(rname)
+                eq_ignore_case_unicode(&body, rname)
             });
             let is_identity_locked = lookup_glossary_ci(Some(term_glossary), rname)
-                .is_some_and(|(_, tv)| tv.trim().eq_ignore_ascii_case(rname));
+                .is_some_and(|(_, tv)| eq_ignore_case_unicode(tv.trim(), rname));
             if r_words.len() == 1
                 && is_ambiguous_common_english_name_word(r_words[0])
                 && !hit_standalone
@@ -4177,10 +4215,11 @@ pub async fn translate_batch_with_roster(
                     );
                     if !final_viol.is_empty() {
                         if preserve_character_names
-                            && (is_standalone_roster_match(
+                            && (is_standalone_roster_match_for_context(
                                 &item.original,
                                 &item.context,
                                 character_roster,
+                                Some(term_glossary),
                             ) || (is_standalone_speaker_context(&item.context)
                                 && looks_like_standalone_person_name_in_context(
                                     &item.original,
@@ -5833,5 +5872,105 @@ mod tests {
             out.translations.get(&1).map(String::as_str),
             Some("我见到了Camila。")
         );
+    }
+
+    #[test]
+    fn review_fixes_unicode_case_ambiguity_and_title_tail() {
+        // 1. Unicode case-folding for Cyrillic and accented Latin names
+        assert!(eq_ignore_case_unicode("Иван", "иван"));
+        assert!(eq_ignore_case_unicode("Chloé Laurent", "CHLOÉ LAURENT"));
+        let mut gloss = HashMap::new();
+        gloss.insert("иван".to_string(), "Иван".to_string());
+        gloss.insert("chloé laurent".to_string(), "Chloé Laurent".to_string());
+        assert_eq!(
+            check_translation_quality_issue_with_glossary(
+                "Иван",
+                "Иван",
+                "zh-CN",
+                "renpy.text",
+                true,
+                Some(&gloss),
+            ),
+            None
+        );
+        assert_eq!(
+            check_translation_quality_issue_with_glossary(
+                "Chloé Laurent",
+                "CHLOÉ LAURENT",
+                "zh-CN",
+                "renpy.text",
+                true,
+                Some(&gloss),
+            ),
+            None
+        );
+        let roster = vec![
+            "Иван".to_string(),
+            "Chloé Laurent".to_string(),
+            "Summer".to_string(),
+            "Hope".to_string(),
+            "Grace".to_string(),
+            "Camila".to_string(),
+        ];
+        assert!(is_standalone_roster_match_for_context(
+            "иван",
+            "renpy.text",
+            &roster,
+            Some(&gloss),
+        ));
+        assert!(is_standalone_roster_match_for_context(
+            "CHLOÉ LAURENT",
+            "renpy.menu",
+            &roster,
+            Some(&gloss),
+        ));
+
+        // 2. Ambiguous common English words in roster are NOT hard-matched in non-speaker contexts
+        //    unless explicitly identity-locked in term_glossary.
+        assert!(!is_standalone_roster_match_for_context(
+            "Summer",
+            "renpy.menu",
+            &roster,
+            None,
+        ));
+        assert!(!is_standalone_roster_match_for_context(
+            "Hope",
+            "renpy.text",
+            &roster,
+            None,
+        ));
+        assert!(is_standalone_roster_match_for_context(
+            "Grace",
+            "renpy.who",
+            &roster,
+            None,
+        ));
+        let mut grace_gloss = HashMap::new();
+        grace_gloss.insert("Grace".to_string(), "Grace".to_string());
+        assert!(is_standalone_roster_match_for_context(
+            "Grace",
+            "renpy.menu",
+            &roster,
+            Some(&grace_gloss),
+        ));
+        assert!(!is_standalone_roster_match_for_context(
+            "Summer / Hope",
+            "renpy.menu",
+            &roster,
+            None,
+        ));
+        assert!(is_standalone_roster_match_for_context(
+            "Hope / Camila",
+            "renpy.menu",
+            &roster,
+            None,
+        ));
+
+        // 3. Title + Name tail extraction (including Dr. with trailing dot)
+        assert_eq!(
+            extract_title_name_tail("Professor Burke").as_deref(),
+            Some("Burke")
+        );
+        assert_eq!(extract_title_name_tail("Dr. Smith").as_deref(), Some("Smith"));
     }
 }
