@@ -36,6 +36,7 @@ _TRANS = {
     "refresh_queued": False,
     "refresh_queued_at": 0.0,
     "refresh_force_restart": False,
+    "deferred_restart_for_input": False,
     "periodic_installed": False,
     "periodic_ticks": 0,
     "pending_refresh": False,
@@ -1186,20 +1187,203 @@ def _extract_strings_from_text_val(val):
     return []
 
 
-def _collect_live_tree(r):
+_CONSOLE_SCREEN_NAMES = set(["_console"])
+
+
+def _get_renpy_input_cls(r=None):
+    if r is None:
+        r = _get_renpy()
+    disp = getattr(r, "display", None) if r is not None else None
+    beh = (getattr(disp, "behavior", None) if disp is not None else None) or sys.modules.get("renpy.display.behavior")
+    return getattr(beh, "Input", None) if beh is not None else None
+
+
+def _is_renpy_input_widget(obj, r=None):
+    if obj is None:
+        return False
+    input_cls = _get_renpy_input_cls(r)
+    if input_cls is not None:
+        try:
+            if isinstance(obj, input_cls):
+                return True
+        except Exception:
+            pass
+    try:
+        mro = getattr(type(obj), "__mro__", ())
+        for base in mro:
+            if getattr(base, "__name__", "") == "Input":
+                mod = getattr(base, "__module__", "") or ""
+                if mod.endswith(".behavior") or mod == "behavior" or callable(getattr(obj, "update_text", None)):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _normalize_screen_name(sn):
+    if isinstance(sn, (list, tuple)):
+        if not sn:
+            return ""
+        sn = sn[0]
+    if sn is None:
+        return ""
+    return _safe_text(sn)
+
+
+def _is_console_screen_obj(node):
+    if node is None:
+        return False
+    try:
+        sn = _normalize_screen_name(getattr(node, "screen_name", None))
+        if sn in _CONSOLE_SCREEN_NAMES:
+            return True
+    except Exception:
+        pass
+    try:
+        scr = getattr(node, "screen", None)
+        if scr is not None:
+            sn2 = _normalize_screen_name(getattr(scr, "screen_name", None))
+            if sn2 in _CONSOLE_SCREEN_NAMES:
+                return True
+            if _safe_text(getattr(scr, "name", "") or "") in _CONSOLE_SCREEN_NAMES:
+                return True
+    except Exception:
+        pass
+    try:
+        scope = getattr(node, "scope", None)
+        if isinstance(scope, dict):
+            sn3 = _normalize_screen_name(scope.get("screen_name"))
+            if sn3 in _CONSOLE_SCREEN_NAMES:
+                return True
+            sp = scope.get("style_prefix")
+            if sp is not None and _safe_text(sp) in _CONSOLE_SCREEN_NAMES:
+                return True
+    except Exception:
+        pass
+    try:
+        scr = getattr(node, "screen", None)
+        s_scope = getattr(scr, "scope", None) if scr is not None else None
+        if isinstance(s_scope, dict):
+            sn4 = _normalize_screen_name(s_scope.get("screen_name"))
+            if sn4 in _CONSOLE_SCREEN_NAMES:
+                return True
+            sp2 = s_scope.get("style_prefix")
+            if sp2 is not None and _safe_text(sp2) in _CONSOLE_SCREEN_NAMES:
+                return True
+    except Exception:
+        pass
+    try:
+        sp_attr = getattr(node, "style_prefix", None)
+        if sp_attr is not None and _safe_text(sp_attr) in _CONSOLE_SCREEN_NAMES:
+            return True
+    except Exception:
+        pass
+    try:
+        style_obj = getattr(node, "style", None)
+        sp_style = getattr(style_obj, "prefix", None) if style_obj is not None else None
+        if sp_style is not None and _safe_text(sp_style) in _CONSOLE_SCREEN_NAMES:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_in_console_screen(r):
+    if r is None:
+        return False
+    try:
+        disp_pkg = getattr(r, "display", None)
+        scr_mod = getattr(disp_pkg, "screen", None) if disp_pkg is not None else None
+        cur_scr = getattr(scr_mod, "current_screen", None) if scr_mod is not None else None
+        if callable(cur_scr):
+            cur_scr = cur_scr()
+        if cur_scr is not None and _is_console_screen_obj(cur_scr):
+            return True
+    except Exception:
+        pass
+    try:
+        cur_fn = getattr(r, "current_screen", None)
+        if callable(cur_fn):
+            cs = cur_fn()
+            if cs is not None and _is_console_screen_obj(cs):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _extract_input_bound_vars(obj, scope=None):
+    bound = set()
+    if obj is None:
+        return bound
+    try:
+        cls_names = [getattr(b, "__name__", "") for b in getattr(type(obj), "__mro__", ())]
+    except Exception:
+        cls_names = [getattr(type(obj), "__name__", "")]
+    try:
+        if "ScreenVariableInputValue" in cls_names:
+            var_name = getattr(obj, "variable", None)
+            if isinstance(var_name, (_TEXT_TYPE, bytes)):
+                vn = _safe_text(var_name)
+                if vn:
+                    bound.add(vn)
+    except Exception:
+        pass
+    try:
+        if "DictInputValue" in cls_names:
+            target_dict = getattr(obj, "dict", None)
+            key_name = getattr(obj, "key", None)
+            if scope is not None and target_dict is scope and isinstance(key_name, (_TEXT_TYPE, bytes)):
+                kn = _safe_text(key_name)
+                if kn:
+                    bound.add(kn)
+    except Exception:
+        pass
+    return bound
+
+
+def _has_active_input(live_inputs):
+    for inp in (live_inputs or []):
+        try:
+            if bool(getattr(inp, "editable", False)):
+                return True
+        except Exception:
+            pass
+        try:
+            if bool(getattr(inp, "edit_text", "")):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _collect_live_tree_ex(r):
     live_screens = []
     tree_texts = []
+    live_inputs = []
+    screen_bound_vars = {}
+    screen_scopes = {}
+    unresolved_input_vals = []
     seen_ids = set()
     queue = []
 
-    def _push(obj, depth):
+    def _add_bound_var_map(owner_id, bound_set):
+        if owner_id is None or not bound_set:
+            return
+        cur = screen_bound_vars.get(owner_id)
+        if cur is None:
+            cur = set()
+            screen_bound_vars[owner_id] = cur
+        cur.update(bound_set)
+
+    def _push(obj, depth, owner_screen_id=None):
         if obj is None or depth > 24 or len(seen_ids) >= 600:
             return
         oid = id(obj)
         if oid in seen_ids:
             return
         seen_ids.add(oid)
-        queue.append((obj, depth))
+        queue.append((obj, depth, owner_screen_id))
 
     game = getattr(r, "game", None)
     contexts = []
@@ -1218,7 +1402,7 @@ def _collect_live_tree(r):
         if hasattr(scene_lists, "get_all_displayables"):
             try:
                 for d in (scene_lists.get_all_displayables() or []):
-                    _push(d, 0)
+                    _push(d, 0, None)
             except Exception:
                 pass
         for layer_attr in ("layers", "transient_layers"):
@@ -1228,7 +1412,7 @@ def _collect_live_tree(r):
                     if not isinstance(layer_items, (list, tuple)):
                         continue
                     for sle in layer_items:
-                        _push(getattr(sle, "displayable", sle), 0)
+                        _push(getattr(sle, "displayable", sle), 0, None)
 
     get_screen_fn = getattr(r, "get_screen", None)
     if callable(get_screen_fn):
@@ -1248,15 +1432,20 @@ def _collect_live_tree(r):
             "input",
         ):
             try:
-                _push(get_screen_fn(sname), 0)
+                _push(get_screen_fn(sname), 0, None)
             except Exception:
                 pass
 
     disp_pkg = getattr(r, "display", None)
     scr_mod = getattr(disp_pkg, "screen", None) if disp_pkg is not None else None
     cur_scr = getattr(scr_mod, "current_screen", None) if scr_mod is not None else None
+    if callable(cur_scr):
+        try:
+            cur_scr = cur_scr()
+        except Exception:
+            cur_scr = None
     if cur_scr is not None:
-        _push(cur_scr, 0)
+        _push(cur_scr, 0, None)
 
     text_pkg = getattr(r, "text", None)
     text_mod = (getattr(text_pkg, "text", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.text")
@@ -1264,15 +1453,51 @@ def _collect_live_tree(r):
 
     idx = 0
     while idx < len(queue):
-        node, depth = queue[idx]
+        node, depth, owner_screen_id = queue[idx]
         idx += 1
+        if _is_console_screen_obj(node):
+            continue
+        cur_owner_id = owner_screen_id
         try:
-            if isinstance(getattr(node, "scope", None), dict) or isinstance(
-                getattr(getattr(node, "screen", None), "scope", None), dict
-            ):
+            node_scope = getattr(node, "scope", None)
+            if isinstance(node_scope, dict):
+                scr_obj = node
+                scr_scope = node_scope
+            else:
+                scr_candidate = getattr(node, "screen", None)
+                cand_scope = getattr(scr_candidate, "scope", None) if scr_candidate is not None else None
+                if isinstance(cand_scope, dict):
+                    scr_obj = scr_candidate
+                    scr_scope = cand_scope
+                else:
+                    scr_obj = None
+                    scr_scope = None
+            if scr_obj is not None and scr_scope is not None:
                 live_screens.append(node)
+                cur_owner_id = id(scr_obj)
+                screen_scopes[cur_owner_id] = scr_scope
+                for sv in scr_scope.values():
+                    _add_bound_var_map(cur_owner_id, _extract_input_bound_vars(sv, scr_scope))
+                kw_val = scr_scope.get("_kwargs")
+                if isinstance(kw_val, dict):
+                    for kv in kw_val.values():
+                        _add_bound_var_map(cur_owner_id, _extract_input_bound_vars(kv, scr_scope))
         except Exception:
             pass
+        if _is_renpy_input_widget(node, r):
+            live_inputs.append(node)
+            try:
+                val_obj = getattr(node, "value", None)
+                if val_obj is not None:
+                    owner_scope = screen_scopes.get(cur_owner_id) if cur_owner_id is not None else None
+                    bound = _extract_input_bound_vars(val_obj, owner_scope)
+                    if bound:
+                        _add_bound_var_map(cur_owner_id, bound)
+                    elif owner_scope is None:
+                        unresolved_input_vals.append(val_obj)
+            except Exception:
+                pass
+            continue
         try:
             is_text = (text_cls is not None and isinstance(node, text_cls)) or (
                 hasattr(node, "text") and callable(getattr(node, "set_text", None))
@@ -1286,13 +1511,13 @@ def _collect_live_tree(r):
         try:
             child = getattr(node, "child", None)
             if child is not None:
-                _push(child, depth + 1)
+                _push(child, depth + 1, cur_owner_id)
         except Exception:
             pass
         try:
             disp_child = getattr(node, "displayable", None)
             if disp_child is not None:
-                _push(disp_child, depth + 1)
+                _push(disp_child, depth + 1, cur_owner_id)
         except Exception:
             pass
         for seq_attr in ("children", "contents"):
@@ -1300,17 +1525,29 @@ def _collect_live_tree(r):
                 seq = getattr(node, seq_attr, None)
                 if isinstance(seq, (list, tuple)):
                     for item in seq:
-                        _push(item, depth + 1)
+                        _push(item, depth + 1, cur_owner_id)
             except Exception:
                 pass
         try:
             widgets = getattr(node, "widgets", None)
             if isinstance(widgets, dict):
                 for w in widgets.values():
-                    _push(w, depth + 1)
+                    _push(w, depth + 1, cur_owner_id)
         except Exception:
             pass
 
+    if unresolved_input_vals and screen_scopes:
+        for val_obj in unresolved_input_vals:
+            for sid, sc in screen_scopes.items():
+                fb = _extract_input_bound_vars(val_obj, sc)
+                if fb:
+                    _add_bound_var_map(sid, fb)
+
+    return live_screens, tree_texts, live_inputs, screen_bound_vars
+
+
+def _collect_live_tree(r):
+    live_screens, tree_texts, _, _ = _collect_live_tree_ex(r)
     return live_screens, tree_texts
 
 
@@ -1333,19 +1570,22 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
     redraw_fn = getattr(render_mod, "redraw", None) if render_mod is not None else None
     invalidate_fn = getattr(render_mod, "invalidate", None) if render_mod is not None else None
 
-    live_screens, tree_texts = _collect_live_tree(r)
+    live_screens, tree_texts, live_inputs, screen_bound_vars = _collect_live_tree_ex(r)
 
     def _record_err(exc):
         if not _TRANS["refresh_last_err"]:
             _TRANS["refresh_last_err"] = _safe_text(exc)
 
-    def _update_scope_dict(scope_dict, orig_map):
+    def _update_scope_dict(scope_dict, orig_map, skip_keys=None):
         changed_local = False
         for k, cur_v in list(scope_dict.items()):
             if not isinstance(cur_v, (_TEXT_TYPE, bytes)):
                 continue
             ks = _safe_text(k)
             if ks.startswith("_") or ks in _SKIP_SCOPE_KEYS:
+                continue
+            if skip_keys and ks in skip_keys:
+                orig_map.pop(ks, None)
                 continue
             is_std = ks in _STD_SCOPE_KEYS
             if not is_std:
@@ -1397,14 +1637,18 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
     screen_names = []
     for d in live_screens:
         try:
+            if _is_console_screen_obj(d):
+                continue
             scr = d if isinstance(getattr(d, "scope", None), dict) else getattr(d, "screen", d)
+            if _is_console_screen_obj(scr):
+                continue
             scope = getattr(scr, "scope", None)
             if not isinstance(scope, dict):
                 continue
             sn = scope.get("screen_name") or getattr(scr, "screen_name", None)
             if sn and len(screen_names) < 12:
-                sn_txt = _safe_text(sn)
-                if sn_txt not in screen_names:
+                sn_txt = _normalize_screen_name(sn)
+                if sn_txt and sn_txt not in screen_names:
                     screen_names.append(sn_txt)
             orig_scope = getattr(scr, "_okm_orig_scope", None)
             if orig_scope is None:
@@ -1413,14 +1657,15 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                     scr._okm_orig_scope = orig_scope
                 except Exception:
                     pass
-            scr_changed = _update_scope_dict(scope, orig_scope)
+            bound_vars = screen_bound_vars.get(id(scr))
+            scr_changed = _update_scope_dict(scope, orig_scope, skip_keys=bound_vars)
             kw_dict = scope.get("_kwargs")
             if isinstance(kw_dict, dict):
                 orig_kw = orig_scope.get("_kwargs")
                 if not isinstance(orig_kw, dict):
                     orig_kw = {}
                     orig_scope["_kwargs"] = orig_kw
-                if _update_scope_dict(kw_dict, orig_kw):
+                if _update_scope_dict(kw_dict, orig_kw, skip_keys=bound_vars):
                     scr_changed = True
             args_val = scope.get("_args")
             if isinstance(args_val, (list, tuple)):
@@ -1484,6 +1729,12 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
 
     for t_obj, from_tree in combined_texts:
         try:
+            if (
+                getattr(t_obj, "_okm_skip_translate", False)
+                or _is_renpy_input_widget(t_obj, r)
+                or _is_console_screen_obj(t_obj)
+            ):
+                continue
             cur_t = getattr(t_obj, "text", None)
             orig_t = getattr(t_obj, "_okm_orig_text", None)
             if orig_t is None and cur_t is not None:
@@ -1579,12 +1830,20 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                 iface.force_redraw = True
         except Exception as exc:
             _record_err(exc)
-        restart_fn = getattr(r, "restart_interaction", None)
-        if callable(restart_fn):
-            try:
-                restart_fn()
-            except Exception as exc:
-                _record_err(exc)
+
+    has_active_input = _has_active_input(live_inputs)
+    should_restart = any_changed or force_restart or bool(_TRANS.get("deferred_restart_for_input"))
+    if should_restart:
+        if has_active_input:
+            _TRANS["deferred_restart_for_input"] = True
+        else:
+            _TRANS["deferred_restart_for_input"] = False
+            restart_fn = getattr(r, "restart_interaction", None)
+            if callable(restart_fn):
+                try:
+                    restart_fn()
+                except Exception as exc:
+                    _record_err(exc)
 
 
 def _apply_title_on_main_thread(r, desired):
@@ -1627,7 +1886,7 @@ def _okm_periodic_pump():
         force = _TRANS["refresh_force_restart"]
         _TRANS["refresh_force_restart"] = False
         _do_live_refresh(r, force_restart=force, allow_capture=_TRANS["capture"])
-    elif _TRANS["enabled"] and (_TRANS["periodic_ticks"] % 5 == 0):
+    elif (_TRANS["enabled"] or _TRANS.get("deferred_restart_for_input")) and (_TRANS["periodic_ticks"] % 5 == 0):
         _do_live_refresh(r, force_restart=False, allow_capture=_TRANS["capture"])
 
 
@@ -1802,6 +2061,22 @@ def _install_translation_hooks():
         if hasattr(text_cls, "__init__"):
             orig_t_init = text_cls.__init__
             def hooked_text_init(self, text, *args, **kwargs):
+                is_input_widget = _is_renpy_input_widget(self, r)
+                is_console_widget = (
+                    _is_in_console_screen(r)
+                    or _safe_text(kwargs.get("style_prefix") or "") in _CONSOLE_SCREEN_NAMES
+                )
+                if is_input_widget or is_console_widget:
+                    try:
+                        self._okm_skip_translate = True
+                        self._okm_applied_tr = None
+                    except Exception:
+                        pass
+                    if is_input_widget and _TRANS["enabled"]:
+                        cjk_tok = _ensure_cjk_font(r)
+                        if cjk_tok and not _is_icon_font_name(kwargs.get("font")):
+                            kwargs["font"] = cjk_tok
+                    return orig_t_init(self, text, *args, **kwargs)
                 raw_text = text
                 has_interp = False
                 is_what_widget = (kwargs.get("id") == "what")
@@ -1843,6 +2118,17 @@ def _install_translation_hooks():
         if hasattr(text_cls, "set_text"):
             orig_set_text = text_cls.set_text
             def hooked_set_text(self, text, *args, **kwargs):
+                if (
+                    getattr(self, "_okm_skip_translate", False)
+                    or _is_renpy_input_widget(self, r)
+                    or _is_in_console_screen(r)
+                    or _is_console_screen_obj(self)
+                ):
+                    try:
+                        self._okm_skip_translate = True
+                    except Exception:
+                        pass
+                    return orig_set_text(self, text, *args, **kwargs)
                 raw_text = text
                 has_interp = False
                 if not _TRANS["in_hook"]:

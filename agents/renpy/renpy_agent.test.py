@@ -1006,4 +1006,376 @@ call_rpc("translation.setEntries", {
 })
 assert renpy_mod.restart_count == prev_restarts_silent + 1, "silent=False setEntries must refresh immediately"
 
+# 8) Regression: Input widgets, bound input variables, _console screen, and deferred restart_interaction()
+renpy_beh_mod = types.ModuleType("renpy.display.behavior")
+class MockInput(MockText):
+    def __init__(self, default="", value=None, mask=None, editable=True, prefix="", suffix="", *args, **kwargs):
+        self.default = default
+        self.value = value
+        self.mask = mask
+        self.editable = editable
+        self.prefix = prefix
+        self.suffix = suffix
+        self.content = default
+        self.caret_pos = len(default)
+        self.edit_text = ""
+        self.caret = object()
+        MockText.__init__(self, default, *args, **kwargs)
+        self.update_text(default, editable=editable, edit_text="")
+    def update_text(self, new_content, editable=None, edit_text=None, caret_pos=None):
+        self.content = new_content
+        if editable is not None:
+            self.editable = editable
+        if edit_text is not None:
+            self.edit_text = edit_text
+        if caret_pos is not None:
+            self.caret_pos = caret_pos
+        shown = (self.mask * len(new_content)) if self.mask else new_content
+        left = shown[:self.caret_pos]
+        right = shown[self.caret_pos:]
+        self.set_text([self.prefix, left, self.edit_text, self.caret, right, self.suffix])
+MockInput.__module__ = "renpy.display.behavior"
+renpy_beh_mod.Input = MockInput
+sys.modules["renpy.display.behavior"] = renpy_beh_mod
+renpy_disp_pkg.behavior = renpy_beh_mod
+
+class CustomInput(MockInput):
+    pass
+CustomInput.__module__ = "__main__"
+
+class ScreenVariableInputValue(object):
+    def __init__(self, variable):
+        self.variable = variable
+
+class DictInputValue(object):
+    def __init__(self, target_dict, key):
+        self.dict = target_dict
+        self.key = key
+
+renpy_scr_mod = types.ModuleType("renpy.display.screen")
+renpy_scr_mod.current_screen = None
+sys.modules["renpy.display.screen"] = renpy_scr_mod
+renpy_disp_pkg.screen = renpy_scr_mod
+
+# Populate dict with strings matching typed inputs, IME, console commands, and prompt
+call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True})
+call_rpc("translation.pollCaptured", {"limit": 500})
+call_rpc("translation.setEntries", {
+    "entries": {
+        "Alice": "爱丽丝",
+        "Al": "人工智能前缀",
+        "nihao": "你好",
+        "{u}nihao{/u}": "{u}你好{/u}",
+        "Enter your name:": "请输入你的名字：",
+        "Start": "开始",
+        "St": "街",
+        "store.gold = 999": "商店金币 = 999",
+        "Console Output": "控制台输出",
+        "Live Prompt": "实时提示",
+    },
+    "replace": False,
+    "silent": True,
+})
+
+# Scenario 1: Input.__init__ + update_text across keystrokes, mid-cursor, IME, mask, editable=False
+prev_live_len = len(renpy_agent._TRANS["live_texts"])
+inp_main = MockInput("", editable=True, prefix=">", suffix="<")
+assert getattr(inp_main, "_okm_skip_translate", False) is True
+if tok:
+    assert inp_main.font_kwarg == tok, "Input must still receive CJK font injection"
+    assert inp_main.style.font == tok
+for typed, cpos, et in [
+    ("A", 1, ""),
+    ("Al", 2, ""),
+    ("Ali", 3, ""),
+    ("Alice", 5, ""),
+    ("Alice", 2, ""),        # mid-cursor Al|ice
+    ("Alice", 2, "{u}nihao{/u}"),  # IME composing
+]:
+    inp_main.update_text(typed, editable=True, edit_text=et, caret_pos=cpos)
+    assert inp_main.text[1] == typed[:cpos], inp_main.text
+    assert inp_main.text[2] == et, inp_main.text
+    assert inp_main.text[4] == typed[cpos:], inp_main.text
+inp_masked = MockInput("Alice", mask="x", editable=False)
+assert inp_masked.text[1] == "xxxxx"
+inp_masked.update_text("Alice", editable=False, edit_text="")
+assert inp_masked.text[1] == "xxxxx"
+assert not any(ref() is inp_main or ref() is inp_masked for ref in renpy_agent._TRANS["live_texts"])
+assert len(renpy_agent._TRANS["live_texts"]) == prev_live_len
+polled_inp = call_rpc("translation.pollCaptured", {"limit": 100})
+assert polled_inp["items"] == [], "Input keystrokes/IME must never be captured: %r" % (polled_inp["items"],)
+
+# Scenario 2: Input subclass + pre-existing Input created before hook installation
+sub_inp = CustomInput("Alice", editable=True)
+assert getattr(sub_inp, "_okm_skip_translate", False) is True
+sub_inp.update_text("Alice", editable=True, edit_text="nihao")
+assert sub_inp.text[1] == "Alice" and sub_inp.text[2] == "nihao"
+assert not any(ref() is sub_inp for ref in renpy_agent._TRANS["live_texts"])
+
+pre_inp_str = object.__new__(MockInput)
+pre_inp_str.style = MockStyle()
+pre_inp_str.text = "Alice"
+pre_inp_str.editable = False
+pre_inp_str.edit_text = ""
+pre_inp_str.set_calls = 0
+pre_inp_str.updated = 0
+pre_inp_str.value = None
+
+pre_inp_list = object.__new__(MockInput)
+pre_inp_list.style = MockStyle()
+pre_inp_list.text = ["Alice"]
+pre_inp_list.editable = False
+pre_inp_list.edit_text = ""
+pre_inp_list.set_calls = 0
+pre_inp_list.updated = 0
+pre_inp_list.value = None
+
+# Calling hooked set_text on a pre-existing Input (without _okm_skip_translate yet) skips translation
+pre_inp_str.set_text("Alice")
+assert pre_inp_str.text == "Alice"
+assert getattr(pre_inp_str, "_okm_skip_translate", False) is True
+del pre_inp_str._okm_skip_translate  # test _do_live_refresh guard directly too
+
+class PreInputScreen(object):
+    def __init__(self, children):
+        self.screen = object()
+        self.screen_name = ("input",)
+        self.scope = {"screen_name": "input"}
+        self.children = children
+
+pre_scr = PreInputScreen([pre_inp_str, pre_inp_list])
+class TempSceneLists(object):
+    def __init__(self, disps):
+        self.disps = disps
+        self.layers = {"screens": [MockSLE(d) for d in disps]}
+    def get_all_displayables(self):
+        return []
+class TempCtx(object):
+    def __init__(self, disps):
+        self.scene_lists = TempSceneLists(disps)
+
+orig_ctx_for_inp = renpy_mod.game.context
+orig_get_screen = getattr(renpy_mod, "get_screen", None)
+orig_lcc = getattr(renpy_text_mod, "layout_cache_clear", None)
+lcc_calls = [0]
+renpy_text_mod.layout_cache_clear = lambda: lcc_calls.__setitem__(0, lcc_calls[0] + 1)
+mock_iface_inp = MockInterface()
+mock_iface_inp.force_redraw = False
+orig_core = renpy_disp_pkg.core
+class TempCore(object):
+    interface = mock_iface_inp
+renpy_disp_pkg.core = TempCore()
+
+try:
+    renpy_mod.game.context = lambda: TempCtx([pre_scr])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=True)
+    assert pre_inp_str.text == "Alice"
+    assert pre_inp_list.text == ["Alice"]
+    assert not hasattr(pre_inp_str, "_okm_orig_text")
+    assert not hasattr(pre_inp_list, "_okm_orig_text")
+
+    # Scenario 3: screen input(prompt) translates/captures prompt while sibling Input is untouched
+    prompt_t = renpy_text_mod.Text("Enter your name:")
+    assert prompt_t.text == "请输入你的名字："
+    untr_prompt_t = renpy_text_mod.Text("Type nickname:")
+    sib_inp = MockInput("Alice", editable=False)
+    inp_scr = PreInputScreen([prompt_t, untr_prompt_t, sib_inp])
+    inp_scr.scope = {"screen_name": "input", "prompt": "Enter your name:"}
+    renpy_mod.game.context = lambda: TempCtx([inp_scr])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=True)
+    assert inp_scr.scope["prompt"] == "请输入你的名字："
+    assert sib_inp.text[1] == "Alice"
+    polled_prompt = call_rpc("translation.pollCaptured", {"limit": 100})
+    assert any(it["original"] == "Type nickname:" for it in polled_prompt["items"])
+    assert not any(it["original"] == "Alice" for it in polled_prompt["items"])
+
+    # Scenario 4: ScreenVariableInputValue ("text" and "custom_var") + DictInputValue(scope, "text")
+    sv_scope = {
+        "screen_name": "input_sv",
+        "text": "Start",
+        "custom_var": "Al",
+        "_kwargs": {"text": "Start", "custom_var": "Al"},
+    }
+    sv_inp_text = MockInput("Start", editable=False, value=ScreenVariableInputValue("text"))
+    sv_inp_custom = MockInput("Al", editable=False, value=ScreenVariableInputValue("custom_var"))
+    sv_scr = PreInputScreen([sv_inp_text, sv_inp_custom])
+    sv_scr.screen_name = ("input_sv",)
+    sv_scr.scope = sv_scope
+    # Pre-pollute orig_scope to ensure _update_scope_dict pops bound keys
+    sv_scr._okm_orig_scope = {"text": "Start", "_kwargs": {"text": "Start"}}
+
+    dict_scope = {
+        "screen_name": "input_dict",
+        "text": "Start",
+        "_kwargs": {"text": "Start"},
+    }
+    dict_inp = MockInput("Start", editable=False, value=DictInputValue(dict_scope, "text"))
+    dict_scr = PreInputScreen([dict_inp])
+    dict_scr.screen_name = ("input_dict",)
+    dict_scr.scope = dict_scope
+
+    # Also test ScreenVariableInputValue stored only in scope.values()
+    sv_only_scope = {
+        "screen_name": "input_sv_scope_only",
+        "text": "Start",
+        "iv_ref": ScreenVariableInputValue("text"),
+    }
+    sv_only_scr = PreInputScreen([])
+    sv_only_scr.screen_name = ("input_sv_scope_only",)
+    sv_only_scr.scope = sv_only_scope
+
+    renpy_mod.game.context = lambda: TempCtx([sv_scr, dict_scr, sv_only_scr])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=True)
+    assert sv_scope["text"] == "Start"
+    assert sv_scope["_kwargs"]["text"] == "Start"
+    assert sv_scope["custom_var"] == "Al"
+    assert sv_scope["_kwargs"]["custom_var"] == "Al"
+    assert "text" not in sv_scr._okm_orig_scope
+    assert "text" not in sv_scr._okm_orig_scope["_kwargs"]
+    assert dict_scope["text"] == "Start"
+    assert dict_scope["_kwargs"]["text"] == "Start"
+    assert sv_only_scope["text"] == "Start"
+
+    # Simulate user typing "St" / "" and toggling translation off: must never wipe or roll back
+    sv_scope["text"] = "St"
+    sv_scope["_kwargs"]["text"] = "St"
+    sv_scope["custom_var"] = "Alice"
+    dict_scope["text"] = "St"
+    renpy_agent._TRANS["enabled"] = False
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=True)
+    assert sv_scope["text"] == "St"
+    assert sv_scope["_kwargs"]["text"] == "St"
+    assert sv_scope["custom_var"] == "Alice"
+    assert dict_scope["text"] == "St"
+    renpy_agent._TRANS["enabled"] = True
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=True)
+    assert sv_scope["text"] == "St"
+    assert sv_scope["_kwargs"]["text"] == "St"
+    assert sv_scope["custom_var"] == "Alice"
+    assert dict_scope["text"] == "St"
+
+    # Verify normalized screen names (tuple -> string)
+    assert "input_sv" in renpy_agent._TRANS["refresh_last_screens"]
+    assert "input_dict" in renpy_agent._TRANS["refresh_last_screens"]
+
+    # Scenario 5: screen _console (tuple, string, and style_prefix) excluded from hooks & tree
+    call_rpc("translation.pollCaptured", {"limit": 500})
+    class ConsoleScreenObj(object):
+        def __init__(self, sname, children=None, style_prefix=None):
+            self.screen = object()
+            self.screen_name = sname
+            self.scope = {"screen_name": sname, "what": "Console Output"}
+            if style_prefix is not None:
+                self.scope["style_prefix"] = style_prefix
+            self.children = children or []
+
+    # Text created while current_screen is _console (tuple form)
+    renpy_scr_mod.current_screen = ConsoleScreenObj(("_console",))
+    ct1 = renpy_text_mod.Text("store.gold = 999")
+    assert ct1.text == "store.gold = 999"
+    assert getattr(ct1, "_okm_skip_translate", False) is True
+    ct1.set_text("Console Output")
+    assert ct1.text == "Console Output"
+
+    # Text created while current_screen is _console (string form)
+    renpy_scr_mod.current_screen = ConsoleScreenObj("_console")
+    ct2 = renpy_text_mod.Text("debug_var = 42")
+    assert ct2.text == "debug_var = 42"
+    assert getattr(ct2, "_okm_skip_translate", False) is True
+
+    # Text created with style_prefix="_console"
+    renpy_scr_mod.current_screen = None
+    ct3 = renpy_text_mod.Text("Console Output", style_prefix="_console")
+    assert ct3.text == "Console Output"
+    assert getattr(ct3, "_okm_skip_translate", False) is True
+
+    # Pre-existing _console tree nodes (tuple and string screen_name) not captured or translated
+    pre_ct_tuple = object.__new__(MockText)
+    pre_ct_tuple.style = MockStyle()
+    pre_ct_tuple.text = "store.gold = 999"
+    pre_ct_tuple.set_calls = 0
+    pre_ct_tuple.updated = 0
+    pre_ct_str = object.__new__(MockText)
+    pre_ct_str.style = MockStyle()
+    pre_ct_str.text = "Console Output"
+    pre_ct_str.set_calls = 0
+    pre_ct_str.updated = 0
+    c_scr_tuple = ConsoleScreenObj(("_console",), [pre_ct_tuple])
+    c_scr_str = ConsoleScreenObj("_console", [pre_ct_str])
+    renpy_mod.game.context = lambda: TempCtx([c_scr_tuple, c_scr_str])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=True)
+    assert pre_ct_tuple.text == "store.gold = 999"
+    assert pre_ct_str.text == "Console Output"
+    assert c_scr_tuple.scope["what"] == "Console Output"
+    assert c_scr_str.scope["what"] == "Console Output"
+    assert "_console" not in renpy_agent._TRANS["refresh_last_screens"]
+    assert "('_console',)" not in renpy_agent._TRANS["refresh_last_screens"]
+    polled_console = call_rpc("translation.pollCaptured", {"limit": 100})
+    assert polled_console["items"] == [], "Console entries must never be captured: %r" % (polled_console["items"],)
+
+    # Scenario 6: Defer restart_interaction() while active Input is editable or composing IME, even force_restart=True
+    live_prompt = object.__new__(MockText)
+    live_prompt.style = MockStyle()
+    live_prompt.text = "Live Prompt"
+    live_prompt.set_calls = 0
+    live_prompt.updated = 0
+    active_inp = MockInput("Al", editable=True)
+    act_scr = PreInputScreen([live_prompt, active_inp])
+    act_scr.scope = {"screen_name": "input"}
+    renpy_mod.game.context = lambda: TempCtx([act_scr])
+
+    renpy_mod.restart_count = 0
+    lcc_calls[0] = 0
+    mock_iface_inp.force_redraw = False
+    renpy_render_mod.redrawn[:] = []
+    renpy_agent._TRANS["deferred_restart_for_input"] = False
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=True, allow_capture=False)
+    assert live_prompt.text == "实时提示"
+    assert live_prompt.set_calls >= 1
+    assert live_prompt.updated >= 1
+    assert live_prompt in renpy_render_mod.redrawn
+    assert lcc_calls[0] >= 1
+    assert mock_iface_inp.force_redraw is True
+    assert renpy_mod.restart_count == 0, "restart_interaction() must be deferred while Input.editable=True"
+    assert renpy_agent._TRANS["deferred_restart_for_input"] is True
+
+    # Still deferred when editable=False but edit_text is non-empty (IME composing)
+    active_inp.editable = False
+    active_inp.edit_text = "nihao"
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=True, allow_capture=False)
+    assert renpy_mod.restart_count == 0, "restart_interaction() must be deferred while Input.edit_text is non-empty"
+
+    # Once editable=False and edit_text=="", deferred restart flushes exactly once
+    active_inp.editable = False
+    active_inp.edit_text = ""
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert renpy_mod.restart_count == 1, "deferred restart_interaction() must flush once when Input becomes inactive"
+    assert renpy_agent._TRANS["deferred_restart_for_input"] is False
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert renpy_mod.restart_count == 1, "deferred restart_interaction() must not fire a second time"
+
+    # Also verify translation.setEntries(force_restart=True) defers restart and periodic pump flushes it
+    active_inp.editable = True
+    renpy_mod.restart_count = 0
+    call_rpc("translation.setEntries", {"entries": {"Another Input Prompt": "另一个输入提示"}, "replace": False})
+    assert renpy_mod.restart_count == 0
+    assert renpy_agent._TRANS["deferred_restart_for_input"] is True
+    active_inp.editable = False
+    active_inp.edit_text = ""
+    renpy_agent._TRANS["periodic_ticks"] = 4
+    pump_fn()  # ticks -> 5, triggers periodic refresh & flush
+    assert renpy_mod.restart_count == 1
+    assert renpy_agent._TRANS["deferred_restart_for_input"] is False
+finally:
+    renpy_mod.game.context = orig_ctx_for_inp
+    renpy_scr_mod.current_screen = None
+    renpy_disp_pkg.core = orig_core
+    if orig_lcc is not None:
+        renpy_text_mod.layout_cache_clear = orig_lcc
+    elif hasattr(renpy_text_mod, "layout_cache_clear"):
+        delattr(renpy_text_mod, "layout_cache_clear")
+    if orig_get_screen is not None:
+        renpy_mod.get_screen = orig_get_screen
+    renpy_agent._TRANS["deferred_restart_for_input"] = False
+
 print("renpy_agent.test.py: ALL TESTS PASSED")
