@@ -411,41 +411,56 @@ def _is_safe_renpy_translation(orig, tr):
     return True
 
 
+def _register_interp_output_parts(parts, st):
+    if not parts or len(parts) < 2:
+        return
+    non_ws = sum(len(p.strip()) for p in parts)
+    if non_ws < 3:
+        return
+    anchor = max(parts, key=lambda p: len(p.strip()))
+    anchor_s = anchor.strip()
+    if len(anchor_s) < 2:
+        return
+    if not _HAS_LETTER_OR_CJK_RE.search(anchor_s) and not any(ch.isdigit() for ch in anchor_s):
+        return
+    key = tuple(parts)
+    if key not in st["interp_output_seen"] and len(st["interp_output_res"]) < 4000:
+        st["interp_output_seen"].add(key)
+        rx = re.compile("^" + ".*?".join([re.escape(p) for p in parts]) + "$", re.DOTALL)
+        st["interp_output_res"].append((anchor, rx))
+
+
 def _register_translated_output(tv, state=None):
     st = state if state is not None else _TRANS
     txt = _safe_text(tv)
     if not txt:
         return
-    variants = [txt]
+    exact_variants = [txt]
     if "[[" in txt:
         unesc = _unescape_renpy_double_brackets(txt)
         if unesc and unesc != txt:
-            variants.append(unesc)
-    seen_cand = set()
-    for v_txt in variants:
+            exact_variants.append(unesc)
+    for v_txt in exact_variants:
         st["outputs"].add(v_txt)
-        plain = _RENPY_TAG_ONLY_RE.sub("", v_txt.replace("{{", "\x00LB\x00")).replace("\x00LB\x00", "{{")
-        if plain and plain != v_txt:
-            st["outputs"].add(plain)
-        for cand in (v_txt, plain):
-            if not cand or cand in seen_cand:
+        plain_v = _RENPY_TAG_ONLY_RE.sub("", v_txt.replace("{{", "\x00LB\x00")).replace("\x00LB\x00", "{{")
+        if plain_v and plain_v != v_txt:
+            st["outputs"].add(plain_v)
+    # Split real interpolations ONLY on the pre-unescape text so literal
+    # [[...] spans never become wildcard interpolation regexes.
+    plain = _RENPY_TAG_ONLY_RE.sub("", txt.replace("{{", "\x00LB\x00")).replace("\x00LB\x00", "{{")
+    seen_cand = set()
+    for cand in (txt, plain):
+        if not cand or cand in seen_cand:
+            continue
+        seen_cand.add(cand)
+        if "[" in cand:
+            parts = _split_renpy_interps(cand)
+            if not parts or len(parts) < 2:
                 continue
-            seen_cand.add(cand)
-            if "[" in cand:
-                parts = _split_renpy_interps(cand)
-                if not parts or len(parts) < 2:
-                    continue
-                non_ws = sum(len(p.strip()) for p in parts)
-                if non_ws < 3:
-                    continue
-                anchor = max(parts, key=lambda p: len(p.strip()))
-                if len(anchor.strip()) < 2:
-                    continue
-                key = tuple(parts)
-                if key not in st["interp_output_seen"] and len(st["interp_output_res"]) < 4000:
-                    st["interp_output_seen"].add(key)
-                    rx = re.compile("^" + ".*?".join([re.escape(p) for p in parts]) + "$", re.DOTALL)
-                    st["interp_output_res"].append((anchor, rx))
+            _register_interp_output_parts(parts, st)
+            if any("[[" in p for p in parts):
+                u_parts = [_unescape_renpy_double_brackets(p) for p in parts]
+                _register_interp_output_parts(u_parts, st)
 
 
 def _is_known_translated_output(val):
@@ -2240,7 +2255,15 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                             t_obj._okm_orig_text = orig_t
                         except Exception:
                             pass
-            has_ps_hit = isinstance(orig_t, (_TEXT_TYPE, bytes)) and _safe_text(orig_t) in _TRANS["post_sub_dict"]
+            has_ps_hit = False
+            if isinstance(orig_t, (_TEXT_TYPE, bytes)) and _TRANS["post_sub_dict"]:
+                ot_s = _safe_text(orig_t)
+                if ot_s in _TRANS["post_sub_dict"]:
+                    has_ps_hit = True
+                elif "[" in ot_s:
+                    peeled_ps = _strip_balanced_outer_renpy_tag(ot_s)
+                    if peeled_ps and peeled_ps[1] in _TRANS["post_sub_dict"]:
+                        has_ps_hit = True
             if orig_t is None or (not has_ps_hit and (getattr(t_obj, "_okm_has_interp", False) or _has_renpy_interp(orig_t))):
                 continue
             if _TRANS["enabled"]:
@@ -3592,7 +3615,6 @@ def __okm_renpy_dispatch(method, params_json):
                             if pk and pk != tk:
                                 pv = _unescape_renpy_double_brackets(tv)
                                 st_buf["post_sub_dict"][pk] = pv
-                                _register_translated_output(pv, st_buf)
                         _register_num_template(tk, tv, st_buf["num_tpl"])
                         _register_translated_output(tv, st_buf)
                         added += 1
@@ -3663,7 +3685,6 @@ def __okm_renpy_dispatch(method, params_json):
                             if pk and pk != tk:
                                 pv = _unescape_renpy_double_brackets(tv)
                                 _TRANS["post_sub_dict"][pk] = pv
-                                _register_translated_output(pv)
                         _register_num_template(tk, tv)
                         _register_translated_output(tv)
                         added += 1

@@ -1741,6 +1741,22 @@ try:
     assert "[Bad test]" not in renpy_agent._TRANS["post_sub_dict"]
     assert mari_post_tr in renpy_agent._TRANS["outputs"]
     assert renpy_agent._is_known_translated_output(mari_post_tr) is True
+    assert renpy_agent._is_known_translated_output(tv_post_tr) is True
+    # Literal [[...] must NOT turn into wildcard backflow regexes (regression for real TV: [[HONEYBEE: ...])
+    assert renpy_agent._is_known_translated_output("电视：今晚有暴雨。") is False
+    assert renpy_agent._is_known_translated_output("电视：[DIFFERENT UNTRANSLATED AD]") is False
+    assert renpy_agent._is_known_translated_output("[[Anything else]") is False
+
+    # Interp + escaped [[ registers safe post-sub regex without wildcarding literal [[...]
+    renpy_agent._register_translated_output("[[通知] 欢迎来到班级 [player]")
+    assert renpy_agent._is_known_translated_output("[通知] 欢迎来到班级 Alice") is True
+    assert renpy_agent._is_known_translated_output("[别的东西] 欢迎来到班级 Alice") is False
+    assert renpy_agent._is_known_translated_output("大家 欢迎来到班级 吧") is False
+    # Outer-tagged post-sub widget is still refreshed even with _okm_has_interp=True
+    wrapped_widget = renpy_text_mod.Text("{i}" + mari_post + "{/i}", id="note")
+    wrapped_widget._okm_has_interp = True
+    wrapped_widget._okm_orig_text = "{i}" + mari_post + "{/i}"
+    esc_scr.children.append(wrapped_widget)
 
     # translate_string uses allow_post_sub=False (must NOT translate single-[ post-sub)
     assert renpy_tr_mod.translate_string(mari_post) == mari_post
@@ -1749,6 +1765,7 @@ try:
     # Live refresh must NOT skip orig_t in post_sub_dict even with _okm_has_interp=True
     renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
     assert uncached_what_widget.text == mari_post_tr, uncached_what_widget.text
+    assert wrapped_widget.text == "{i}" + mari_post_tr + "{/i}", wrapped_widget.text
     assert esc_scr.scope["what"] == mari_post_tr, esc_scr.scope["what"]
     assert esc_scr.scope["_kwargs"]["what"] == mari_post_tr, esc_scr.scope["_kwargs"]
     assert esc_scr.scope["_args"][0] == mari_post_tr, esc_scr.scope["_args"]
