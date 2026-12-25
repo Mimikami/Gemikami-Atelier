@@ -267,7 +267,264 @@ pub fn heal_corrupted_renpy_markup_entries(project: &mut TranslationProject) -> 
     (repaired_count, cleared_count)
 }
 
-pub const HEAL_VALIDATOR_VERSION: u32 = 3;
+pub const HEAL_VALIDATOR_VERSION: u32 = 4;
+
+fn is_foreign_name_only_script(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    !crate::ai_client::contains_kana(t)
+        && !crate::ai_client::contains_hangul(t)
+        && !t.chars().any(has_cjk_or_kana_char)
+        && (crate::ai_client::latin_word_count(t) > 0 || crate::ai_client::contains_cyrillic(t))
+}
+
+pub fn is_eligible_auto_roster_name(name: &str) -> bool {
+    let t = name.trim();
+    if t.is_empty() || t.len() > 48 || t.contains('\n') || t.contains('\r') {
+        return false;
+    }
+    if !is_foreign_name_only_script(t) {
+        return false;
+    }
+    if crate::ai_client::is_common_english_ui_word(t)
+        || crate::ai_client::has_translatable_kinship_or_role(t)
+    {
+        return false;
+    }
+    crate::ai_client::looks_like_standalone_person_name(t)
+}
+
+fn glossary_lookup_ci<'a>(
+    glossary: &'a std::collections::HashMap<String, String>,
+    key: &str,
+) -> Option<&'a str> {
+    let target = key.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(v) = glossary.get(target) {
+        let vt = v.trim();
+        if !vt.is_empty() {
+            return Some(vt);
+        }
+    }
+    glossary
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(target))
+        .map(|(_, v)| v.trim())
+        .filter(|vt| !vt.is_empty())
+}
+
+pub fn collect_project_character_roster(
+    project: &TranslationProject,
+    custom_names: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut seen_lower = std::collections::HashSet::new();
+
+    let mut push_name = |raw: &str, force_custom: bool| {
+        let t = raw.trim();
+        if t.is_empty() || t.len() > 48 || t.contains('\n') || t.contains('\r') {
+            return;
+        }
+        let low = t.to_lowercase();
+        if seen_lower.contains(&low) {
+            return;
+        }
+        // Explicit translation override in term_glossary excludes from auto-preservation roster.
+        if let Some(tv) = glossary_lookup_ci(&project.term_glossary, t) {
+            if !tv.eq_ignore_ascii_case(t) {
+                return;
+            }
+        }
+        if !force_custom && !is_eligible_auto_roster_name(t) {
+            return;
+        }
+        seen_lower.insert(low);
+        out.push(t.to_string());
+    };
+
+    // Always include explicit player-entered custom names.
+    let mut sorted_custom: Vec<&String> = custom_names.iter().collect();
+    sorted_custom.sort();
+    for cn in sorted_custom {
+        push_name(cn, true);
+    }
+
+    // Include identity-locked foreign proper names from term_glossary.
+    let mut sorted_gloss: Vec<(&String, &String)> = project.term_glossary.iter().collect();
+    sorted_gloss.sort_by_key(|a| a.0.to_lowercase());
+    for (k, v) in sorted_gloss {
+        let kt = k.trim();
+        let vt = v.trim();
+        if !kt.is_empty()
+            && kt.eq_ignore_ascii_case(vt)
+            && is_foreign_name_only_script(kt)
+            && !crate::ai_client::is_common_english_ui_word(kt)
+        {
+            push_name(kt, true);
+        }
+    }
+
+    // Include persisted auto-discovered character names.
+    for an in &project.auto_character_names {
+        push_name(an, false);
+    }
+
+    // Include speaker-context entries from the project itself.
+    for e in &project.entries {
+        if !crate::ai_client::is_standalone_speaker_context(&e.context) {
+            continue;
+        }
+        let body = crate::ai_client::strip_control_tokens_keep_wrapper_text_for_mode(
+            &e.original,
+            true,
+            crate::ai_client::is_renpy_context(&e.context),
+        );
+        let norm = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        if norm.contains('/') {
+            for part in norm.split('/').map(str::trim) {
+                push_name(part, false);
+            }
+        } else {
+            push_name(&norm, false);
+        }
+    }
+
+    out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    out
+}
+
+pub fn should_hard_preserve_standalone_name(
+    original: &str,
+    context: &str,
+    project: &TranslationProject,
+    custom_names: &std::collections::HashSet<String>,
+    preserve_names: bool,
+) -> bool {
+    if !preserve_names {
+        return false;
+    }
+    let roster = collect_project_character_roster(project, custom_names);
+    should_hard_preserve_standalone_name_with_roster(
+        original,
+        context,
+        &project.term_glossary,
+        custom_names,
+        &roster,
+        preserve_names,
+    )
+}
+
+pub fn should_hard_preserve_standalone_name_with_roster(
+    original: &str,
+    context: &str,
+    term_glossary: &std::collections::HashMap<String, String>,
+    custom_names: &std::collections::HashSet<String>,
+    roster: &[String],
+    preserve_names: bool,
+) -> bool {
+    if !preserve_names {
+        return false;
+    }
+    let orig_trim = original.trim();
+    if orig_trim.is_empty() || orig_trim.contains('\n') || orig_trim.contains('\r') {
+        return false;
+    }
+    let is_renpy = crate::ai_client::is_renpy_context(context);
+    let body_raw = crate::ai_client::strip_control_tokens_keep_wrapper_text_for_mode(
+        original, true, is_renpy,
+    );
+    let body = body_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+
+    // Explicit term_glossary override always takes precedence.
+    if let Some(tv) = glossary_lookup_ci(term_glossary, orig_trim) {
+        return tv.eq_ignore_ascii_case(orig_trim);
+    }
+    if !body.is_empty() && body != orig_trim {
+        if let Some(tv) = glossary_lookup_ci(term_glossary, &body) {
+            return tv.eq_ignore_ascii_case(&body);
+        }
+    }
+
+    // Player-entered custom names are unconditionally hard-preserved.
+    let orig_low = orig_trim.to_lowercase();
+    let body_low = body.to_lowercase();
+    if custom_names
+        .iter()
+        .any(|c| {
+            let cl = c.trim().to_lowercase();
+            !cl.is_empty() && (cl == orig_low || (!body_low.is_empty() && cl == body_low))
+        })
+    {
+        return true;
+    }
+
+    if body.is_empty() || !is_foreign_name_only_script(&body) {
+        return false;
+    }
+    if crate::ai_client::is_common_english_ui_word(&body)
+        || crate::ai_client::has_translatable_kinship_or_role(&body)
+    {
+        return false;
+    }
+    // Check paired or standalone match against auto-discovered project roster across ALL contexts.
+    if crate::ai_client::is_standalone_roster_match(original, context, roster) {
+        return true;
+    }
+    // Speaker-context confirmed proper-name speakers (e.g. single/two/three-word or paired foreign names).
+    if crate::ai_client::is_standalone_speaker_context(context)
+        && crate::ai_client::looks_like_standalone_person_name_in_context(original, context)
+    {
+        return true;
+    }
+    false
+}
+
+pub fn heal_preserved_character_name_entries(
+    project: &mut TranslationProject,
+    custom_names: &std::collections::HashSet<String>,
+    preserve_names: bool,
+) -> usize {
+    if !preserve_names {
+        return 0;
+    }
+    let roster = collect_project_character_roster(project, custom_names);
+    let glossary = project.term_glossary.clone();
+    let mut healed = 0usize;
+    let now = now_unix_secs();
+
+    for e in &mut project.entries {
+        if e.locked
+            || e.status != TranslationStatus::Machine
+            || e.translated.trim().is_empty()
+            || e.translated.trim() == e.original.trim()
+            || e.original.contains('\n')
+        {
+            continue;
+        }
+        if should_hard_preserve_standalone_name_with_roster(
+            &e.original,
+            &e.context,
+            &glossary,
+            custom_names,
+            &roster,
+            true,
+        ) {
+            e.translated = e.original.clone();
+            e.warning = None;
+            e.updated_at = now;
+            healed += 1;
+        }
+    }
+
+    if healed > 0 {
+        project.updated_at = now;
+    }
+    healed
+}
 
 /// Self-heals existing unlocked machine-translated entries whose critical parameterized
 /// control codes (e.g. `\n[1]`, `\N[1]`, `\P[1]`, `\V[1]`, `\n<...>`, `\FF[...]`, `%1`, `%s`)

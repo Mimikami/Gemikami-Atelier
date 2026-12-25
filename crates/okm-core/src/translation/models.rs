@@ -44,6 +44,8 @@ pub struct TranslationProject {
     #[serde(default)]
     pub term_glossary: HashMap<String, String>,
     #[serde(default)]
+    pub auto_character_names: Vec<String>,
+    #[serde(default)]
     pub updated_at: u64,
 }
 
@@ -131,6 +133,7 @@ impl TranslationProject {
             target_lang: String::new(),
             entries: Vec::new(),
             term_glossary: HashMap::new(),
+            auto_character_names: Vec::new(),
             updated_at: now_unix_secs(),
         }
     }

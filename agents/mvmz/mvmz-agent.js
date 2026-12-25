@@ -3615,7 +3615,9 @@
             }
           } else if (code === 405) {
             if (typeof p[0] === "string") pushExt(p[0], ctx);
-          } else if (code === 320 || code === 324 || code === 325) {
+          } else if (code === 320) {
+            if (typeof p[1] === "string") pushExt(p[1], ctx + " change_actor_name");
+          } else if (code === 324 || code === 325) {
             if (typeof p[1] === "string") pushExt(p[1], ctx);
           } else if (code === 356 && typeof p[0] === "string") {
             var mvCmd = p[0].replace(/^\s+|\s+$/g, "");

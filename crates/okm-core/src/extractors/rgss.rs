@@ -555,7 +555,12 @@ impl<'a> MarshalParser<'a> {
                                 let p_save = self.pos;
                                 if let Some(s) = self.read_marshal_string_for_cmd() {
                                     if Self::is_rgss_display_string(&s) {
-                                        push_extracted(out, seen, &s, self.ctx);
+                                        let out_ctx = if code == 320 {
+                                            format!("{} change_actor_name", self.ctx)
+                                        } else {
+                                            self.ctx.to_string()
+                                        };
+                                        push_extracted(out, seen, &s, &out_ctx);
                                     }
                                 } else {
                                     self.pos = p_save;

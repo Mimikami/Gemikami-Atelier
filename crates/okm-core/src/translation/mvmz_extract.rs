@@ -642,7 +642,12 @@ fn extract_mvmz_event_commands(
                     .and_then(|p| p.get(text_idx))
                     .and_then(|v| v.as_str())
                 {
-                    push_extracted(out, seen, s, ctx);
+                    let out_ctx = if code == 320 {
+                        format!("{ctx} change_actor_name")
+                    } else {
+                        ctx.to_string()
+                    };
+                    push_extracted(out, seen, s, &out_ctx);
                 }
             }
             356 => {

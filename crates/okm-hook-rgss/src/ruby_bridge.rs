@@ -2923,7 +2923,9 @@ module OkmRgss
               pr[0].each {{ |ch| add_ext.call(ch, ctx + ' choice') }}
             elsif code == 405
               add_ext.call(pr[0], ctx)
-            elsif code == 320 || code == 324 || code == 325
+            elsif code == 320
+              add_ext.call(pr[1], ctx + ' change_actor_name') if pr[1].is_a?(String)
+            elsif code == 324 || code == 325
               add_ext.call(pr[1], ctx) if pr[1].is_a?(String)
             elsif (code == 355 || code == 655) && pr[0].is_a?(String)
               extract_rb_lits.call(pr[0], ctx + ' script')

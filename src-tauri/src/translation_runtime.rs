@@ -1,8 +1,8 @@
 use okm_core::ai_client::{
     check_control_token_mismatch, check_critical_control_code_corruption,
-    check_renpy_markup_safety, fetch_provider_models, is_renpy_context, test_provider_connection,
-    translate_batch, translate_batch_with_context, BatchTranslateItem, BatchTranslateOutput,
-    PreviousContextLine, ProviderTestResult,
+    check_preserved_name_violation, check_renpy_markup_safety, fetch_provider_models,
+    is_renpy_context, test_provider_connection, translate_batch_with_roster, BatchTranslateItem,
+    BatchTranslateOutput, PreviousContextLine, ProviderTestResult,
 };
 use okm_core::ai_providers::{
     default_ai_providers_path, AiProviderConfig, AiProviderSettingsPublic, AiProviderStore,
@@ -11,12 +11,15 @@ use okm_core::ai_providers::{
 use okm_core::glossary::GlossaryStore;
 use okm_core::session::SessionManager;
 use okm_core::translation::{
-    heal_corrupted_control_code_entries, is_already_target_chinese, is_translatable_text,
-    load_or_create_project, load_or_create_project_in, merge_extracted_items, now_unix_secs,
-    project_has_japanese_source, project_path_in, project_targets_chinese_with_default,
-    prune_polluted_single_char_entries, save_project_atomic, save_project_atomic_in,
-    to_dictionary_map, TranslationBackflowMatcher, TranslationEntry, TranslationProject,
-    TranslationStatus, HEAL_VALIDATOR_VERSION,
+    collect_project_character_roster, heal_corrupted_control_code_entries,
+    heal_preserved_character_name_entries, is_already_target_chinese,
+    is_eligible_auto_roster_name, is_translatable_text, load_or_create_project,
+    load_or_create_project_in, merge_extracted_items, now_unix_secs, project_has_japanese_source,
+    project_path_in, project_targets_chinese_with_default, prune_polluted_single_char_entries,
+    save_project_atomic, save_project_atomic_in, should_hard_preserve_standalone_name,
+    should_hard_preserve_standalone_name_with_roster, to_dictionary_map,
+    TranslationBackflowMatcher, TranslationEntry, TranslationProject, TranslationStatus,
+    HEAL_VALIDATOR_VERSION,
 };
 use okm_protocol::LookaheadPreset;
 use serde::{Deserialize, Serialize};
@@ -167,6 +170,7 @@ pub struct HealedFingerprint {
     pub updated_at: u64,
     pub project_gen: u64,
     pub validator_version: u32,
+    pub preserve_character_names: bool,
 }
 
 fn file_mtime_and_len(path: &std::path::Path) -> (u128, u64) {
@@ -198,6 +202,7 @@ pub struct TranslationRuntime {
     project_generations: Arc<Mutex<HashMap<String, u64>>>,
     entry_revisions: Arc<Mutex<HashMap<(String, String), u64>>>,
     deleted_originals: Arc<Mutex<HashMap<String, HashSet<String>>>>,
+    session_custom_names: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     healed_cache: Arc<Mutex<HashMap<String, HealedFingerprint>>>,
 }
 
@@ -242,8 +247,49 @@ impl TranslationRuntime {
             project_generations: Arc::new(Mutex::new(HashMap::new())),
             entry_revisions: Arc::new(Mutex::new(HashMap::new())),
             deleted_originals: Arc::new(Mutex::new(HashMap::new())),
+            session_custom_names: Arc::new(Mutex::new(HashMap::new())),
             healed_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn get_preserve_character_names(&self) -> bool {
+        self.ai_store
+            .lock()
+            .ok()
+            .map(|s| s.preserve_character_names)
+            .unwrap_or(true)
+    }
+
+    pub fn snapshot_custom_names(&self, project_id: &str) -> HashSet<String> {
+        self.session_custom_names
+            .lock()
+            .ok()
+            .and_then(|g| g.get(project_id).cloned())
+            .unwrap_or_default()
+    }
+
+    pub fn record_custom_names(
+        &self,
+        project_id: &str,
+        names: impl IntoIterator<Item = String>,
+    ) -> usize {
+        let Ok(mut guard) = self.session_custom_names.lock() else {
+            return 0;
+        };
+        let set = guard.entry(project_id.to_string()).or_default();
+        let mut added = 0usize;
+        for raw in names {
+            let t = raw.trim();
+            if t.len() >= 2
+                && t.len() <= 40
+                && !t.contains('\n')
+                && !t.contains('\r')
+                && set.insert(t.to_string())
+            {
+                added += 1;
+            }
+        }
+        added
     }
 
     pub fn get_ai_corruption(&self) -> Option<ConfigCorruptionIssue> {
@@ -365,6 +411,8 @@ impl TranslationRuntime {
     ) -> Result<usize, String> {
         let proj_path = project_path_in(base_dir, project_id);
         let project_gen = self.current_project_generation(project_id);
+        let preserve_names = self.get_preserve_character_names();
+        let custom_names = self.snapshot_custom_names(project_id);
         let (file_mtime_nanos, file_len) = file_mtime_and_len(&proj_path);
         let fp = HealedFingerprint {
             file_mtime_nanos,
@@ -372,6 +420,7 @@ impl TranslationRuntime {
             updated_at: proj.updated_at,
             project_gen,
             validator_version: HEAL_VALIDATOR_VERSION,
+            preserve_character_names: preserve_names,
         };
         if self
             .healed_cache
@@ -383,7 +432,10 @@ impl TranslationRuntime {
             return Ok(0);
         }
 
-        let healed = heal_corrupted_control_code_entries(proj);
+        let mut healed = heal_corrupted_control_code_entries(proj);
+        if preserve_names {
+            healed += heal_preserved_character_name_entries(proj, &custom_names, true);
+        }
         if healed == 0 {
             if let Ok(mut hc) = self.healed_cache.lock() {
                 hc.insert(project_id.to_string(), fp);
@@ -400,6 +452,7 @@ impl TranslationRuntime {
                     updated_at: proj.updated_at,
                     project_gen,
                     validator_version: HEAL_VALIDATOR_VERSION,
+                    preserve_character_names: preserve_names,
                 };
                 if let Ok(mut hc) = self.healed_cache.lock() {
                     hc.insert(project_id.to_string(), saved_fp);
@@ -408,7 +461,7 @@ impl TranslationRuntime {
                     "info",
                     log_tag,
                     &format!(
-                        "Self-healed {healed} corrupted control-code entries {context_label} for project={project_id}"
+                        "Self-healed {healed} corrupted/name entries {context_label} for project={project_id}"
                     ),
                 );
                 Ok(healed)
@@ -566,12 +619,21 @@ impl TranslationRuntime {
             let _io = self.project_io_lock.lock().await;
             let mut proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
             let pruned = prune_polluted_single_char_entries(&mut proj);
-            if pruned > 0 {
+            let preserve_names = self.get_preserve_character_names();
+            let custom_names = self.snapshot_custom_names(project_id);
+            let healed_names = if preserve_names {
+                heal_preserved_character_name_entries(&mut proj, &custom_names, true)
+            } else {
+                0
+            };
+            if pruned > 0 || healed_names > 0 {
                 if let Err(e) = save_project_atomic(&proj) {
                     okm_core::logging::append_default_log(
                         "error",
                         "ai-trans",
-                        &format!("Failed to save {pruned} pruned entries for project={project_id}: {e}"),
+                        &format!(
+                            "Failed to save {pruned} pruned / {healed_names} healed entries for project={project_id}: {e}"
+                        ),
                     );
                     return Err(format!("保存词典清理结果失败: {e}"));
                 }
@@ -579,7 +641,9 @@ impl TranslationRuntime {
                 okm_core::logging::append_default_log(
                     "info",
                     "ai-trans",
-                    &format!("Pruned {pruned} polluted single-char entries from project={project_id}"),
+                    &format!(
+                        "Pruned {pruned} polluted single-char and healed {healed_names} preserved-name entries from project={project_id}"
+                    ),
                 );
             }
             merged.extend(to_dictionary_map(&proj));
@@ -963,7 +1027,19 @@ impl TranslationRuntime {
             ai_cfg.preserve_character_names,
         );
 
-        let (start_gen, ctx, terms, proj_src, proj_tgt, existed_before, expected_rev, entry_guard) = {
+        let (
+            start_gen,
+            ctx,
+            terms,
+            roster,
+            custom_names,
+            proj_src,
+            proj_tgt,
+            existed_before,
+            expected_rev,
+            entry_guard,
+            short_circuit_tr,
+        ) = {
             let _io = self.project_io_lock.lock().await;
             let start_gen = self.current_project_generation(project_id);
             let proj = load_or_create_project(project_id, title).map_err(|e| e.to_string())?;
@@ -988,43 +1064,74 @@ impl TranslationRuntime {
                 (false, None, String::new())
             };
             let (eff_src, eff_tgt) = resolve_project_langs(&proj, &src_lang, &tgt_lang);
+            let custom_names = self.snapshot_custom_names(project_id);
+            let roster = collect_project_character_roster(&proj, &custom_names);
+            let gloss_hit = proj
+                .term_glossary
+                .iter()
+                .find(|(k, v)| k.trim().eq_ignore_ascii_case(original.trim()) && !v.trim().is_empty())
+                .map(|(_, v)| v.trim().to_string());
+            let short_circuit_tr = if let Some(gt) = gloss_hit {
+                Some(gt)
+            } else if should_hard_preserve_standalone_name_with_roster(
+                original,
+                &ctx,
+                &proj.term_glossary,
+                &custom_names,
+                &roster,
+                preserve_names,
+            ) {
+                Some(original.to_string())
+            } else {
+                None
+            };
             (
                 start_gen,
                 ctx,
                 proj.term_glossary.clone(),
+                roster,
+                custom_names,
                 eff_src,
                 eff_tgt,
                 existed_before,
                 expected_rev,
                 entry_guard,
+                short_circuit_tr,
             )
         };
+        let _ = custom_names;
 
-        let items = vec![BatchTranslateItem {
-            index: 0,
-            original: original.to_string(),
-            context: ctx,
-        }];
-        let res = translate_batch(
-            &provider,
-            &key,
-            &sys_prompt,
-            &proj_src,
-            &proj_tgt,
-            &items,
-            &terms,
-            preserve_names,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let translated = if let Some(direct) = short_circuit_tr {
+            direct
+        } else {
+            let items = vec![BatchTranslateItem {
+                index: 0,
+                original: original.to_string(),
+                context: ctx,
+            }];
+            let res = translate_batch_with_roster(
+                &provider,
+                &key,
+                &sys_prompt,
+                &proj_src,
+                &proj_tgt,
+                &items,
+                &terms,
+                &[],
+                "",
+                preserve_names,
+                &roster,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
 
-        let translated = res
-            .translations
-            .get(&0)
-            .cloned()
-            .ok_or_else(|| {
-                "AI 未返回合格译文（可能损坏了关键控制符或未通过质量校验）".to_string()
-            })?;
+            res.translations
+                .get(&0)
+                .cloned()
+                .ok_or_else(|| {
+                    "AI 未返回合格译文（可能损坏了关键控制符或未通过质量校验）".to_string()
+                })?
+        };
         let warning = check_control_token_mismatch(original, &translated);
         let now = now_unix_secs();
 
@@ -1137,7 +1244,17 @@ impl TranslationRuntime {
             ai_cfg.preserve_character_names,
         );
 
-        let (start_gen, items_to_translate, entry_guards, terms, src_lang, tgt_lang) = {
+        let (
+            start_gen,
+            items_to_translate,
+            entry_guards,
+            terms,
+            roster,
+            src_lang,
+            tgt_lang,
+            short_circuited_delta,
+            short_circuited_count,
+        ) = {
             let _io = self.project_io_lock.lock().await;
             let start_gen = self.current_project_generation(&project_id);
             let mut proj = match load_or_create_project(&project_id, &title) {
@@ -1153,10 +1270,16 @@ impl TranslationRuntime {
                 self.release_batch_job_if_matches(&project_id, job_id).await;
                 return Err(e);
             }
+            let custom_names = self.snapshot_custom_names(&project_id);
+            let roster = collect_project_character_roster(&proj, &custom_names);
+            let glossary_snapshot = proj.term_glossary.clone();
+            let now = now_unix_secs();
             let selected_set: HashSet<String> = selected_originals.into_iter().collect();
             let mut items = Vec::new();
             let mut guards: HashMap<usize, EntryWriteGuard> = HashMap::new();
-            for (idx, entry) in proj.entries.iter().enumerate() {
+            let mut direct_delta = Map::new();
+            let mut direct_count = 0usize;
+            for (idx, entry) in proj.entries.iter_mut().enumerate() {
                 let take = match scope {
                     BatchScope::UntranslatedOnly => {
                         !entry.locked && entry.translated.trim().is_empty()
@@ -1164,40 +1287,119 @@ impl TranslationRuntime {
                     BatchScope::AllUnlocked => !entry.locked,
                     BatchScope::Selected => !entry.locked && selected_set.contains(&entry.original),
                 };
-                if take {
-                    items.push(BatchTranslateItem {
-                        index: idx,
-                        original: entry.original.clone(),
-                        context: entry.context.clone(),
-                    });
-                    guards.insert(
-                        idx,
-                        EntryWriteGuard {
-                            expected_translated: entry.translated.clone(),
-                            expected_status: entry.status,
-                            expected_context: entry.context.clone(),
-                            expected_revision: self.current_entry_revision(&project_id, &entry.original),
-                            require_empty: scope == BatchScope::UntranslatedOnly,
-                        },
-                    );
+                if !take {
+                    continue;
                 }
+                let gloss_hit = glossary_snapshot
+                    .iter()
+                    .find(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case(entry.original.trim()) && !v.trim().is_empty()
+                    })
+                    .map(|(_, v)| v.trim().to_string());
+                let direct_tr = if let Some(gt) = gloss_hit {
+                    Some(gt)
+                } else if should_hard_preserve_standalone_name_with_roster(
+                    &entry.original,
+                    &entry.context,
+                    &glossary_snapshot,
+                    &custom_names,
+                    &roster,
+                    preserve_names,
+                ) {
+                    Some(entry.original.clone())
+                } else {
+                    None
+                };
+                if let Some(tr) = direct_tr {
+                    entry.translated = tr.clone();
+                    entry.status = TranslationStatus::Machine;
+                    entry.warning = None;
+                    entry.updated_at = now;
+                    direct_delta.insert(entry.original.clone(), Value::String(tr));
+                    direct_count += 1;
+                    continue;
+                }
+                items.push(BatchTranslateItem {
+                    index: idx,
+                    original: entry.original.clone(),
+                    context: entry.context.clone(),
+                });
+                guards.insert(
+                    idx,
+                    EntryWriteGuard {
+                        expected_translated: entry.translated.clone(),
+                        expected_status: entry.status,
+                        expected_context: entry.context.clone(),
+                        expected_revision: self.current_entry_revision(&project_id, &entry.original),
+                        require_empty: scope == BatchScope::UntranslatedOnly,
+                    },
+                );
+            }
+            if direct_count > 0 {
+                proj.updated_at = now;
+                if let Err(e) = save_project_atomic(&proj) {
+                    self.release_batch_job_if_matches(&project_id, job_id).await;
+                    return Err(format!("保存直通词条失败: {e}"));
+                }
+                self.bump_entry_revisions(&project_id, direct_delta.keys().map(String::as_str));
+                self.emit_project_updated(
+                    &app_handle,
+                    &project_id,
+                    0,
+                    direct_count,
+                    proj.entries.len(),
+                );
             }
             let (eff_src, eff_tgt) = resolve_project_langs(&proj, &default_src, &default_tgt);
-            (start_gen, items, guards, proj.term_glossary.clone(), eff_src, eff_tgt)
+            (
+                start_gen,
+                items,
+                guards,
+                glossary_snapshot,
+                roster,
+                eff_src,
+                eff_tgt,
+                direct_delta,
+                direct_count,
+            )
         };
 
-        let total = items_to_translate.len();
+        if !short_circuited_delta.is_empty() {
+            let bound_sids: Vec<String> = {
+                let rs = self.realtime_sessions.lock().await;
+                rs.iter()
+                    .filter(|(_, h)| {
+                        h.status.project_id == project_id
+                            && h.status.mode != RealtimeMode::Off
+                            && !h.status.needs_resync
+                    })
+                    .map(|(sid, _)| sid.clone())
+                    .collect()
+            };
+            for sid in bound_sids {
+                let _ = sessions
+                    .call(
+                        &sid,
+                        "translation.setEntries",
+                        json!({ "entries": Value::Object(short_circuited_delta.clone()), "replace": false }),
+                        Duration::from_secs(5),
+                    )
+                    .await;
+            }
+        }
+
+        let total = items_to_translate.len() + short_circuited_count;
         let initial_status = BatchJobStatus {
             project_id: project_id.clone(),
-            running: total > 0,
+            running: !items_to_translate.is_empty(),
             total,
-            completed: 0,
+            completed: short_circuited_count,
             failed: 0,
             skipped: 0,
             last_error: None,
         };
 
-        if total == 0 {
+        if items_to_translate.is_empty() {
             self.release_batch_job_if_matches(&project_id, job_id).await;
             let _ = app_handle.emit("okm:translation-progress", initial_status.clone());
             return Ok(initial_status);
@@ -1242,10 +1444,11 @@ impl TranslationRuntime {
                     let s_lang = src_lang.clone();
                     let t_lang = tgt_lang.clone();
                     let terms_cl = terms.clone();
+                    let roster_cl = roster.clone();
 
                     join_set.spawn(async move {
                         let chunk_len = chunk_vec.len();
-                        let res = translate_batch(
+                        let res = translate_batch_with_roster(
                             &p_cfg,
                             &p_key,
                             &s_prompt,
@@ -1253,7 +1456,10 @@ impl TranslationRuntime {
                             &t_lang,
                             &chunk_vec,
                             &terms_cl,
+                            &[],
+                            "",
                             preserve_names,
+                            &roster_cl,
                         )
                         .await;
                         (chunk_vec, chunk_len, res)
@@ -2306,7 +2512,7 @@ impl TranslationRuntime {
         tokio::spawn(async move {
             let mut queues = RealtimeTranslationQueues::default();
             let mut recent_dialogue_ctx: VecDeque<PreviousContextLine> = VecDeque::with_capacity(3);
-            let mut last_agent_recent: Vec<(String, String)> = Vec::new();
+            let mut last_agent_recent: Vec<(String, String, String)> = Vec::new();
             let mut active_bg_batches = 0usize;
             let mut join_set: tokio::task::JoinSet<(
                 RealtimeBatchKind,
@@ -2316,6 +2522,9 @@ impl TranslationRuntime {
                 HashMap<String, u64>,
                 std::time::Instant,
                 Result<okm_core::ai_client::BatchTranslateOutput, okm_core::CoreError>,
+                HashMap<String, String>,
+                Vec<String>,
+                bool,
             )> = tokio::task::JoinSet::new();
             let mut last_flush = tokio::time::Instant::now();
             let mut last_poll = tokio::time::Instant::now()
@@ -2428,7 +2637,7 @@ impl TranslationRuntime {
                         ) else {
                             break;
                         };
-                        let (batch_items_queued, batch_expected_revs, rt_gen, terms, src_l, tgt_l) = {
+                        let (batch_items_queued, batch_expected_revs, rt_gen, terms, roster, src_l, tgt_l) = {
                             let _io = runtime.project_io_lock.lock().await;
                             let cur_gen = runtime.current_project_generation(&project_id);
                             let deleted_set = runtime.snapshot_deleted_originals(&project_id);
@@ -2444,17 +2653,21 @@ impl TranslationRuntime {
                                     expected_revs,
                                     cur_gen,
                                     HashMap::new(),
+                                    Vec::new(),
                                     def_src.clone(),
                                     def_tgt.clone(),
                                 )
                             } else if let Ok(proj) = load_or_create_project(&project_id, &title) {
                                 let (eff_src, eff_tgt) =
                                     resolve_project_langs(&proj, &def_src, &def_tgt);
+                                let custom_names = runtime.snapshot_custom_names(&project_id);
+                                let roster = collect_project_character_roster(&proj, &custom_names);
                                 (
                                     valid_items,
                                     expected_revs,
                                     cur_gen,
                                     proj.term_glossary,
+                                    roster,
                                     eff_src,
                                     eff_tgt,
                                 )
@@ -2464,6 +2677,7 @@ impl TranslationRuntime {
                                     expected_revs,
                                     cur_gen,
                                     HashMap::new(),
+                                    Vec::new(),
                                     def_src.clone(),
                                     def_tgt.clone(),
                                 )
@@ -2495,7 +2709,7 @@ impl TranslationRuntime {
                         join_set.spawn(async move {
                             let started = std::time::Instant::now();
                             let expected_tgt = tgt_l.clone();
-                            let res = translate_batch_with_context(
+                            let res = translate_batch_with_roster(
                                 &p_cfg,
                                 &p_key,
                                 &sys_prompt,
@@ -2506,6 +2720,7 @@ impl TranslationRuntime {
                                 &prev_ctx,
                                 &prompt_preset,
                                 preserve_names,
+                                &roster,
                             )
                             .await;
                             (
@@ -2516,6 +2731,9 @@ impl TranslationRuntime {
                                 batch_expected_revs,
                                 started,
                                 res,
+                                terms,
+                                roster,
+                                preserve_names,
                             )
                         });
                     }
@@ -2527,7 +2745,7 @@ impl TranslationRuntime {
                         let mut ai_done_now = 0usize;
                         let mut ai_err_now: Option<String> = None;
                         let mut newly_ai_paused = false;
-                        if let Ok((batch_kind, batch_items_queued, rt_gen, expected_tgt, batch_expected_revs, started, res)) = joined {
+                        if let Ok((batch_kind, batch_items_queued, rt_gen, expected_tgt, batch_expected_revs, started, res, batch_terms, batch_roster, batch_preserve_names)) = joined {
                             if batch_kind.is_background() {
                                 active_bg_batches = active_bg_batches.saturating_sub(1);
                             }
@@ -2600,7 +2818,17 @@ impl TranslationRuntime {
                                                                 if is_realtime_recent_context_eligible(
                                                                     &item.original,
                                                                     &item.context,
-                                                                ) {
+                                                                ) && check_preserved_name_violation(
+                                                                    &item.original,
+                                                                    tr,
+                                                                    &expected_tgt,
+                                                                    &item.context,
+                                                                    batch_preserve_names,
+                                                                    &batch_roster,
+                                                                    Some(&batch_terms),
+                                                                )
+                                                                .is_empty()
+                                                                {
                                                                     push_recent_dialogue_context(
                                                                         &mut recent_dialogue_ctx,
                                                                         &item.original,
@@ -2845,7 +3073,29 @@ impl TranslationRuntime {
                             }
                         }
 
-                        let agent_recent: Vec<(String, String)> = val["recentContext"]
+                        let incoming_custom_names: Vec<String> = val["customNames"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let incoming_cast_names: Vec<String> = val["castNames"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if !incoming_custom_names.is_empty() {
+                            runtime.record_custom_names(&project_id, incoming_custom_names.clone());
+                        }
+
+                        let agent_recent: Vec<(String, String, String)> = val["recentContext"]
                             .as_array()
                             .map(|arr| {
                                 arr.iter()
@@ -2853,6 +3103,7 @@ impl TranslationRuntime {
                                         Some((
                                             it["original"].as_str()?.to_string(),
                                             it["translated"].as_str()?.to_string(),
+                                            it["context"].as_str().unwrap_or("renpy.say").to_string(),
                                         ))
                                     })
                                     .collect()
@@ -2863,8 +3114,34 @@ impl TranslationRuntime {
                             last_agent_recent.clear();
                         }
                         if agent_recent != last_agent_recent {
-                            for (orig, tr) in &agent_recent {
-                                push_recent_dialogue_context(&mut recent_dialogue_ctx, orig, tr);
+                            let preserve_now = runtime.get_preserve_character_names();
+                            let custom_now = runtime.snapshot_custom_names(&project_id);
+                            let (recent_tgt, recent_roster, recent_terms) = {
+                                let _io = runtime.project_io_lock.lock().await;
+                                if let Ok(proj) = load_or_create_project(&project_id, &title) {
+                                    let (def_src, def_tgt) = runtime.get_default_langs();
+                                    let (_, eff_tgt) = resolve_project_langs(&proj, &def_src, &def_tgt);
+                                    let r = collect_project_character_roster(&proj, &custom_now);
+                                    (eff_tgt, r, proj.term_glossary)
+                                } else {
+                                    ("zh-CN".to_string(), Vec::new(), HashMap::new())
+                                }
+                            };
+                            for (orig, tr, ctx) in &agent_recent {
+                                if is_realtime_recent_context_eligible(orig, ctx)
+                                    && check_preserved_name_violation(
+                                        orig,
+                                        tr,
+                                        &recent_tgt,
+                                        ctx,
+                                        preserve_now,
+                                        &recent_roster,
+                                        Some(&recent_terms),
+                                    )
+                                    .is_empty()
+                                {
+                                    push_recent_dialogue_context(&mut recent_dialogue_ctx, orig, tr);
+                                }
                             }
                             last_agent_recent = agent_recent;
                         }
@@ -2873,7 +3150,9 @@ impl TranslationRuntime {
                             || lookahead_replace
                             || !lookahead_items.is_empty()
                             || preload_reset
-                            || !preload_items.is_empty();
+                            || !preload_items.is_empty()
+                            || !incoming_custom_names.is_empty()
+                            || !incoming_cast_names.is_empty();
 
                         let mut capture_save_err: Option<String> = None;
                         if has_work {
@@ -2903,6 +3182,41 @@ impl TranslationRuntime {
                                             &proj,
                                             &default_tgt_lang,
                                         );
+                                        let mut roster_changed = false;
+                                        for cn in &incoming_custom_names {
+                                            if !proj
+                                                .auto_character_names
+                                                .iter()
+                                                .any(|x| x.eq_ignore_ascii_case(cn))
+                                            {
+                                                proj.auto_character_names.push(cn.clone());
+                                                roster_changed = true;
+                                            }
+                                        }
+                                        for cn in &incoming_cast_names {
+                                            if is_eligible_auto_roster_name(cn)
+                                                && !proj
+                                                    .auto_character_names
+                                                    .iter()
+                                                    .any(|x| x.eq_ignore_ascii_case(cn))
+                                            {
+                                                proj.auto_character_names.push(cn.clone());
+                                                roster_changed = true;
+                                            }
+                                        }
+                                        let capture_preserve_names = runtime.get_preserve_character_names();
+                                        let capture_custom_names = runtime.snapshot_custom_names(&project_id);
+                                        let capture_roster =
+                                            collect_project_character_roster(&proj, &capture_custom_names);
+                                        queues.preserve_names = capture_preserve_names;
+                                        queues.custom_names = capture_custom_names;
+                                        queues.roster = capture_roster;
+                                        queues.pending_hard_preserve_writes.clear();
+                                        if roster_changed {
+                                            proj.updated_at = now_unix_secs();
+                                            let _ = save_project_atomic(&proj);
+                                            runtime.invalidate_healed_cache(&project_id);
+                                        }
                                         let mut capture_saved = true;
                                         if !newly_captured.is_empty() {
                                             newly_captured.retain(|(orig, _ctx)| {
@@ -3005,6 +3319,61 @@ impl TranslationRuntime {
                                             );
                                             for (k, v) in pre_hits {
                                                 instant_hits.entry(k).or_insert(v);
+                                            }
+                                        }
+                                        if !queues.pending_hard_preserve_writes.is_empty() {
+                                            let writes = std::mem::take(
+                                                &mut queues.pending_hard_preserve_writes,
+                                            );
+                                            let now_hp = now_unix_secs();
+                                            let mut hp_added = 0usize;
+                                            let mut hp_updated = 0usize;
+                                            let mut hp_keys: Vec<String> = Vec::new();
+                                            for (hp_orig, hp_ctx) in writes {
+                                                if let Some(entry) = proj
+                                                    .entries
+                                                    .iter_mut()
+                                                    .find(|e| e.original == hp_orig)
+                                                {
+                                                    if !entry.locked
+                                                        && entry.translated.trim().is_empty()
+                                                    {
+                                                        entry.translated = hp_orig.clone();
+                                                        entry.status = TranslationStatus::Machine;
+                                                        entry.warning = None;
+                                                        entry.updated_at = now_hp;
+                                                        hp_updated += 1;
+                                                        hp_keys.push(hp_orig);
+                                                    }
+                                                } else {
+                                                    proj.entries.push(TranslationEntry {
+                                                        original: hp_orig.clone(),
+                                                        translated: hp_orig.clone(),
+                                                        context: hp_ctx,
+                                                        status: TranslationStatus::Machine,
+                                                        locked: false,
+                                                        warning: None,
+                                                        updated_at: now_hp,
+                                                    });
+                                                    hp_added += 1;
+                                                    hp_keys.push(hp_orig);
+                                                }
+                                            }
+                                            if hp_added + hp_updated > 0 {
+                                                proj.updated_at = now_hp;
+                                                if save_project_atomic(&proj).is_ok() {
+                                                    runtime.bump_entry_revisions(
+                                                        &project_id,
+                                                        hp_keys.iter().map(String::as_str),
+                                                    );
+                                                    runtime.emit_project_updated(
+                                                        &app_handle,
+                                                        &proj.project_id,
+                                                        hp_added,
+                                                        hp_updated,
+                                                        proj.entries.len(),
+                                                    );
+                                                }
                                             }
                                         }
                                     }
@@ -3214,6 +3583,10 @@ struct RealtimeTranslationQueues {
     pending_lookahead_near: Vec<QueuedRealtimeItem>,
     pending_lookahead_far: Vec<QueuedRealtimeItem>,
     pending_preload: Vec<QueuedRealtimeItem>,
+    preserve_names: bool,
+    custom_names: HashSet<String>,
+    roster: Vec<String>,
+    pending_hard_preserve_writes: Vec<(String, String)>,
 }
 
 impl RealtimeTranslationQueues {
@@ -3368,6 +3741,19 @@ impl RealtimeTranslationQueues {
                 if let Some(gloss_tr) = proj.term_glossary.get(orig) {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
+            } else if should_hard_preserve_standalone_name_with_roster(
+                orig,
+                ctx,
+                &proj.term_glossary,
+                &self.custom_names,
+                &self.roster,
+                self.preserve_names,
+            ) {
+                self.purge_unsent(orig);
+                instant_hits.insert(orig.clone(), Value::String(orig.clone()));
+                self.pending_hard_preserve_writes
+                    .push((orig.clone(), ctx.clone()));
+                continue;
             } else if self.dispatched_in_flight.contains(orig) {
                 let cur_key = (capture_gen, get_current_rev(orig));
                 if self.inflight_revs.get(orig).copied() != Some(cur_key) {
@@ -3492,6 +3878,20 @@ impl RealtimeTranslationQueues {
                 }
                 continue;
             }
+            if should_hard_preserve_standalone_name_with_roster(
+                orig,
+                ctx,
+                &proj.term_glossary,
+                &self.custom_names,
+                &self.roster,
+                self.preserve_names,
+            ) {
+                self.purge_unsent(orig);
+                instant_hits.insert(orig.clone(), Value::String(orig.clone()));
+                self.pending_hard_preserve_writes
+                    .push((orig.clone(), ctx.clone()));
+                continue;
+            }
             if mode != RealtimeMode::LocalPlusAi || ai_paused {
                 continue;
             }
@@ -3609,6 +4009,20 @@ impl RealtimeTranslationQueues {
                 if let Some(gloss_tr) = proj.term_glossary.get(orig) {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
+                continue;
+            }
+            if should_hard_preserve_standalone_name_with_roster(
+                orig,
+                ctx,
+                &proj.term_glossary,
+                &self.custom_names,
+                &self.roster,
+                self.preserve_names,
+            ) {
+                self.purge_unsent(orig);
+                instant_hits.insert(orig.clone(), Value::String(orig.clone()));
+                self.pending_hard_preserve_writes
+                    .push((orig.clone(), ctx.clone()));
                 continue;
             }
             if mode != RealtimeMode::LocalPlusAi || ai_paused {
@@ -4161,6 +4575,8 @@ fn apply_realtime_batch_and_bump_revisions_in(
     entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
     deleted_originals: Option<&HashSet<String>>,
 ) -> Result<(usize, usize, Map<String, Value>, usize), String> {
+    let custom_names = runtime.snapshot_custom_names(project_id);
+    let preserve_names = runtime.get_preserve_character_names();
     let (added, updated, delta, persisted_keys, total) =
         apply_realtime_batch_items_guarded_with_persisted_in(
             base_dir,
@@ -4171,6 +4587,7 @@ fn apply_realtime_batch_and_bump_revisions_in(
             expected_target_lang,
             entry_revs,
             deleted_originals,
+            Some((&custom_names, preserve_names)),
         )?;
     if added + updated > 0 {
         runtime.bump_entry_revisions(project_id, persisted_keys.iter().map(String::as_str));
@@ -4200,6 +4617,7 @@ fn apply_realtime_batch_items_guarded_in(
             expected_target_lang,
             entry_revs,
             deleted_originals,
+            None,
         )?;
     Ok((added, updated, delta, total))
 }
@@ -4214,6 +4632,7 @@ fn apply_realtime_batch_items_guarded_with_persisted_in(
     expected_target_lang: Option<(&str, &str, &str)>,
     entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
     deleted_originals: Option<&HashSet<String>>,
+    name_guard: Option<(&HashSet<String>, bool)>,
 ) -> Result<(usize, usize, Map<String, Value>, HashSet<String>, usize), String> {
     let mut proj = load_or_create_project_in(base_dir, project_id, title)
         .map_err(|e| format!("读取翻译项目失败: {e}"))?;
@@ -4325,8 +4744,20 @@ fn apply_realtime_batch_items_guarded_with_persisted_in(
         let t_lines: Vec<&str> = tr.lines().collect();
         if o_lines.len() == t_lines.len() {
             for (ol, tl) in o_lines.into_iter().zip(t_lines.into_iter()) {
+                let blocked_roster_name = name_guard.is_some_and(|(custom_names, preserve_names)| {
+                    preserve_names
+                        && should_hard_preserve_standalone_name(
+                            ol,
+                            "",
+                            &proj,
+                            custom_names,
+                            preserve_names,
+                        )
+                        && !tl.trim().eq_ignore_ascii_case(ol.trim())
+                });
                 if !ol.trim().is_empty()
                     && !tl.trim().is_empty()
+                    && !blocked_roster_name
                     && !locked_set.contains(ol)
                     && !protected_nonempty_set.contains(ol)
                     && !explicit_delta_keys.contains(ol)
@@ -4763,6 +5194,7 @@ mod tests {
             project_generations: Arc::new(Mutex::new(HashMap::new())),
             entry_revisions: Arc::new(Mutex::new(HashMap::new())),
             deleted_originals: Arc::new(Mutex::new(HashMap::new())),
+            session_custom_names: Arc::new(Mutex::new(HashMap::new())),
             healed_cache: Arc::new(Mutex::new(HashMap::new())),
         };
         let err = rt.resolve_provider_and_key(Some("deleted_local")).unwrap_err();
@@ -8028,6 +8460,144 @@ mod tests {
         .unwrap();
         let loaded2 = load_or_create_project_in(&base, pid_queued, "QueuedSurvives").unwrap();
         assert_eq!(to_dictionary_map(&loaded2).get(key).map(String::as_str), Some("早上好"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn commit3_split_guard_and_hard_preserve_queues_and_heal_fingerprint() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_commit3_rt_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let pid = "commit3-rt";
+        let ai_path = base.join("ai.json");
+        let rt = TranslationRuntime::new_with_path(ai_path);
+        let mut proj = TranslationProject::new(pid, "Commit3RT");
+        proj.auto_character_names.push("Jill".into());
+        proj.entries.push(TranslationEntry {
+            original: "Jill".into(),
+            translated: String::new(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Untranslated,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        save_project_atomic_in(&base, &proj).unwrap();
+
+        // 1. Pass-2 multiline split MUST NOT emit `Jill => 吉尔` into staged_delta
+        let block = "Jill\nOnline";
+        let items = vec![QueuedRealtimeItem {
+            original: block.into(),
+            context: "renpy.text".into(),
+            allow_insert_on_save: true,
+        }];
+        let mut trs = HashMap::new();
+        trs.insert(0usize, "吉尔\n在线".to_string());
+        let out = BatchTranslateOutput {
+            translations: trs,
+            warnings: HashMap::new(),
+        };
+        let (_, _, delta, _) = apply_realtime_batch_and_bump_revisions_in(
+            &rt,
+            &base,
+            pid,
+            "Commit3RT",
+            &items,
+            &out,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!delta.contains_key("Jill"), "Pass-2 split must block Jill => 吉尔");
+        assert_eq!(delta.get("Online").and_then(|v| v.as_str()), Some("在线"));
+
+        // 2. enqueue_live_captured / lookahead / preload hard-preserve custom & roster names
+        let custom_names = HashSet::from(["Mimikami".into()]);
+        let roster = collect_project_character_roster(&proj, &custom_names);
+        let mut q = RealtimeTranslationQueues {
+            preserve_names: true,
+            custom_names,
+            roster,
+            ..Default::default()
+        };
+        let live_hits = q.enqueue_live_captured(
+            &proj,
+            &[("Mimikami".into(), "renpy.text".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+        );
+        assert_eq!(
+            live_hits.get("Mimikami").and_then(|v| v.as_str()),
+            Some("Mimikami")
+        );
+        assert!(q.pending_dialogue.is_empty() && q.pending_ui.is_empty());
+        assert_eq!(q.pending_hard_preserve_writes.len(), 1);
+
+        let la_hits = q.enqueue_lookahead_items(
+            &proj,
+            &[("Jill".into(), "renpy.who".into(), 1)],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+        );
+        assert_eq!(la_hits.get("Jill").and_then(|v| v.as_str()), Some("Jill"));
+        assert!(q.pending_lookahead_near.is_empty());
+
+        let pre_hits = q.enqueue_preload_items(
+            &proj,
+            &[("Jill".into(), "renpy.text".into())],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+        );
+        assert_eq!(pre_hits.get("Jill").and_then(|v| v.as_str()), Some("Jill"));
+        assert!(q.pending_preload.is_empty());
+
+        // 3. HealedFingerprint invalidates on preserve_character_names toggle
+        let mut polluted = TranslationProject::new("commit3-heal", "Heal");
+        polluted.entries.push(TranslationEntry {
+            original: "Camila".into(),
+            translated: "卡米拉".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        save_project_atomic_in(&base, &polluted).unwrap();
+        let h1 = rt
+            .heal_project_if_needed_in(&base, "commit3-heal", &mut polluted, "test", "t1")
+            .unwrap();
+        assert_eq!(h1, 1);
+        assert_eq!(polluted.entries[0].translated, "Camila");
+        // Verify fingerprint field changes with preserve_character_names
+        let fp_true = HealedFingerprint {
+            file_mtime_nanos: 1,
+            file_len: 10,
+            updated_at: 1,
+            project_gen: 0,
+            validator_version: HEAL_VALIDATOR_VERSION,
+            preserve_character_names: true,
+        };
+        let fp_false = HealedFingerprint {
+            preserve_character_names: false,
+            ..fp_true
+        };
+        assert_ne!(fp_true, fp_false);
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -468,7 +468,14 @@ pub fn merge_extracted_items(
             continue;
         }
         if let Some(&idx) = index_by_orig.get(orig) {
-            if project.entries[idx].context.is_empty() && !ctx.is_empty() {
+            let cur_ctx = project.entries[idx].context.trim();
+            let upgrade_to_speaker = !ctx.is_empty()
+                && crate::ai_client::is_standalone_speaker_context(ctx)
+                && matches!(
+                    cur_ctx,
+                    "" | "renpy.text" | "renpy.string" | "renpy.screen" | "realtime"
+                );
+            if (cur_ctx.is_empty() && !ctx.is_empty()) || upgrade_to_speaker {
                 project.entries[idx].context = ctx.clone();
             }
         } else {

@@ -926,3 +926,171 @@ use super::mvmz_extract::extract_json_value_recursive;
         assert_eq!(proj.entries[5].translated, "\\N[1]的盾");
         assert_eq!(proj.entries[6].translated, "[任务] 击败史莱姆");
     }
+
+    #[test]
+    fn commit3_context_upgrade_roster_hard_preserve_and_self_heal() {
+        use std::collections::HashSet;
+        assert_eq!(HEAL_VALIDATOR_VERSION, 4);
+
+        let mut proj = TranslationProject::new("commit3-test", "Commit3");
+        proj.entries.push(TranslationEntry {
+            original: "Camila".into(),
+            translated: "卡米拉".into(),
+            context: "renpy.text".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        // merge_extracted_items upgrades generic context -> speaker context
+        let added = merge_extracted_items(&mut proj, &[("Camila".into(), "renpy.who".into())]);
+        assert_eq!(added, 0);
+        assert_eq!(proj.entries[0].context, "renpy.who");
+
+        // Add various speakers, roles, and overrides
+        proj.entries.push(TranslationEntry {
+            original: "Cafeteria worker".into(),
+            translated: "食堂员工".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Professor Burke".into(),
+            translated: "伯克教授".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Random Thot".into(),
+            translated: "路人辣妹".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Daddy".into(),
+            translated: "爸爸".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "ISABELLA / JILL".into(),
+            translated: "伊莎贝拉 / 吉尔".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "{color=#c55ffc}Camila{/color} [rew_camila_unlocked_sum]".into(),
+            translated: "{color=#c55ffc}卡米拉{/color} [rew_camila_unlocked_sum]".into(),
+            context: "renpy.text".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "LockedName".into(),
+            translated: "锁定名".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Machine,
+            locked: true,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "ReviewedName".into(),
+            translated: "审核名".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Reviewed,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Overridden".into(),
+            translated: "覆盖译名".into(),
+            context: "renpy.who".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.term_glossary
+            .insert("overridden".into(), "覆盖译名".into());
+        proj.auto_character_names.push("Yui".into());
+        let mut custom = HashSet::new();
+        custom.insert("Mimikami".into());
+
+        let roster = collect_project_character_roster(&proj, &custom);
+        assert!(roster.iter().any(|n| n == "Camila"));
+        assert!(roster.iter().any(|n| n == "ISABELLA"));
+        assert!(roster.iter().any(|n| n == "JILL"));
+        assert!(roster.iter().any(|n| n == "Yui"));
+        assert!(roster.iter().any(|n| n == "Mimikami"));
+        assert!(!roster.iter().any(|n| n == "Cafeteria worker"));
+        assert!(!roster.iter().any(|n| n == "Professor Burke"));
+        assert!(!roster.iter().any(|n| n == "Random Thot"));
+        assert!(!roster.iter().any(|n| n == "Daddy"));
+        assert!(!roster.iter().any(|n| n == "Overridden"));
+
+        // Hard-preserve checks
+        assert!(should_hard_preserve_standalone_name(
+            "Mimikami",
+            "renpy.text",
+            &proj,
+            &custom,
+            true
+        ));
+        assert!(should_hard_preserve_standalone_name(
+            "{color=#c55ffc}Camila{/color} [rew_camila_unlocked_sum]",
+            "renpy.text",
+            &proj,
+            &custom,
+            true
+        ));
+        assert!(!should_hard_preserve_standalone_name(
+            "Overridden",
+            "renpy.who",
+            &proj,
+            &custom,
+            true
+        ));
+        assert!(!should_hard_preserve_standalone_name(
+            "Daddy",
+            "renpy.who",
+            &proj,
+            &custom,
+            true
+        ));
+
+        // Self-heal resets Machine standalone/wrapped/paired confirmed names, preserves others
+        let healed = heal_preserved_character_name_entries(&mut proj, &custom, true);
+        assert_eq!(healed, 3);
+        assert_eq!(proj.entries[0].translated, "Camila");
+        assert_eq!(proj.entries[1].translated, "食堂员工");
+        assert_eq!(proj.entries[2].translated, "伯克教授");
+        assert_eq!(proj.entries[3].translated, "路人辣妹");
+        assert_eq!(proj.entries[4].translated, "爸爸");
+        assert_eq!(proj.entries[5].translated, "ISABELLA / JILL");
+        assert_eq!(
+            proj.entries[6].translated,
+            "{color=#c55ffc}Camila{/color} [rew_camila_unlocked_sum]"
+        );
+        assert_eq!(proj.entries[7].translated, "锁定名");
+        assert_eq!(proj.entries[8].translated, "审核名");
+        assert_eq!(proj.entries[9].translated, "覆盖译名");
+    }
