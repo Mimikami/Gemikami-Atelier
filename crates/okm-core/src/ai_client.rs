@@ -121,7 +121,7 @@ fn has_translatable_letters_or_cjk(s: &str) -> bool {
     })
 }
 
-fn find_matching_bracket(chars: &[char], open_idx: usize) -> Option<usize> {
+pub(crate) fn find_matching_bracket(chars: &[char], open_idx: usize) -> Option<usize> {
     let mut depth = 0usize;
     let max_idx = (open_idx + 192).min(chars.len());
     for (idx, &c) in chars.iter().enumerate().take(max_idx).skip(open_idx) {
@@ -198,7 +198,7 @@ fn scan_backslash_cmd_end(chars: &[char], cmd_start: usize) -> usize {
     end
 }
 
-fn is_non_renpy_control_bracket_inner(inner: &str) -> bool {
+pub(crate) fn is_non_renpy_control_bracket_inner(inner: &str) -> bool {
     if inner.is_empty()
         || inner.len() > 32
         || !inner.is_ascii()
@@ -238,7 +238,7 @@ fn is_non_renpy_control_bracket_inner(inner: &str) -> bool {
         || trimmed.contains(':')
 }
 
-fn is_control_brace_inner(inner: &str) -> bool {
+pub(crate) fn is_control_brace_inner(inner: &str) -> bool {
     if inner.is_empty()
         || inner.len() > 32
         || !inner.is_ascii()
@@ -328,6 +328,9 @@ fn parse_control_tokens_into(text: &str, out: &mut Vec<ParsedControlToken>, dept
                     i += 2;
                     continue;
                 }
+            } else if matches!(next, '[' | ']') {
+                i += 2;
+                continue;
             } else if matches!(
                 next,
                 '\\' | '{' | '}' | '.' | '|' | '!' | '$' | '%' | '^' | '@' | '<' | '>'
@@ -343,6 +346,11 @@ fn parse_control_tokens_into(text: &str, out: &mut Vec<ParsedControlToken>, dept
                 i += 2;
                 continue;
             }
+        } else if i + 1 < chars.len()
+            && ((ch == '[' && chars[i + 1] == '[') || (ch == '{' && chars[i + 1] == '{'))
+        {
+            i += 2;
+            continue;
         } else if ch == '[' || ch == '{' {
             let close = if ch == '[' { ']' } else { '}' };
             if let Some(rel_close) = chars[i + 1..].iter().position(|&c| c == close) {
@@ -367,7 +375,7 @@ fn parse_control_tokens_into(text: &str, out: &mut Vec<ParsedControlToken>, dept
     }
 }
 
-fn is_strippable_unbounded_bracket_var(inner: &str) -> bool {
+pub(crate) fn is_strippable_unbounded_bracket_var(inner: &str) -> bool {
     if inner.is_empty()
         || !inner.is_ascii()
         || inner.starts_with('[')
@@ -402,7 +410,7 @@ fn is_strippable_unbounded_bracket_var(inner: &str) -> bool {
         || trimmed.contains('.')
 }
 
-fn is_strippable_unbounded_brace_tag(inner: &str) -> bool {
+pub(crate) fn is_strippable_unbounded_brace_tag(inner: &str) -> bool {
     if inner.is_empty()
         || !inner.is_ascii()
         || inner.starts_with('[')
@@ -420,7 +428,7 @@ fn is_strippable_unbounded_brace_tag(inner: &str) -> bool {
         })
 }
 
-fn find_matching_brace(chars: &[char], open_idx: usize) -> Option<usize> {
+pub(crate) fn find_matching_brace(chars: &[char], open_idx: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (idx, &ch) in chars.iter().enumerate().skip(open_idx) {
         if ch == '{' {
@@ -496,6 +504,10 @@ pub fn strip_control_tokens_keep_wrapper_text_for_mode(
                     i += 2;
                     continue;
                 }
+            } else if matches!(next, '[' | ']') {
+                out.push(next);
+                i += 2;
+                continue;
             } else if matches!(
                 next,
                 '\\' | '{' | '}' | '.' | '|' | '!' | '$' | '%' | '^' | '@' | '<' | '>'
@@ -510,7 +522,7 @@ pub fn strip_control_tokens_keep_wrapper_text_for_mode(
                 i += 2;
                 continue;
             }
-        } else if is_renpy && i + 1 < chars.len() && ((ch == '[' && chars[i + 1] == '[') || (ch == '{' && chars[i + 1] == '{')) {
+        } else if i + 1 < chars.len() && ((ch == '[' && chars[i + 1] == '[') || (ch == '{' && chars[i + 1] == '{')) {
             out.push(ch);
             i += 2;
             continue;
@@ -569,9 +581,17 @@ pub fn is_renpy_context(ctx: &str) -> bool {
 #[derive(Default)]
 struct RenpyMarkupInfo {
     brackets: Vec<String>,
+    bracket_spans: Vec<(usize, String)>,
     tags: Vec<String>,
-    unbalanced_brackets: bool,
-    unbalanced_braces: bool,
+    tag_spans: Vec<(usize, String)>,
+    unclosed_open_brackets: bool,
+    unclosed_open_braces: bool,
+    #[allow(dead_code)]
+    stray_close_brackets: bool,
+    #[allow(dead_code)]
+    stray_close_braces: bool,
+    escaped_double_brackets: usize,
+    escaped_double_braces: usize,
 }
 
 fn parse_renpy_markup(text: &str, skip_backslash_codes: bool) -> RenpyMarkupInfo {
@@ -611,7 +631,13 @@ fn parse_renpy_markup(text: &str, skip_backslash_codes: bool) -> RenpyMarkupInfo
             }
         }
         if br_depth == 0 && tg_depth == 0 && i + 1 < chars.len() {
-            if (ch == '[' && chars[i + 1] == '[') || (ch == '{' && chars[i + 1] == '{') {
+            if ch == '[' && chars[i + 1] == '[' {
+                info.escaped_double_brackets += 1;
+                i += 2;
+                continue;
+            }
+            if ch == '{' && chars[i + 1] == '{' {
+                info.escaped_double_braces += 1;
                 i += 2;
                 continue;
             }
@@ -627,11 +653,13 @@ fn parse_renpy_markup(text: &str, skip_backslash_codes: bool) -> RenpyMarkupInfo
             }
             if ch == ']' {
                 if br_depth == 0 {
-                    info.unbalanced_brackets = true;
+                    info.stray_close_brackets = true;
                 } else {
                     br_depth -= 1;
                     if br_depth == 0 {
-                        info.brackets.push(chars[br_start..=i].iter().collect());
+                        let tok: String = chars[br_start..=i].iter().collect();
+                        info.bracket_spans.push((br_start, tok.clone()));
+                        info.brackets.push(tok);
                     }
                 }
                 i += 1;
@@ -649,11 +677,13 @@ fn parse_renpy_markup(text: &str, skip_backslash_codes: bool) -> RenpyMarkupInfo
             }
             if ch == '}' {
                 if tg_depth == 0 {
-                    info.unbalanced_braces = true;
+                    info.stray_close_braces = true;
                 } else {
                     tg_depth -= 1;
                     if tg_depth == 0 {
-                        info.tags.push(chars[tg_start..=i].iter().collect());
+                        let tok: String = chars[tg_start..=i].iter().collect();
+                        info.tag_spans.push((tg_start, tok.clone()));
+                        info.tags.push(tok);
                     }
                 }
                 i += 1;
@@ -664,12 +694,44 @@ fn parse_renpy_markup(text: &str, skip_backslash_codes: bool) -> RenpyMarkupInfo
     }
 
     if br_depth > 0 {
-        info.unbalanced_brackets = true;
+        info.unclosed_open_brackets = true;
     }
     if tg_depth > 0 {
-        info.unbalanced_braces = true;
+        info.unclosed_open_braces = true;
     }
     info
+}
+
+fn double_extra_unescaped_delims(
+    text: &str,
+    open_ch: char,
+    extra: &[String],
+    spans: &[(usize, String)],
+) -> (String, bool) {
+    let mut remaining: HashMap<&str, usize> = HashMap::new();
+    for tok in extra {
+        *remaining.entry(tok.as_str()).or_insert(0) += 1;
+    }
+    let mut insert_positions: Vec<usize> = Vec::new();
+    for (char_idx, tok) in spans {
+        if let Some(cnt) = remaining.get_mut(tok.as_str()) {
+            if *cnt > 0 {
+                *cnt -= 1;
+                insert_positions.push(*char_idx);
+            }
+        }
+    }
+    if insert_positions.is_empty() {
+        return (text.to_string(), false);
+    }
+    insert_positions.sort_unstable_by(|a, b| b.cmp(a));
+    let mut chars: Vec<char> = text.chars().collect();
+    for pos in insert_positions {
+        if pos <= chars.len() {
+            chars.insert(pos, open_ch);
+        }
+    }
+    (chars.into_iter().collect(), true)
 }
 
 fn parse_tag_name(tok: &str) -> Option<(bool, String)> {
@@ -810,7 +872,7 @@ pub fn check_renpy_markup_safety(
     let t_brackets = filter_non_renpy_brackets(&t.brackets);
 
     if strict_no_extra || !o_brackets.is_empty() {
-        if t.unbalanced_brackets && !o.unbalanced_brackets {
+        if t.unclosed_open_brackets && !o.unclosed_open_brackets {
             return Some("方括号未闭合".into());
         }
         let (missing_br, extra_br) = if strict_no_extra {
@@ -830,7 +892,7 @@ pub fn check_renpy_markup_safety(
     let t_tags = filter_non_renpy_tags(&t.tags);
 
     if strict_no_extra || !o_tags.is_empty() {
-        if t.unbalanced_braces && !o.unbalanced_braces {
+        if t.unclosed_open_braces && !o.unclosed_open_braces {
             return Some("花括号标签未闭合".into());
         }
         let (missing_tg, extra_tg) = if strict_no_extra {
@@ -883,10 +945,60 @@ pub fn try_repair_renpy_markup_for_mode(
 ) -> Option<String> {
     let skip_bs = !strict;
     let o = parse_renpy_markup(original, skip_bs);
-    let t = parse_renpy_markup(translated, skip_bs);
-    if (t.unbalanced_brackets && !o.unbalanced_brackets) || (t.unbalanced_braces && !o.unbalanced_braces) {
+    let mut t = parse_renpy_markup(translated, skip_bs);
+    if (t.unclosed_open_brackets && !o.unclosed_open_brackets)
+        || (t.unclosed_open_braces && !o.unclosed_open_braces)
+    {
         return None;
     }
+
+    let mut repaired = translated.to_string();
+    let mut changed = false;
+
+    if strict {
+        let br_deficit = o
+            .escaped_double_brackets
+            .saturating_sub(t.escaped_double_brackets);
+        if br_deficit > 0 {
+            let (_, extra_br) = multiset_missing_and_extra(&o.brackets, &t.brackets);
+            if !extra_br.is_empty() && extra_br.len() <= br_deficit {
+                let (next_repaired, did_double) =
+                    double_extra_unescaped_delims(&repaired, '[', &extra_br, &t.bracket_spans);
+                if did_double {
+                    repaired = next_repaired;
+                    changed = true;
+                    t = parse_renpy_markup(&repaired, skip_bs);
+                    if (t.unclosed_open_brackets && !o.unclosed_open_brackets)
+                        || (t.unclosed_open_braces && !o.unclosed_open_braces)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+
+        let tg_deficit = o
+            .escaped_double_braces
+            .saturating_sub(t.escaped_double_braces);
+        if tg_deficit > 0 {
+            let (_, extra_tg) = multiset_missing_and_extra(&o.tags, &t.tags);
+            if !extra_tg.is_empty() && extra_tg.len() <= tg_deficit {
+                let (next_repaired, did_double) =
+                    double_extra_unescaped_delims(&repaired, '{', &extra_tg, &t.tag_spans);
+                if did_double {
+                    repaired = next_repaired;
+                    changed = true;
+                    t = parse_renpy_markup(&repaired, skip_bs);
+                    if (t.unclosed_open_brackets && !o.unclosed_open_brackets)
+                        || (t.unclosed_open_braces && !o.unclosed_open_braces)
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
     let filter_brackets = |items: &[String]| -> Vec<String> {
         if strict {
             items.to_vec()
@@ -927,9 +1039,6 @@ pub fn try_repair_renpy_markup_for_mode(
     } else {
         dedup_missing_and_extra(&filter_tags(&o.tags), &filter_tags(&t.tags))
     };
-
-    let mut repaired = translated.to_string();
-    let mut changed = false;
 
     if missing_br.len() == 1 && extra_br.len() == 1 {
         repaired = repaired.replace(&extra_br[0], &missing_br[0]);
@@ -3032,6 +3141,15 @@ pub fn build_batch_prompts_with_context_and_roster(
             "\n\n说话人/角色名条目提示：键 {} 为独立说话人或角色名字段；若为外文人物专名请原样保留，若为亲属称谓、头衔、职业或描述性身份（如 Daddy、Uncle、Cafeteria worker、Random Thot、Professor Burke）请翻译称谓并保留其中的外文专名。",
             speaker_indices.join(", ")
         ));
+    }
+
+    if items
+        .iter()
+        .any(|it| it.original.contains("[[") || it.original.contains("{{"))
+    {
+        sys.push_str(
+            "\n\n转义方括号/花括号提示：本批原文中的 `[[` 或 `{{` 是 Ren'Py 的字面量转义括号（游戏中显示为单个 `[` 或 `{`），不是变量或标签。请务必翻译其中的普通文本，同时保持开头为双写的 `[[` 或 `{{`（切勿折叠成单个 `[` 或 `{`），其中的 `{b}`/`{/b}` 等内嵌标签按原样保留。",
+        );
     }
 
     if preserve_names && is_zh_target && !character_roster.is_empty() {
@@ -5972,5 +6090,216 @@ mod tests {
             Some("Burke")
         );
         assert_eq!(extract_title_name_tail("Dr. Smith").as_deref(), Some("Smith"));
+    }
+
+    #[test]
+    fn renpy_escaped_double_brackets_and_braces_control_tokens_markup_prompt_and_repair() {
+        // 1. parse_control_tokens_into / check_critical_control_code_corruption skip [[, {{, \[
+        for orig in [
+            "[[CLICK!]",
+            "[[Yay!]",
+            "[[beep]",
+            "{{ok}",
+            r"\[CLICK!]",
+            "[[We want you! {b}Yay!{/b}]",
+        ] {
+            let toks = extract_control_tokens(orig);
+            assert!(
+                !toks.iter().any(|t| t.starts_with('[') || t == "{{ok}"),
+                "unexpected control token for {orig:?}: {toks:?}"
+            );
+        }
+        assert_eq!(
+            check_critical_control_code_corruption("[[CLICK!]", "[[点击！]"),
+            None
+        );
+        assert_eq!(
+            check_critical_control_code_corruption("[[beep]", "[[哔！]"),
+            None
+        );
+        assert_eq!(
+            check_critical_control_code_corruption("{{ok}", "{{好的}"),
+            None
+        );
+        assert_eq!(
+            check_critical_control_code_corruption(r"\[CLICK!]", r"\[点击！]"),
+            None
+        );
+        // [[[player_name]] still extracts [player_name] as critical
+        assert!(
+            check_critical_control_code_corruption("[[[player_name]]", "[[名字]").is_some()
+        );
+        assert_eq!(
+            check_critical_control_code_corruption("[[[player_name]]", "[[[player_name]]"),
+            None
+        );
+        // [[We want you! {b}Yay!{/b}] still requires {b} and {/b}
+        assert_eq!(
+            check_critical_control_code_corruption(
+                "[[We want you! {b}Yay!{/b}]",
+                "[[我们要你！{b}耶！{/b}]"
+            ),
+            None
+        );
+        assert!(check_critical_control_code_corruption(
+            "[[We want you! {b}Yay!{/b}]",
+            "[[我们要你！耶！]"
+        )
+        .is_some());
+
+        // 2. strip_control_tokens_keep_wrapper_text_for_mode preserves [[, {{, \[ regardless of is_renpy
+        for is_renpy in [false, true] {
+            let s1 = strip_control_tokens_keep_wrapper_text_for_mode(
+                "[[We want you! Yay!]",
+                true,
+                is_renpy,
+            );
+            assert!(s1.contains("We want you! Yay!"), "is_renpy={is_renpy}: {s1:?}");
+            let s2 = strip_control_tokens_keep_wrapper_text_for_mode("{{ok}", true, is_renpy);
+            assert!(s2.contains("ok"), "is_renpy={is_renpy}: {s2:?}");
+            let s3 = strip_control_tokens_keep_wrapper_text_for_mode(r"\[CLICK!]", true, is_renpy);
+            assert!(s3.contains("[CLICK!]"), "is_renpy={is_renpy}: {s3:?}");
+            let s4 = strip_control_tokens_keep_wrapper_text_for_mode(
+                "[[We want you!]]",
+                true,
+                is_renpy,
+            );
+            assert!(s4.contains("We want you!"), "is_renpy={is_renpy}: {s4:?}");
+        }
+
+        // 3. parse_renpy_markup separates unclosed open vs stray close and counts escaped doubles
+        let info_br = parse_renpy_markup("[[We want you! {b}Yay!{/b}]", false);
+        assert_eq!(info_br.escaped_double_brackets, 1);
+        assert_eq!(info_br.escaped_double_braces, 0);
+        assert!(!info_br.unclosed_open_brackets);
+        assert!(info_br.stray_close_brackets);
+        assert!(!info_br.unclosed_open_braces);
+        assert_eq!(info_br.tags, vec!["{b}", "{/b}"]);
+        assert!(info_br.brackets.is_empty());
+
+        let info_unclosed = parse_renpy_markup("[[Hello] [unclosed", false);
+        assert!(info_unclosed.unclosed_open_brackets);
+        assert!(check_renpy_markup_safety("[[Hello]", "[[你好] [未闭合", true).is_some());
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("[[Hello]", "[[你好] [未闭合", true),
+            None
+        );
+
+        let info_brace = parse_renpy_markup("{{ok}", false);
+        assert_eq!(info_brace.escaped_double_braces, 1);
+        assert!(info_brace.stray_close_braces);
+        assert!(!info_brace.unclosed_open_braces);
+        assert!(check_renpy_markup_safety("{{ok}", "{{好} {未闭合", true).is_some());
+
+        // 4. try_repair_renpy_markup_for_mode auto-doubles collapsed [[ / {{ and re-exposes inner tags
+        assert_eq!(
+            try_repair_renpy_markup_for_mode(
+                "[[We want you! {b}Yay!{/b}]",
+                "[我们要你！{b}耶！{/b}]",
+                true
+            )
+            .as_deref(),
+            Some("[[我们要你！{b}耶！{/b}]")
+        );
+        // Collapsed [[ AND swapped inner tag {i}->{b}
+        assert_eq!(
+            try_repair_renpy_markup_for_mode(
+                "[[We want you! {b}Yay!{/b}]",
+                "[我们要你！{i}耶！{/i}]",
+                true
+            )
+            .as_deref(),
+            Some("[[我们要你！{b}耶！{/b}]")
+        );
+        // Collapsed {{ -> {
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("{{ok}", "{好}", true).as_deref(),
+            Some("{{好}")
+        );
+        // Multiple collapsed [[ with matching deficit
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("[[A] [[B]", "[甲] [乙]", true).as_deref(),
+            Some("[[甲] [[乙]")
+        );
+        // Nested [[{{foo}] collapsed on both delimiters
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("[[{{foo}]", "[{甲}]", true).as_deref(),
+            Some("[[{{甲}]")
+        );
+        // Existing [[ preserved while another duplicate [a] is collapsed
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("[[a] [[b]", "[[a] [b]", true).as_deref(),
+            Some("[[a] [[b]")
+        );
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("[[a] [[a]", "[[a] [a]", true).as_deref(),
+            Some("[[a] [[a]")
+        );
+        // Never absorb hallucinated extra variables when extra_br.len() > deficit
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("[[Hello]", "[你好] [player]", true),
+            None
+        );
+        // Never auto-double when there is no [[ deficit
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("[[Hello]", "[[你好] [player]", true),
+            None
+        );
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("Hello", "[player]", true),
+            None
+        );
+        // Never auto-double in non-strict mode
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("[[We want you!]", "[我们要你！]", false),
+            None
+        );
+        // Collapsed [[ with missing real [player] fails re-verify
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("[[A] [player]", "[甲]", true),
+            None
+        );
+        // Collapsed {{ with hallucinated extra tag fails deficit check
+        assert_eq!(
+            try_repair_renpy_markup_for_mode("{{ok}", "{好} {b}", true),
+            None
+        );
+        // Missing {b} inside collapsed [[ fails re-verify
+        assert_eq!(
+            try_repair_renpy_markup_for_mode(
+                "[[We want you! {b}Yay!{/b}]",
+                "[我们要你！耶！]",
+                true
+            ),
+            None
+        );
+
+        // 5. Conditional prompt injection when batch contains [[ or {{
+        let plain_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "Hello [player]".into(),
+            context: "renpy.say".into(),
+        }];
+        let (sys_plain, _) = build_batch_prompts("p", "en", "zh-CN", &plain_items, &HashMap::new());
+        assert!(!sys_plain.contains("转义方括号/花括号提示"));
+
+        let esc_br_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "[[We want you! {b}Yay!{/b}]".into(),
+            context: "renpy.say".into(),
+        }];
+        let (sys_br, _) = build_batch_prompts("p", "en", "zh-CN", &esc_br_items, &HashMap::new());
+        assert!(sys_br.contains("转义方括号/花括号提示"));
+        assert!(sys_br.contains("[["));
+
+        let esc_brace_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "{{ok}".into(),
+            context: "renpy.say".into(),
+        }];
+        let (sys_brace, _) =
+            build_batch_prompts("p", "en", "zh-CN", &esc_brace_items, &HashMap::new());
+        assert!(sys_brace.contains("转义方括号/花括号提示"));
+        assert!(sys_brace.contains("{{"));
     }
 }
