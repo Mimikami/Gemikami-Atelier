@@ -184,6 +184,8 @@ fn default_true() -> bool {
 
 pub const PRESERVE_NAMES_PROMPT_RULE: &str = "人名处理规则：仅对原文为拉丁字母或西里尔字母的外文人物专有姓名（如英文/俄文角色本名、姓氏或名字 Helen、Corvin、Alice、Иван 等）保留原文不音译；原文为日文假名或汉字的角色名（如 プラネッタ、サテラ、アリス、田中 等）必须自然音译或意译为目标语言，严禁改写为英文/罗马音名字（如 Planetta、Satella），也不要原样保留日文假名；所有亲属称谓、关系称呼、头衔、职业与通用身份词（如 Daddy→爸爸、Father→父亲、Mom/Mommy→妈妈、Uncle→叔叔、Aunt→阿姨、Brother/Bro→哥哥/弟弟、Sister/Sis→姐姐/妹妹、Grandpa→爷爷、Grandma→奶奶、Lord→大人、Lady→女士、Prince→王子、Doctor→医生、Teacher→老师、Guard→卫兵、Stranger→陌生人、Narrator→旁白、お父さん→爸爸、おじさん→大叔、先生→老师、村人→村民等）无论出现在人名框还是对话正文中都必须正常翻译为目标语言；遇到「称谓+外文人名」组合时翻译称谓并保留外文人名（如 Uncle Tom→Tom叔叔、Lady Helen→Helen女士、Dr. Smith→Smith医生）；若术语对照表中已明确指定某人名的译名，则以术语表为准。";
 
+pub const PRESERVE_NAMES_FOREIGN_ONLY_RULE: &str = "人名处理规则：所有拉丁字母或西里尔字母的人物专有姓名、昵称、姓氏与名字（包括源自东亚/日文/中文/韩文的罗马音人名，如 Helen、Corvin、Alice、Mimikami、Yui、Aya、Shibuya、Camila、Isabella、Jill、Chloé Laurent、Иван 等）无论出现在人名框、菜单、界面还是对话正文中，都必须原样保留原文，严禁音译、意译或改写为中文汉字；所有亲属称谓、关系称呼、头衔、职业与通用身份词（如 Daddy→爸爸、Father→父亲、Mom/Mommy→妈妈、Uncle→叔叔、Aunt→阿姨、Brother/Bro→哥哥/弟弟、Sister/Sis→姐姐/妹妹、Grandpa→爷爷、Grandma→奶奶、Lord→大人、Lady→女士、Prince→王子、Doctor→医生、Teacher→老师、Guard→卫兵、Stranger→陌生人、Narrator→旁白 等）无论出现在人名框还是对话正文中都必须正常翻译为目标语言；遇到「称谓+外文人名」组合时翻译称谓并保留外文人名（如 Uncle Tom→Tom叔叔、Lady Helen→Helen女士、Dr. Smith→Smith医生、Professor Burke→Burke教授）；若术语对照表中已明确指定某人名的译名，则以术语表为准。";
+
 fn default_target_lang() -> String {
     "zh-CN".to_string()
 }

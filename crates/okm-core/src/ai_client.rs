@@ -1,4 +1,6 @@
-use crate::ai_providers::{AiProtocol, AiProviderConfig};
+use crate::ai_providers::{
+    AiProtocol, AiProviderConfig, PRESERVE_NAMES_FOREIGN_ONLY_RULE, PRESERVE_NAMES_PROMPT_RULE,
+};
 use crate::dpapi::redact_secret;
 use crate::http_client::{send_http_request, HttpRequest};
 use crate::CoreError;
@@ -365,7 +367,83 @@ fn parse_control_tokens_into(text: &str, out: &mut Vec<ParsedControlToken>, dept
     }
 }
 
+fn is_strippable_unbounded_bracket_var(inner: &str) -> bool {
+    if inner.is_empty()
+        || !inner.is_ascii()
+        || inner.starts_with('[')
+        || inner.starts_with('{')
+        || !inner.chars().any(|c| c.is_ascii_alphabetic())
+        || !inner.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '/' | '=' | '#' | '.' | '-' | ',' | ':' | '+' | ' ' | '!')
+        })
+    {
+        return false;
+    }
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains(' ') {
+        return trimmed.contains('=')
+            && trimmed
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || *b == b'/');
+    }
+    let first = trimmed.as_bytes()[0];
+    first.is_ascii_lowercase()
+        || first == b'/'
+        || first == b'_'
+        || trimmed.contains('_')
+        || trimmed.contains('=')
+        || trimmed.contains('!')
+        || trimmed.contains(':')
+        || trimmed.contains('.')
+}
+
+fn is_strippable_unbounded_brace_tag(inner: &str) -> bool {
+    if inner.is_empty()
+        || !inner.is_ascii()
+        || inner.starts_with('[')
+        || inner.starts_with('{')
+    {
+        return false;
+    }
+    if inner.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    inner.chars().any(|c| c.is_ascii_alphabetic())
+        && inner.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '/' | '=' | '#' | '.' | '-' | ',' | ':' | '+' | ' ')
+        })
+}
+
+fn find_matching_brace(chars: &[char], open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, &ch) in chars.iter().enumerate().skip(open_idx) {
+        if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
 fn strip_control_tokens_keep_wrapper_text(text: &str, keep_wrapper_inner: bool) -> String {
+    strip_control_tokens_keep_wrapper_text_for_mode(text, keep_wrapper_inner, false)
+}
+
+pub fn strip_control_tokens_keep_wrapper_text_for_mode(
+    text: &str,
+    keep_wrapper_inner: bool,
+    is_renpy: bool,
+) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
@@ -385,9 +463,14 @@ fn strip_control_tokens_keep_wrapper_text(text: &str, keep_wrapper_inner: bool) 
                             true
                         };
                         if allow_bracket {
-                            if keep_wrapper_inner && (is_name_bracket_cmd(&cmd) || (is_ruby_cmd(&cmd) && !inner.is_ascii())) {
+                            if keep_wrapper_inner
+                                && (is_name_bracket_cmd(&cmd)
+                                    || (is_ruby_cmd(&cmd) && !inner.is_ascii()))
+                            {
                                 out.push(' ');
-                                out.push_str(&strip_control_tokens_keep_wrapper_text(&inner, true));
+                                out.push_str(&strip_control_tokens_keep_wrapper_text_for_mode(
+                                    &inner, true, is_renpy,
+                                ));
                                 out.push(' ');
                             }
                             i = close_idx + 1;
@@ -399,7 +482,9 @@ fn strip_control_tokens_keep_wrapper_text(text: &str, keep_wrapper_inner: bool) 
                         let inner: String = chars[end + 1..close_idx].iter().collect();
                         if keep_wrapper_inner && inner_has_plain_translatable_text(&inner) {
                             out.push(' ');
-                            out.push_str(&strip_control_tokens_keep_wrapper_text(&inner, true));
+                            out.push_str(&strip_control_tokens_keep_wrapper_text_for_mode(
+                                &inner, true, is_renpy,
+                            ));
                             out.push(' ');
                         }
                         i = close_idx + 1;
@@ -425,19 +510,30 @@ fn strip_control_tokens_keep_wrapper_text(text: &str, keep_wrapper_inner: bool) 
                 i += 2;
                 continue;
             }
+        } else if is_renpy && i + 1 < chars.len() && ((ch == '[' && chars[i + 1] == '[') || (ch == '{' && chars[i + 1] == '{')) {
+            out.push(ch);
+            i += 2;
+            continue;
         } else if ch == '[' || ch == '{' {
-            let close = if ch == '[' { ']' } else { '}' };
-            if let Some(rel_close) = chars[i + 1..].iter().position(|&c| c == close) {
-                if rel_close > 0 && rel_close <= 32 {
-                    let inner: String = chars[i + 1..i + 1 + rel_close].iter().collect();
-                    let is_ctrl = if ch == '[' {
+            let close_idx_opt = if ch == '[' {
+                find_matching_bracket(&chars, i)
+            } else {
+                find_matching_brace(&chars, i)
+            };
+            if let Some(close_idx) = close_idx_opt {
+                let inner: String = chars[i + 1..close_idx].iter().collect();
+                if !inner.is_empty() {
+                    let is_ctrl = if is_renpy {
+                        true
+                    } else if ch == '[' {
                         is_non_renpy_control_bracket_inner(&inner)
+                            || is_strippable_unbounded_bracket_var(&inner)
                     } else {
-                        is_control_brace_inner(&inner)
+                        is_control_brace_inner(&inner) || is_strippable_unbounded_brace_tag(&inner)
                     };
                     if is_ctrl {
                         out.push(' ');
-                        i += rel_close + 2;
+                        i = close_idx + 1;
                         continue;
                     }
                 }
@@ -447,6 +543,10 @@ fn strip_control_tokens_keep_wrapper_text(text: &str, keep_wrapper_inner: bool) 
         i += 1;
     }
     out
+}
+
+fn normalize_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Extracts game engine control tokens that should be preserved during translation.
@@ -1328,12 +1428,23 @@ pub fn is_standalone_speaker_context(ctx: &str) -> bool {
             | "tyrano.speaker"
             | "wolf.speaker"
             | "srpg.speaker"
+            | "srpg.unit.name"
+            | "srpg.npc.name"
+            | "srpg.map.getenemylist"
+            | "srpg.map.getallylist"
+            | "srpg.restarea.getallylist"
+            | "actor.name"
+            | "change_actor_name"
             | "window.actorName"
             | "window.partyName"
             | "Window_Base.actor_name"
             | "Window_Base.party_member_name"
     ) || c.starts_with("Character:")
         || c.ends_with(" speaker")
+        || c.ends_with(" char")
+        || c.ends_with(" chara")
+        || c.ends_with("actor.name")
+        || c.contains("change_actor_name")
     {
         return true;
     }
@@ -1408,7 +1519,6 @@ pub fn is_common_kinship_or_role_word(word: &str) -> bool {
         "dad"
             | "daddy"
             | "papa"
-            | "pa"
             | "father"
             | "stepdad"
             | "stepfather"
@@ -1419,7 +1529,6 @@ pub fn is_common_kinship_or_role_word(word: &str) -> bool {
             | "mum"
             | "mummy"
             | "mama"
-            | "ma"
             | "mother"
             | "stepmom"
             | "stepmother"
@@ -1444,7 +1553,6 @@ pub fn is_common_kinship_or_role_word(word: &str) -> bool {
             | "granny"
             | "grandmother"
             | "gramps"
-            | "nana"
             | "son"
             | "stepson"
             | "daughter"
@@ -1545,7 +1653,6 @@ pub fn is_common_kinship_or_role_word(word: &str) -> bool {
             | "principal"
             | "headmaster"
             | "headmistress"
-            | "dean"
             | "coach"
             | "instructor"
             | "mentor"
@@ -1608,7 +1715,6 @@ pub fn is_common_kinship_or_role_word(word: &str) -> bool {
             | "actress"
             | "singer"
             | "idol"
-            | "model"
             | "dancer"
             | "artist"
             | "writer"
@@ -1637,14 +1743,15 @@ pub fn is_common_kinship_or_role_word(word: &str) -> bool {
             | "audience"
             | "everyone"
             | "everybody"
-            | "all"
-            | "both"
             | "nobody"
             | "someone"
             | "somebody"
             | "anyone"
+            | "anybody"
+            | "others"
             | "narrator"
             | "announcer"
+            | "intercom"
             | "system"
             | "voice"
             | "voices"
@@ -1657,7 +1764,6 @@ pub fn is_common_kinship_or_role_word(word: &str) -> bool {
             | "woman"
             | "boy"
             | "girl"
-            | "guy"
             | "gentleman"
             | "person"
             | "people"
@@ -1665,6 +1771,65 @@ pub fn is_common_kinship_or_role_word(word: &str) -> bool {
             | "women"
             | "boys"
             | "girls"
+            | "worker"
+            | "pledger"
+            | "cafeteria"
+            | "prep"
+            | "random"
+            | "hot"
+            | "thot"
+            | "gyaru"
+            | "employee"
+            | "staff"
+            | "janitor"
+            | "custodian"
+            | "barista"
+            | "intern"
+            | "volunteer"
+            | "bystander"
+            | "onlooker"
+            | "spectator"
+            | "patron"
+            | "shopper"
+            | "caller"
+            | "texter"
+            | "sender"
+            | "cheerleader"
+            | "bully"
+            | "punk"
+            | "thug"
+            | "gangster"
+            | "biker"
+            | "nerd"
+            | "jock"
+            | "goth"
+            | "slut"
+            | "whore"
+            | "brat"
+            | "pervert"
+            | "creep"
+            | "stripper"
+            | "hooker"
+            | "escort"
+            | "paramedic"
+            | "firefighter"
+            | "dispatcher"
+            | "operator"
+            | "cameraman"
+            | "commentator"
+            | "freshman"
+            | "sophomore"
+            | "delinquent"
+            | "delinquents"
+            | "mob"
+            | "couple"
+            | "trio"
+            | "pair"
+            | "duo"
+            | "chorus"
+            | "unknown"
+            | "mysterious"
+            | "mystery"
             | "masked"
             | "hooded"
             | "figure"
@@ -1787,47 +1952,364 @@ pub fn has_translatable_kinship_or_role(s: &str) -> bool {
     }
     words.iter().enumerate().any(|(idx, w)| {
         let lw = normalize_role_token(w);
-        if lw == "king" {
+        if matches!(
+            lw.as_str(),
+            "king"
+                | "prince"
+                | "duke"
+                | "baron"
+                | "count"
+                | "saint"
+                | "bishop"
+                | "chief"
+                | "cook"
+                | "baker"
+        ) {
             idx == 0
+        } else if lw == "son" {
+            // Avoid matching East-Asian surname prefixes like "Son Goku" or middle/last names.
+            false
         } else {
             is_common_kinship_or_role_word(w)
         }
     })
 }
 
-pub fn looks_like_standalone_person_name(s: &str) -> bool {
-    let t = s.trim();
-    if t.is_empty() || t.len() > 40 {
+fn is_common_all_caps_ui_or_acronym(t: &str) -> bool {
+    matches!(
+        t.trim().to_ascii_uppercase().as_str(),
+        "OK" | "HP"
+            | "MP"
+            | "SP"
+            | "ATK"
+            | "DEF"
+            | "EXP"
+            | "LV"
+            | "MAX"
+            | "MIN"
+            | "NEW"
+            | "OFF"
+            | "ON"
+            | "BGM"
+            | "SFX"
+            | "FPS"
+            | "RPG"
+            | "NPC"
+            | "VIP"
+            | "USB"
+            | "PDF"
+            | "URL"
+            | "WWW"
+            | "FAQ"
+            | "CEO"
+            | "FBI"
+            | "CIA"
+            | "START"
+            | "CLOSE"
+            | "PAUSE"
+            | "RETRY"
+            | "SCORE"
+            | "LEVEL"
+            | "STAGE"
+            | "ITEMS"
+            | "EQUIP"
+            | "SKILL"
+            | "MAGIC"
+            | "GUARD"
+            | "DEBUG"
+            | "ERROR"
+            | "CLICK"
+            | "ENTER"
+            | "SPACE"
+            | "PRESS"
+            | "AUDIO"
+            | "VIDEO"
+            | "MUSIC"
+            | "SOUND"
+            | "VOICE"
+            | "SPEED"
+            | "ABOUT"
+            | "APPLY"
+            | "CLEAR"
+            | "RESET"
+            | "SAVED"
+            | "EMPTY"
+            | "LOCKED"
+            | "UNLOCK"
+            | "LOAD"
+            | "SAVE"
+            | "HELP"
+            | "EXIT"
+            | "BACK"
+            | "SKIP"
+            | "AUTO"
+            | "MENU"
+            | "PLAY"
+            | "STOP"
+            | "NEXT"
+            | "PREV"
+            | "DONE"
+            | "WAIT"
+            | "INFO"
+            | "NOTE"
+            | "WARN"
+            | "TRUE"
+            | "FALSE"
+            | "NULL"
+            | "NONE"
+            | "DEMO"
+            | "BETA"
+            | "ALPHA"
+            | "TEST"
+            | "HOME"
+            | "SHOP"
+            | "MAP"
+            | "LOG"
+            | "TIPS"
+            | "HINT"
+            | "GAME"
+            | "OVER"
+            | "TIME"
+            | "DAY"
+            | "NIGHT"
+    )
+}
+
+fn is_single_proper_name_word(w: &str, allow_all_caps: bool) -> bool {
+    let mut chars = w.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_alphabetic() || !first.is_uppercase() {
         return false;
     }
-    if t.contains('.') || t.contains('!') || t.contains('?') || t.contains(',') || t.contains(':') {
+    let char_count = w.chars().count();
+    if char_count < 2 {
+        return false;
+    }
+    let is_valid_script_char = |c: char| {
+        if c == '\'' || c == '-' || c == '’' {
+            return true;
+        }
+        if !c.is_alphabetic() {
+            return false;
+        }
+        // Restrict to Latin (including accented Latin) or Cyrillic scripts.
+        let u = c as u32;
+        c.is_ascii_alphabetic()
+            || (0x00C0..=0x024F).contains(&u)
+            || (0x0400..=0x04FF).contains(&u)
+            || (0x1E00..=0x1EFF).contains(&u)
+    };
+    if !is_valid_script_char(first) || !chars.all(is_valid_script_char) {
+        return false;
+    }
+    let all_upper = w.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase());
+    if all_upper {
+        if !allow_all_caps {
+            return false;
+        }
+        if is_common_all_caps_ui_or_acronym(w) {
+            return false;
+        }
+        // Require >= 3 letters for ALL-CAPS words to avoid 2-letter acronyms like "UI"/"ID"/"OK".
+        let alpha_count = w.chars().filter(|c| c.is_alphabetic()).count();
+        if alpha_count < 3 {
+            return false;
+        }
+        return true;
+    }
+    // Mixed-case or Title-case proper name: require no weird internal uppercase runs except after '-' or '\'' (e.g. McDonald / O'Brien / Jean-Luc).
+    true
+}
+
+fn looks_like_single_person_name_part(s: &str, allow_short_all_caps_paired: bool) -> bool {
+    let t = s.trim();
+    if t.is_empty() || t.len() > 48 {
+        return false;
+    }
+    if t.contains('.')
+        || t.contains('!')
+        || t.contains('?')
+        || t.contains(',')
+        || t.contains(':')
+        || t.contains(';')
+    {
         return false;
     }
     let words: Vec<&str> = t.split_whitespace().collect();
-    if words.is_empty() || words.len() > 2 {
+    if words.is_empty() || words.len() > 3 {
         return false;
     }
-    if is_common_english_ui_word(t) {
+    if is_common_english_ui_word(t) || is_common_all_caps_ui_or_acronym(t) {
         return false;
     }
     if has_translatable_kinship_or_role(t) {
         return false;
     }
-    let all_caps_short = t.len() <= 8
-        && t.chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, '_' | '-'));
-    if all_caps_short {
+    if words.len() == 1 {
+        let w = words[0];
+        let all_upper = w.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase());
+        if all_upper {
+            let alpha_count = w.chars().filter(|c| c.is_alphabetic()).count();
+            let min_len = if allow_short_all_caps_paired { 3 } else { 4 };
+            if alpha_count < min_len {
+                return false;
+            }
+        }
+        return is_single_proper_name_word(w, true);
+    }
+    // 2-3 word name: allow hyphenated/apostrophe/accented Latin or Cyrillic, and ALL-CAPS full names.
+    let all_caps_name = words
+        .iter()
+        .all(|w| w.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase()));
+    if all_caps_name {
+        let total_alpha: usize = words
+            .iter()
+            .flat_map(|w| w.chars())
+            .filter(|c| c.is_alphabetic())
+            .count();
+        if total_alpha < 5 {
+            return false;
+        }
+    }
+    words.iter().all(|w| is_single_proper_name_word(w, all_caps_name))
+}
+
+pub fn looks_like_standalone_person_name_in_context(s: &str, ctx: &str) -> bool {
+    let stripped = strip_control_tokens_keep_wrapper_text_for_mode(s, true, is_renpy_context(ctx));
+    let t = normalize_ws(&stripped);
+    if t.is_empty() || t.len() > 64 {
         return false;
     }
-    words.iter().all(|w| {
-        let mut chars = w.chars();
-        let Some(first) = chars.next() else {
-            return false;
-        };
-        first.is_ascii_uppercase()
-            && w.len() >= 2
-            && chars.all(|c| c.is_ascii_alphabetic() || c == '\'' || c == '-')
-    })
+    if t.contains('/') {
+        let parts: Vec<&str> = t.split('/').map(str::trim).collect();
+        if parts.len() >= 2 && parts.len() <= 3 && parts.iter().all(|p| !p.is_empty()) {
+            return parts
+                .iter()
+                .all(|p| looks_like_single_person_name_part(p, true));
+        }
+        return false;
+    }
+    looks_like_single_person_name_part(&t, false)
+}
+
+pub fn looks_like_standalone_person_name(s: &str) -> bool {
+    looks_like_standalone_person_name_in_context(s, "")
+}
+
+pub fn is_ambiguous_common_english_name_word(word: &str) -> bool {
+    matches!(
+        normalize_role_token(word).as_str(),
+        "grace"
+            | "rich"
+            | "may"
+            | "rose"
+            | "jade"
+            | "lily"
+            | "dean"
+            | "cook"
+            | "baker"
+            | "guy"
+            | "king"
+            | "queen"
+            | "prince"
+            | "princess"
+            | "duke"
+            | "mark"
+            | "bill"
+            | "will"
+            | "hope"
+            | "faith"
+            | "joy"
+            | "april"
+            | "june"
+            | "july"
+            | "march"
+            | "august"
+            | "summer"
+            | "winter"
+            | "autumn"
+            | "spring"
+            | "dawn"
+            | "sky"
+            | "star"
+            | "angel"
+            | "ruby"
+            | "amber"
+            | "pearl"
+            | "ash"
+            | "hunter"
+            | "mason"
+            | "taylor"
+            | "parker"
+            | "walker"
+            | "clark"
+            | "young"
+            | "white"
+            | "black"
+            | "brown"
+            | "green"
+            | "gray"
+            | "grey"
+            | "prep"
+            | "hero"
+            | "eve"
+            | "grant"
+            | "chase"
+            | "miles"
+            | "clay"
+            | "page"
+            | "west"
+            | "north"
+            | "south"
+            | "east"
+            | "cross"
+            | "long"
+            | "short"
+            | "little"
+            | "wood"
+            | "woods"
+            | "hall"
+            | "stone"
+            | "hill"
+            | "lane"
+            | "bell"
+            | "art"
+            | "pat"
+            | "ray"
+            | "sue"
+            | "bob"
+            | "don"
+            | "kit"
+            | "cat"
+            | "bear"
+            | "wolf"
+            | "fox"
+            | "sun"
+            | "moon"
+            | "snow"
+            | "rain"
+            | "river"
+            | "sage"
+            | "honey"
+            | "candy"
+            | "cherry"
+            | "sunny"
+            | "misty"
+            | "storm"
+            | "melody"
+            | "harmony"
+            | "destiny"
+            | "chance"
+            | "noble"
+            | "royal"
+            | "earl"
+            | "major"
+            | "judge"
+            | "butler"
+            | "porter"
+    )
 }
 
 pub fn resolve_effective_source_lang(
@@ -2017,6 +2499,235 @@ pub fn check_translation_quality_issue(
     )
 }
 
+fn lookup_glossary_ci<'a>(
+    term_glossary: Option<&'a HashMap<String, String>>,
+    key: &str,
+) -> Option<(&'a str, &'a str)> {
+    let glossary = term_glossary?;
+    let target = key.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some((k, v)) = glossary.get_key_value(target) {
+        return Some((k.as_str(), v.as_str()));
+    }
+    glossary
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(target))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+}
+
+fn contains_term_ci_boundary(haystack: &str, needle: &str) -> bool {
+    let n_trim = needle.trim();
+    if n_trim.is_empty() {
+        return false;
+    }
+    let h_chars: Vec<char> = haystack.chars().flat_map(|c| c.to_lowercase()).collect();
+    let n_chars: Vec<char> = n_trim.chars().flat_map(|c| c.to_lowercase()).collect();
+    if n_chars.is_empty() || n_chars.len() > h_chars.len() {
+        return false;
+    }
+    // Check Unicode word boundary on non-CJK alphabetic/numeric edges.
+    // Note: in Rust, CJK Hanzi/Kana return `is_alphanumeric() == true`, so CJK neighbors
+    // MUST be treated as valid word boundaries around Latin/Cyrillic names (e.g. "遇到了Camila。").
+    let need_left_b = n_chars
+        .first()
+        .is_some_and(|c| c.is_alphanumeric() && !is_cjk_like(*c));
+    let need_right_b = n_chars
+        .last()
+        .is_some_and(|c| c.is_alphanumeric() && !is_cjk_like(*c));
+    h_chars.windows(n_chars.len()).enumerate().any(|(idx, win)| {
+        if win != n_chars.as_slice() {
+            return false;
+        }
+        let left_ok = !need_left_b
+            || idx == 0
+            || !h_chars[idx - 1].is_alphanumeric()
+            || is_cjk_like(h_chars[idx - 1]);
+        let end = idx + n_chars.len();
+        let right_ok = !need_right_b
+            || end == h_chars.len()
+            || !h_chars[end].is_alphanumeric()
+            || is_cjk_like(h_chars[end]);
+        left_ok && right_ok
+    })
+}
+
+fn is_cjk_like(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF | 0xF900..=0xFAFF
+    )
+}
+
+fn extract_title_name_tail(name: &str) -> Option<String> {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    if words.len() < 2 {
+        return None;
+    }
+    if !is_common_kinship_or_role_word(words[0]) {
+        return None;
+    }
+    let mut start = 1usize;
+    while start < words.len() && is_common_kinship_or_role_word(words[start]) {
+        start += 1;
+    }
+    if start >= words.len() {
+        return None;
+    }
+    let tail = &words[start..];
+    if tail.len() > 3 {
+        return None;
+    }
+    if tail
+        .iter()
+        .all(|w| is_single_proper_name_word(w, true) && !is_common_english_ui_word(w))
+    {
+        Some(tail.join(" "))
+    } else {
+        None
+    }
+}
+
+pub fn check_preserved_name_violation(
+    original: &str,
+    translated: &str,
+    target_lang: &str,
+    context: &str,
+    preserve_names: bool,
+    roster: &[String],
+    term_glossary: Option<&HashMap<String, String>>,
+) -> Vec<String> {
+    let mut violated = Vec::new();
+    if !preserve_names || roster.is_empty() {
+        return violated;
+    }
+    if !target_lang.trim().to_ascii_lowercase().starts_with("zh") {
+        return violated;
+    }
+    let is_renpy = is_renpy_context(context);
+    let orig_body = normalize_ws(&strip_control_tokens_keep_wrapper_text_for_mode(
+        original, true, is_renpy,
+    ));
+    let trans_body = normalize_ws(&strip_control_tokens_keep_wrapper_text_for_mode(
+        translated, true, is_renpy,
+    ));
+    if orig_body.is_empty() {
+        return violated;
+    }
+    let mut seen_lower = std::collections::HashSet::new();
+    for raw_name in roster {
+        let name = raw_name.trim();
+        if name.is_empty() || !is_foreign_proper_name_script(name) {
+            continue;
+        }
+        let name_lower = name.to_lowercase();
+        if !seen_lower.insert(name_lower.clone()) {
+            continue;
+        }
+        // Check explicit term_glossary override for this name (case-insensitive)
+        let glossary_entry = lookup_glossary_ci(term_glossary, name);
+        let is_identity_locked = match glossary_entry {
+            Some((_, tv)) => {
+                let tvt = tv.trim();
+                if tvt.is_empty() {
+                    false
+                } else if tvt.eq_ignore_ascii_case(name) {
+                    true
+                } else {
+                    // Explicit translation override in term_glossary takes precedence
+                    continue;
+                }
+            }
+            None => false,
+        };
+        let words: Vec<&str> = name.split_whitespace().collect();
+        // Standalone / wrapped exact match check (even if ambiguous word, when it's literally alone)
+        let is_standalone_match = orig_body.eq_ignore_ascii_case(name)
+            || (orig_body.contains('/')
+                && orig_body
+                    .split('/')
+                    .map(str::trim)
+                    .any(|p| p.eq_ignore_ascii_case(name)));
+        if is_standalone_match {
+            if !has_translatable_kinship_or_role(name)
+                && !contains_term_ci_boundary(&trans_body, name)
+            {
+                violated.push(name.to_string());
+            }
+            continue;
+        }
+        // Multi-word "Title + ProperName" (e.g. "Professor Burke" -> require "Burke")
+        if let Some(tail) = extract_title_name_tail(name) {
+            if !contains_term_ci_boundary(&orig_body, name) {
+                continue;
+            }
+            if let Some((_, tv)) = lookup_glossary_ci(term_glossary, &tail) {
+                if !tv.trim().eq_ignore_ascii_case(&tail) {
+                    continue;
+                }
+            }
+            let tail_words: Vec<&str> = tail.split_whitespace().collect();
+            let tail_identity_locked = lookup_glossary_ci(term_glossary, &tail)
+                .is_some_and(|(_, tv)| tv.trim().eq_ignore_ascii_case(&tail));
+            if tail_words.len() == 1
+                && is_ambiguous_common_english_name_word(tail_words[0])
+                && !tail_identity_locked
+                && !is_identity_locked
+            {
+                continue;
+            }
+            if !contains_term_ci_boundary(&trans_body, &tail)
+                && !violated.iter().any(|v| v.eq_ignore_ascii_case(&tail))
+            {
+                violated.push(tail);
+            }
+            continue;
+        }
+        // Skip kinship/role/descriptive multi-word entries without a valid proper-name tail
+        if has_translatable_kinship_or_role(name) {
+            continue;
+        }
+        // Skip single ambiguous common English words in-sentence unless identity-locked in glossary
+        if words.len() == 1
+            && is_ambiguous_common_english_name_word(words[0])
+            && !is_identity_locked
+        {
+            continue;
+        }
+        if contains_term_ci_boundary(&orig_body, name)
+            && !contains_term_ci_boundary(&trans_body, name)
+        {
+            violated.push(name.to_string());
+        }
+    }
+    violated
+}
+
+pub fn is_standalone_roster_match(
+    original: &str,
+    context: &str,
+    roster: &[String],
+) -> bool {
+    let is_renpy = is_renpy_context(context);
+    let orig_body = normalize_ws(&strip_control_tokens_keep_wrapper_text_for_mode(
+        original, true, is_renpy,
+    ));
+    if orig_body.is_empty() {
+        return false;
+    }
+    let parts: Vec<&str> = if orig_body.contains('/') {
+        orig_body.split('/').map(str::trim).collect()
+    } else {
+        vec![orig_body.as_str()]
+    };
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && roster.iter().any(|r| r.trim().eq_ignore_ascii_case(part))
+        })
+}
+
 pub fn check_translation_quality_issue_with_glossary(
     original: &str,
     translated: &str,
@@ -2028,17 +2739,41 @@ pub fn check_translation_quality_issue_with_glossary(
     if translated.trim().is_empty() && !original.trim().is_empty() {
         return Some("empty_translated_body");
     }
-    if check_renpy_markup_safety(original, translated, is_renpy_context(context)).is_some() {
+    let is_renpy = is_renpy_context(context);
+    if check_renpy_markup_safety(original, translated, is_renpy).is_some() {
         return Some("markup_corruption");
     }
     if check_critical_control_code_corruption(original, translated).is_some() {
         return Some("critical_control_code_corruption");
     }
-    let orig_body = strip_control_tokens_keep_wrapper_text(original, true);
-    let trans_body = strip_control_tokens_keep_wrapper_text(translated, true);
-    if has_translatable_letters_or_cjk(&orig_body) && !has_translatable_letters_or_cjk(&trans_body) {
+    let orig_body_raw = strip_control_tokens_keep_wrapper_text_for_mode(original, true, is_renpy);
+    let trans_body_raw = strip_control_tokens_keep_wrapper_text_for_mode(translated, true, is_renpy);
+    if has_translatable_letters_or_cjk(&orig_body_raw)
+        && !has_translatable_letters_or_cjk(&trans_body_raw)
+    {
         return Some("empty_translated_body");
     }
+    let o = original.trim();
+    let t = translated.trim();
+    let orig_body = normalize_ws(&orig_body_raw);
+    let trans_body = normalize_ws(&trans_body_raw);
+
+    // Glossary identity bypass FIRST (case-insensitive o & t match)
+    if let Some((_, tv)) = lookup_glossary_ci(term_glossary, o) {
+        if tv.trim().eq_ignore_ascii_case(o) && t.eq_ignore_ascii_case(o) {
+            return None;
+        }
+    }
+    if !orig_body.is_empty() && orig_body != o {
+        if let Some((_, tv)) = lookup_glossary_ci(term_glossary, &orig_body) {
+            if tv.trim().eq_ignore_ascii_case(&orig_body)
+                && trans_body.eq_ignore_ascii_case(&orig_body)
+            {
+                return None;
+            }
+        }
+    }
+
     if !target_lang.trim().to_ascii_lowercase().starts_with("zh") {
         return None;
     }
@@ -2049,37 +2784,39 @@ pub fn check_translation_quality_issue_with_glossary(
     {
         return Some(rom_issue);
     }
-    let o = original.trim();
-    let t = translated.trim();
-    if !o.is_empty() && t.eq_ignore_ascii_case(o) {
-        if has_translatable_kinship_or_role(o) {
+    if !orig_body.is_empty() && trans_body.eq_ignore_ascii_case(&orig_body) {
+        if has_translatable_kinship_or_role(&orig_body) {
             return Some("untranslated_echo");
         }
-        let foreign_name_script = is_foreign_proper_name_script(o);
+        let foreign_name_script = is_foreign_proper_name_script(&orig_body);
         if preserve_names
             && foreign_name_script
             && is_standalone_speaker_context(context)
-            && !is_common_english_ui_word(o)
+            && !is_common_english_ui_word(&orig_body)
         {
             return None;
         }
-        let short_upper_token = o.len() <= 8
-            && o.chars().all(|c| {
+        let short_upper_token = orig_body.len() <= 8
+            && orig_body.chars().all(|c| {
                 c.is_ascii_uppercase()
                     || c.is_ascii_digit()
                     || matches!(c, '.' | '_' | '-' | '/' | '+')
-            });
+            })
+            && !looks_like_standalone_person_name_in_context(original, context);
         if short_upper_token {
             return None;
         }
-        if preserve_names && foreign_name_script && looks_like_standalone_person_name(o) {
+        if preserve_names
+            && foreign_name_script
+            && looks_like_standalone_person_name_in_context(original, context)
+        {
             return None;
         }
-        if contains_kana(o)
-            || contains_cyrillic(o)
-            || contains_hangul(o)
-            || latin_word_count(o) >= 2
-            || is_common_english_ui_word(o)
+        if contains_kana(&orig_body)
+            || contains_cyrillic(&orig_body)
+            || contains_hangul(&orig_body)
+            || latin_word_count(&orig_body) >= 2
+            || is_common_english_ui_word(&orig_body)
         {
             return Some("untranslated_echo");
         }
@@ -2088,9 +2825,42 @@ pub fn check_translation_quality_issue_with_glossary(
 }
 
 pub fn build_quality_retry_instruction(target_lang: &str) -> String {
+    build_quality_retry_instruction_for_batch(target_lang, true, true, &[])
+}
+
+pub fn build_quality_retry_instruction_for_batch(
+    target_lang: &str,
+    preserve_names: bool,
+    any_kana: bool,
+    violated_names: &[String],
+) -> String {
     let base = "【质量纠错重试】上一轮输出存在控制符/变量插值损坏（如把 \\n[1] 拆成 \\n 与 [1]、丢失 \\N[1]/\\P[1]/\\V[1]/\\n<...>/\\name[...]/\\FF[...]/%1/%s、把 [mom] 译成 [妈]、丢失或破坏 {i}...{/i}、或擅自新增 []/{}）或质量异常。请严格保留原文全部控制符、参数占位符与标签一字不改；特别注意 \\n[1] 是角色名占位符、\\n<...> 是人名框标签，绝不是换行符，严禁拆开或丢弃，严禁翻译方括号/花括号内的变量名或标签名。";
     if target_lang.trim().to_ascii_lowercase().starts_with("zh") {
-        format!("{base}同时请将全部条目完整翻译为自然流畅的简体中文：日文假名/汉字角色名（如 プラネッタ、サテラ 等）必须自然音译或意译为中文，严禁改写为英文/罗马音名字（如 Planetta、Satella），严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子、界面词或亲属/职业/身份称谓词（如 Daddy、Father、Uncle、Mom、Doctor、Guard 等必须翻译为中文）。")
+        let mut msg = String::from(base);
+        if any_kana {
+            msg.push_str("同时请将全部条目完整翻译为自然流畅的简体中文：日文假名/汉字角色名（如 プラネッタ、サテラ 等）必须自然音译或意译为中文，严禁改写为英文/罗马音名字（如 Planetta、Satella），严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子、界面词或亲属/职业/身份称谓词（如 Daddy、Father、Uncle、Mom、Doctor、Guard 等必须翻译为中文）。");
+        } else {
+            msg.push_str("同时请将全部条目完整翻译为自然流畅的简体中文，严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子、界面词或亲属/职业/身份称谓词（如 Daddy、Father、Uncle、Mom、Doctor、Guard 等必须翻译为中文）。");
+            if preserve_names {
+                msg.push_str("对于外文（拉丁/西里尔字母）人物专有姓名（包括源自东亚/日文的罗马音人名，如 Mimikami、Yui、Aya、Camila 等），必须原样保留原文，严禁音译或意译为中文。");
+            }
+        }
+        if !violated_names.is_empty() {
+            let mut uniq: Vec<String> = Vec::new();
+            for n in violated_names {
+                let nt = n.trim();
+                if !nt.is_empty() && !uniq.iter().any(|u| u.eq_ignore_ascii_case(nt)) {
+                    uniq.push(nt.to_string());
+                }
+            }
+            if !uniq.is_empty() {
+                msg.push_str(&format!(
+                    "特别注意：上一轮误译或遗漏了以下必须原样保留的角色专名，本次必须逐字原样保留：{}。",
+                    uniq.join("、")
+                ));
+            }
+        }
+        msg
     } else {
         format!("{base}请将全部条目完整且忠实地翻译为目标语言（{target_lang}），严禁原样照抄未翻译语句。")
     }
@@ -2121,15 +2891,61 @@ pub fn build_batch_prompts_with_context(
     term_glossary: &HashMap<String, String>,
     previous_context: &[PreviousContextLine],
 ) -> (String, String) {
+    build_batch_prompts_with_context_and_roster(
+        system_template,
+        source_lang,
+        target_lang,
+        items,
+        term_glossary,
+        previous_context,
+        &[],
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_batch_prompts_with_context_and_roster(
+    system_template: &str,
+    source_lang: &str,
+    target_lang: &str,
+    items: &[BatchTranslateItem],
+    term_glossary: &HashMap<String, String>,
+    previous_context: &[PreviousContextLine],
+    character_roster: &[String],
+    preserve_names: bool,
+) -> (String, String) {
     let effective_src = resolve_effective_source_lang(source_lang, items);
+    let any_kana = items.iter().any(|it| contains_kana(&it.original));
+    let any_foreign = items.iter().any(|it| {
+        latin_word_count(&it.original) > 0
+            || contains_cyrillic(&it.original)
+            || contains_hangul(&it.original)
+    });
+    let decl_ja = source_lang.trim().to_ascii_lowercase().starts_with("ja");
+    let is_ja_source = any_kana || (decl_ja && !any_foreign);
+    let is_zh_target = target_lang.trim().to_ascii_lowercase().starts_with("zh");
+
+    // Sort keys deterministically before matching and capping at 50 terms (case-insensitive match).
+    let mut sorted_glossary: Vec<(&str, &str)> = term_glossary
+        .iter()
+        .filter_map(|(k, v)| {
+            let tk = k.trim();
+            let tv = v.trim();
+            if tk.is_empty() || tv.is_empty() {
+                None
+            } else {
+                Some((tk, tv))
+            }
+        })
+        .collect();
+    sorted_glossary.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(b.0)));
+
     let mut matched_terms: BTreeMap<&str, &str> = BTreeMap::new();
-    for (term, trans) in term_glossary {
-        let tk = term.trim();
-        let tv = trans.trim();
-        if tk.is_empty() || tv.is_empty() {
-            continue;
-        }
-        if items.iter().any(|it| it.original.contains(tk)) {
+    for (tk, tv) in sorted_glossary {
+        if items
+            .iter()
+            .any(|it| contains_term_ci_boundary(&it.original, tk))
+        {
             matched_terms.insert(tk, tv);
             if matched_terms.len() >= 50 {
                 break;
@@ -2138,23 +2954,101 @@ pub fn build_batch_prompts_with_context(
     }
 
     let mut sys = String::new();
-    let base_prompt = system_template.trim();
+    let mut base_prompt = system_template.trim().to_string();
+    if !is_ja_source && base_prompt.contains(PRESERVE_NAMES_PROMPT_RULE) {
+        base_prompt = base_prompt.replace(PRESERVE_NAMES_PROMPT_RULE, PRESERVE_NAMES_FOREIGN_ONLY_RULE);
+    }
     if !base_prompt.is_empty() {
-        sys.push_str(base_prompt);
+        sys.push_str(&base_prompt);
         sys.push_str("\n\n");
     }
-    let zh_rule = if target_lang.trim().to_ascii_lowercase().starts_with("zh") {
-        "\n         4. 目标语言为中文：无论原文是英文、俄文、日文还是混合多语种，均须完整翻译为自然流畅的中文；日文假名/汉字角色名与专有名词必须自然音译或意译为中文，严禁改写为英文/罗马音名字（除非术语表明确指定）；严禁输出日文假名，严禁对普通句子或界面词原样照抄外文。"
+    let zh_rule = if is_zh_target {
+        if is_ja_source {
+            "\n         4. 目标语言为中文：无论原文是英文、俄文、日文还是混合多语种，均须完整翻译为自然流畅的中文；日文假名/汉字角色名与专有名词必须自然音译或意译为中文，严禁改写为英文/罗马音名字（除非术语表明确指定）；严禁输出日文假名，严禁对普通句子或界面词原样照抄外文。"
+        } else {
+            "\n         4. 目标语言为中文：无论原文是英文、俄文还是其他外文，均须完整翻译为自然流畅的中文；严禁输出日文假名，严禁对普通句子或界面词原样照抄外文。"
+        }
     } else {
         ""
+    };
+    let name_tag_rule = if preserve_names && !is_ja_source {
+        "对于 \\n<角色名>/\\name[角色名] 保留外层标签，标签内若为外文人物专名则原样保留，若为亲属称谓/头衔/职业则翻译"
+    } else {
+        "对于 \\n<角色名>/\\name[角色名] 仅翻译标签内需要翻译的文本并保留外层标签（外文专名按人名规则保留）"
     };
     sys.push_str(&format!(
         "源语言: {effective_src}，目标语言: {target_lang}。\n\
          输出要求：\n\
          1. 仅返回合法的 JSON 对象，键名必须与输入 JSON 的数字字符串键名完全一致（例如 \"0\", \"1\"），值为对应译文字符串。\n\
          2. 不要输出 Markdown 代码块标记或任何解释。\n\
-         3. 严格保留全部控制符、变量插值、插件指令与文本标签（如 \\N[1]、\\n[1]、\\P[1]、\\V[1]、\\C[2]、\\I[1]、\\n<角色名>、\\n<\\n[1]>、\\name[...]、\\ruby[...]、\\r[汉字,注音]、\\<、\\>、\\g、\\G、\\FF[...]、\\FFF[...]、\\FH[...]、\\AA[...]、\\cself[0]、\\s[1]、\\v[2]、\\cdb[0:0:0]、\\f[1]、\\@、\\n、[mom]、[r]、%1、%s、{{var}}、{{i}}...{{/i}} 等）及原有换行位置；注意 \\n[数字] 是角色名占位符、\\n<...> 是人名框标签，均不是换行符，严禁将 \\n 与 [数字] 或 <...> 拆开；对于 \\n<日文名>/\\name[日文名] 仅翻译括号内文本并保留外层标签；严禁翻译方括号 [] 或花括号 {{}} 内的变量名/插件参数/标签名，也严禁自行添加原文没有的 [] 或 {{}}。{zh_rule}"
+         3. 严格保留全部控制符、变量插值、插件指令与文本标签（如 \\N[1]、\\n[1]、\\P[1]、\\V[1]、\\C[2]、\\I[1]、\\n<角色名>、\\n<\\n[1]>、\\name[...]、\\ruby[...]、\\r[汉字,注音]、\\<、\\>、\\g、\\G、\\FF[...]、\\FFF[...]、\\FH[...]、\\AA[...]、\\cself[0]、\\s[1]、\\v[2]、\\cdb[0:0:0]、\\f[1]、\\@、\\n、[mom]、[r]、%1、%s、{{var}}、{{i}}...{{/i}} 等）及原有换行位置；注意 \\n[数字] 是角色名占位符、\\n<...> 是人名框标签，均不是换行符，严禁将 \\n 与 [数字] 或 <...> 拆开；{name_tag_rule}；严禁翻译方括号 [] 或花括号 {{}} 内的变量名/插件参数/标签名，也严禁自行添加原文没有的 [] 或 {{}}。{zh_rule}"
     ));
+
+    let speaker_indices: Vec<String> = items
+        .iter()
+        .filter(|it| is_standalone_speaker_context(&it.context))
+        .map(|it| it.index.to_string())
+        .collect();
+    if !speaker_indices.is_empty() {
+        sys.push_str(&format!(
+            "\n\n说话人/角色名条目提示：键 {} 为独立说话人或角色名字段；若为外文人物专名请原样保留，若为亲属称谓、头衔、职业或描述性身份（如 Daddy、Uncle、Cafeteria worker、Random Thot、Professor Burke）请翻译称谓并保留其中的外文专名。",
+            speaker_indices.join(", ")
+        ));
+    }
+
+    if preserve_names && is_zh_target && !character_roster.is_empty() {
+        let mut matched_roster: Vec<String> = Vec::new();
+        let mut seen_r = std::collections::HashSet::new();
+        let mut sorted_roster: Vec<&str> = character_roster
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && is_foreign_proper_name_script(s))
+            .collect();
+        sorted_roster.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+        for rname in sorted_roster {
+            if !seen_r.insert(rname.to_lowercase()) {
+                continue;
+            }
+            if let Some((_, tv)) = lookup_glossary_ci(Some(term_glossary), rname) {
+                if !tv.trim().eq_ignore_ascii_case(rname) {
+                    continue;
+                }
+            }
+            let r_words: Vec<&str> = rname.split_whitespace().collect();
+            let hit_standalone = items.iter().any(|it| {
+                let body = normalize_ws(&strip_control_tokens_keep_wrapper_text_for_mode(
+                    &it.original,
+                    true,
+                    is_renpy_context(&it.context),
+                ));
+                body.eq_ignore_ascii_case(rname)
+            });
+            let is_identity_locked = lookup_glossary_ci(Some(term_glossary), rname)
+                .is_some_and(|(_, tv)| tv.trim().eq_ignore_ascii_case(rname));
+            if r_words.len() == 1
+                && is_ambiguous_common_english_name_word(r_words[0])
+                && !hit_standalone
+                && !is_identity_locked
+            {
+                continue;
+            }
+            if items
+                .iter()
+                .any(|it| contains_term_ci_boundary(&it.original, rname))
+            {
+                matched_roster.push(rname.to_string());
+                if matched_roster.len() >= 40 {
+                    break;
+                }
+            }
+        }
+        if !matched_roster.is_empty() {
+            sys.push_str(&format!(
+                "\n\n本批命中的已知外文角色专名（请原样保留，勿音译或意译；若含称谓/头衔仅翻译称谓部分）：{}\n",
+                matched_roster.join("、")
+            ));
+        }
+    }
 
     if !matched_terms.is_empty() {
         sys.push_str("\n\n术语对照表（命中以下专有名词时必须严格采用指定译名）：\n");
@@ -2179,6 +3073,10 @@ pub fn build_batch_prompts_with_context(
             let tr_s = truncate_context_snippet(&line.translated, 140);
             sys.push_str(&format!("- {orig_s} => {tr_s}\n"));
         }
+    }
+
+    if !is_ja_source && preserve_names && is_zh_target {
+        sys.push_str("\n\n重要提醒：本批为非日文文本，请务必原样保留所有拉丁/西里尔字母人物专有姓名（包括源自东亚/日文的罗马音人名，如 Mimikami、Yui、Aya 等），严禁将其音译或意译为中文汉字（除非上方术语表明确指定了译名）。");
     }
 
     let mut payload = Map::new();
@@ -2648,7 +3546,62 @@ async fn execute_http_async(
     }
 }
 
-async fn translate_chunk_with_temp(
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn translate_batch_recursive_with_backoffs<'a>(
+    provider: &'a AiProviderConfig,
+    api_key: &'a str,
+    system_template: &'a str,
+    source_lang: &'a str,
+    target_lang: &'a str,
+    items: &'a [BatchTranslateItem],
+    term_glossary: &'a HashMap<String, String>,
+    backoffs_ms: &'a [u64],
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<HashMap<usize, String>, CoreError>> + Send + 'a>,
+> {
+    translate_batch_recursive_with_roster(
+        provider,
+        api_key,
+        system_template,
+        source_lang,
+        target_lang,
+        items,
+        term_glossary,
+        &[],
+        &[],
+        true,
+        backoffs_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_batch(
+    provider: &AiProviderConfig,
+    api_key: &str,
+    system_template: &str,
+    source_lang: &str,
+    target_lang: &str,
+    items: &[BatchTranslateItem],
+    term_glossary: &HashMap<String, String>,
+    preserve_character_names: bool,
+) -> Result<BatchTranslateOutput, CoreError> {
+    translate_batch_with_context(
+        provider,
+        api_key,
+        system_template,
+        source_lang,
+        target_lang,
+        items,
+        term_glossary,
+        &[],
+        "",
+        preserve_character_names,
+    )
+    .await
+}
+
+async fn translate_chunk_with_temp_roster(
     provider: &AiProviderConfig,
     api_key: &str,
     system_template: &str,
@@ -2657,9 +3610,11 @@ async fn translate_chunk_with_temp(
     items: &[BatchTranslateItem],
     term_glossary: &HashMap<String, String>,
     previous_context: &[PreviousContextLine],
+    character_roster: &[String],
+    preserve_character_names: bool,
     temp_override: Option<f32>,
 ) -> (Result<HashMap<usize, String>, CoreError>, HashMap<usize, String>, bool) {
-    let (res, partial, truncated) = translate_chunk_with_temp_and_backoffs(
+    let (res, partial, truncated) = translate_chunk_with_temp_and_backoffs_roster(
         provider,
         api_key,
         system_template,
@@ -2668,6 +3623,8 @@ async fn translate_chunk_with_temp(
         items,
         term_glossary,
         previous_context,
+        character_roster,
+        preserve_character_names,
         temp_override,
         &[600, 1500],
     )
@@ -2680,7 +3637,8 @@ async fn translate_chunk_with_temp(
     (mapped, partial, truncated)
 }
 
-async fn translate_chunk_with_temp_and_backoffs(
+#[allow(clippy::too_many_arguments)]
+async fn translate_chunk_with_temp_and_backoffs_roster(
     provider: &AiProviderConfig,
     api_key: &str,
     system_template: &str,
@@ -2689,6 +3647,8 @@ async fn translate_chunk_with_temp_and_backoffs(
     items: &[BatchTranslateItem],
     term_glossary: &HashMap<String, String>,
     previous_context: &[PreviousContextLine],
+    character_roster: &[String],
+    preserve_character_names: bool,
     temp_override: Option<f32>,
     backoffs_ms: &[u64],
 ) -> (Result<HashMap<usize, String>, ChunkError>, HashMap<usize, String>, bool) {
@@ -2696,13 +3656,15 @@ async fn translate_chunk_with_temp_and_backoffs(
     if let Some(t) = temp_override {
         cfg.temperature = t;
     }
-    let (sys, user) = build_batch_prompts_with_context(
+    let (sys, user) = build_batch_prompts_with_context_and_roster(
         system_template,
         source_lang,
         target_lang,
         items,
         term_glossary,
         previous_context,
+        character_roster,
+        preserve_character_names,
     );
     let expected_indices: Vec<usize> = items.iter().map(|it| it.index).collect();
     let mut last_err: Option<ChunkError> = None;
@@ -2803,33 +3765,8 @@ async fn translate_chunk_with_temp_and_backoffs(
     )
 }
 
-#[cfg(test)]
-fn translate_batch_recursive_with_backoffs<'a>(
-    provider: &'a AiProviderConfig,
-    api_key: &'a str,
-    system_template: &'a str,
-    source_lang: &'a str,
-    target_lang: &'a str,
-    items: &'a [BatchTranslateItem],
-    term_glossary: &'a HashMap<String, String>,
-    backoffs_ms: &'a [u64],
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<HashMap<usize, String>, CoreError>> + Send + 'a>,
-> {
-    translate_batch_recursive_with_context_and_backoffs(
-        provider,
-        api_key,
-        system_template,
-        source_lang,
-        target_lang,
-        items,
-        term_glossary,
-        &[],
-        backoffs_ms,
-    )
-}
-
-fn translate_batch_recursive_with_context_and_backoffs<'a>(
+#[allow(clippy::too_many_arguments)]
+fn translate_batch_recursive_with_roster<'a>(
     provider: &'a AiProviderConfig,
     api_key: &'a str,
     system_template: &'a str,
@@ -2838,6 +3775,8 @@ fn translate_batch_recursive_with_context_and_backoffs<'a>(
     items: &'a [BatchTranslateItem],
     term_glossary: &'a HashMap<String, String>,
     previous_context: &'a [PreviousContextLine],
+    character_roster: &'a [String],
+    preserve_character_names: bool,
     backoffs_ms: &'a [u64],
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<HashMap<usize, String>, CoreError>> + Send + 'a>,
@@ -2848,7 +3787,7 @@ fn translate_batch_recursive_with_context_and_backoffs<'a>(
         }
 
         let mut acc: HashMap<usize, String> = HashMap::new();
-        let (res1, partial1, _trunc1) = translate_chunk_with_temp_and_backoffs(
+        let (res1, partial1, _trunc1) = translate_chunk_with_temp_and_backoffs_roster(
             provider,
             api_key,
             system_template,
@@ -2857,6 +3796,8 @@ fn translate_batch_recursive_with_context_and_backoffs<'a>(
             items,
             term_glossary,
             previous_context,
+            character_roster,
+            preserve_character_names,
             None,
             backoffs_ms,
         )
@@ -2889,13 +3830,12 @@ fn translate_batch_recursive_with_context_and_backoffs<'a>(
                     return Ok(acc);
                 }
 
-                // If chunk has > 1 item, split in half to isolate repetition/truncation
                 if remaining.len() > 1 {
                     let mid = remaining.len() / 2;
                     let (left, right) = remaining.split_at(mid);
                     let mut last_split_err: Option<CoreError> = None;
 
-                    match translate_batch_recursive_with_context_and_backoffs(
+                    match translate_batch_recursive_with_roster(
                         provider,
                         api_key,
                         system_template,
@@ -2904,6 +3844,8 @@ fn translate_batch_recursive_with_context_and_backoffs<'a>(
                         left,
                         term_glossary,
                         previous_context,
+                        character_roster,
+                        preserve_character_names,
                         backoffs_ms,
                     )
                     .await
@@ -2912,7 +3854,7 @@ fn translate_batch_recursive_with_context_and_backoffs<'a>(
                         Err(e @ CoreError::AiFatal(_)) => return Err(e),
                         Err(e) => last_split_err = Some(e),
                     }
-                    match translate_batch_recursive_with_context_and_backoffs(
+                    match translate_batch_recursive_with_roster(
                         provider,
                         api_key,
                         system_template,
@@ -2921,6 +3863,8 @@ fn translate_batch_recursive_with_context_and_backoffs<'a>(
                         right,
                         term_glossary,
                         previous_context,
+                        character_roster,
+                        preserve_character_names,
                         backoffs_ms,
                     )
                     .await
@@ -2936,9 +3880,8 @@ fn translate_batch_recursive_with_context_and_backoffs<'a>(
                     return Err(last_split_err.unwrap_or(e1));
                 }
 
-                // Single item fallback: retry once with slightly higher temperature to break repetition
                 let bumped = (provider.temperature + 0.35).clamp(0.45, 0.85);
-                let (res2, partial2, _) = translate_chunk_with_temp_and_backoffs(
+                let (res2, partial2, _) = translate_chunk_with_temp_and_backoffs_roster(
                     provider,
                     api_key,
                     system_template,
@@ -2947,6 +3890,8 @@ fn translate_batch_recursive_with_context_and_backoffs<'a>(
                     &remaining,
                     term_glossary,
                     previous_context,
+                    character_roster,
+                    preserve_character_names,
                     Some(bumped),
                     backoffs_ms,
                 )
@@ -2971,57 +3916,6 @@ fn translate_batch_recursive_with_context_and_backoffs<'a>(
     })
 }
 
-fn translate_batch_recursive<'a>(
-    provider: &'a AiProviderConfig,
-    api_key: &'a str,
-    system_template: &'a str,
-    source_lang: &'a str,
-    target_lang: &'a str,
-    items: &'a [BatchTranslateItem],
-    term_glossary: &'a HashMap<String, String>,
-    previous_context: &'a [PreviousContextLine],
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<HashMap<usize, String>, CoreError>> + Send + 'a>,
-> {
-    translate_batch_recursive_with_context_and_backoffs(
-        provider,
-        api_key,
-        system_template,
-        source_lang,
-        target_lang,
-        items,
-        term_glossary,
-        previous_context,
-        &[600, 1500],
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub async fn translate_batch(
-    provider: &AiProviderConfig,
-    api_key: &str,
-    system_template: &str,
-    source_lang: &str,
-    target_lang: &str,
-    items: &[BatchTranslateItem],
-    term_glossary: &HashMap<String, String>,
-    preserve_character_names: bool,
-) -> Result<BatchTranslateOutput, CoreError> {
-    translate_batch_with_context(
-        provider,
-        api_key,
-        system_template,
-        source_lang,
-        target_lang,
-        items,
-        term_glossary,
-        &[],
-        "",
-        preserve_character_names,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub async fn translate_batch_with_context(
     provider: &AiProviderConfig,
@@ -3034,6 +3928,36 @@ pub async fn translate_batch_with_context(
     previous_context: &[PreviousContextLine],
     prompt_preset: &str,
     preserve_character_names: bool,
+) -> Result<BatchTranslateOutput, CoreError> {
+    translate_batch_with_roster(
+        provider,
+        api_key,
+        system_template,
+        source_lang,
+        target_lang,
+        items,
+        term_glossary,
+        previous_context,
+        prompt_preset,
+        preserve_character_names,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_batch_with_roster(
+    provider: &AiProviderConfig,
+    api_key: &str,
+    system_template: &str,
+    source_lang: &str,
+    target_lang: &str,
+    items: &[BatchTranslateItem],
+    term_glossary: &HashMap<String, String>,
+    previous_context: &[PreviousContextLine],
+    prompt_preset: &str,
+    preserve_character_names: bool,
+    character_roster: &[String],
 ) -> Result<BatchTranslateOutput, CoreError> {
     if items.is_empty() {
         return Ok(BatchTranslateOutput::default());
@@ -3066,7 +3990,7 @@ pub async fn translate_batch_with_context(
         })
         .collect();
 
-    let raw_translations = translate_batch_recursive(
+    let raw_translations = translate_batch_recursive_with_roster(
         provider,
         api_key,
         system_template,
@@ -3075,6 +3999,9 @@ pub async fn translate_batch_with_context(
         &protected_items,
         term_glossary,
         effective_context,
+        character_roster,
+        preserve_character_names,
+        &[600, 1500],
     )
     .await?;
 
@@ -3089,24 +4016,39 @@ pub async fn translate_batch_with_context(
         })
         .collect();
 
+    let mut all_violated_names: Vec<String> = Vec::new();
     let retry_items: Vec<BatchTranslateItem> = items
         .iter()
         .filter(|item| {
             translations.get(&item.index).is_some_and(|tr| {
-                check_translation_quality_issue_with_glossary(
+                let q_issue = check_translation_quality_issue_with_glossary(
                     &item.original,
                     tr,
                     target_lang,
                     &item.context,
                     preserve_character_names,
                     Some(term_glossary),
-                )
-                .is_some()
+                );
+                let name_viol = check_preserved_name_violation(
+                    &item.original,
+                    tr,
+                    target_lang,
+                    &item.context,
+                    preserve_character_names,
+                    character_roster,
+                    Some(term_glossary),
+                );
+                if !name_viol.is_empty() {
+                    all_violated_names.extend(name_viol);
+                    return true;
+                }
+                q_issue.is_some()
             })
         })
         .cloned()
         .collect();
 
+    let mut warnings = HashMap::new();
     if !retry_items.is_empty() {
         let protected_retry_items: Vec<BatchTranslateItem> = retry_items
             .iter()
@@ -3119,12 +4061,18 @@ pub async fn translate_batch_with_context(
                 context: item.context.clone(),
             })
             .collect();
+        let any_kana_retry = retry_items.iter().any(|it| contains_kana(&it.original));
         let retry_sys = format!(
             "{system_template}\n\n{}",
-            build_quality_retry_instruction(target_lang)
+            build_quality_retry_instruction_for_batch(
+                target_lang,
+                preserve_character_names,
+                any_kana_retry,
+                &all_violated_names,
+            )
         );
         let retry_temp = (provider.temperature + 0.15).clamp(0.25, 0.6);
-        let (retry_res, retry_partial, _) = translate_chunk_with_temp(
+        let (retry_res, retry_partial, _) = translate_chunk_with_temp_roster(
             provider,
             api_key,
             &retry_sys,
@@ -3133,6 +4081,8 @@ pub async fn translate_batch_with_context(
             &protected_retry_items,
             term_glossary,
             effective_context,
+            character_roster,
+            preserve_character_names,
             Some(retry_temp),
         )
         .await;
@@ -3149,7 +4099,7 @@ pub async fn translate_batch_with_context(
                     .get(&item.index)
                     .map(|plan| restore_protected_control_codes(plan, new_tr_raw))
                     .unwrap_or_else(|| new_tr_raw.clone());
-                if check_translation_quality_issue_with_glossary(
+                let new_q_ok = check_translation_quality_issue_with_glossary(
                     &item.original,
                     &new_tr,
                     target_lang,
@@ -3157,8 +4107,18 @@ pub async fn translate_batch_with_context(
                     preserve_character_names,
                     Some(term_glossary),
                 )
-                .is_none()
-                {
+                .is_none();
+                let new_name_ok = check_preserved_name_violation(
+                    &item.original,
+                    &new_tr,
+                    target_lang,
+                    &item.context,
+                    preserve_character_names,
+                    character_roster,
+                    Some(term_glossary),
+                )
+                .is_empty();
+                if new_q_ok && new_name_ok {
                     translations.insert(item.index, new_tr);
                     continue;
                 }
@@ -3205,16 +4165,46 @@ pub async fn translate_batch_with_context(
                             translations.remove(&item.index);
                         }
                     }
+                } else {
+                    let final_viol = check_preserved_name_violation(
+                        &item.original,
+                        &existing_tr,
+                        target_lang,
+                        &item.context,
+                        preserve_character_names,
+                        character_roster,
+                        Some(term_glossary),
+                    );
+                    if !final_viol.is_empty() {
+                        if preserve_character_names
+                            && (is_standalone_roster_match(
+                                &item.original,
+                                &item.context,
+                                character_roster,
+                            ) || (is_standalone_speaker_context(&item.context)
+                                && looks_like_standalone_person_name_in_context(
+                                    &item.original,
+                                    &item.context,
+                                )))
+                        {
+                            // Guarantee standalone/wrapped roster names stay verbatim on final attempt
+                            translations.insert(item.index, item.original.clone());
+                        } else {
+                            warnings.insert(
+                                item.index,
+                                format!("character_name_translated: {}", final_viol.join(", ")),
+                            );
+                        }
+                    }
                 }
             }
         }
     }
 
-    let mut warnings = HashMap::new();
     for item in items {
         if let Some(tr) = translations.get(&item.index) {
             if let Some(warn) = check_control_token_mismatch(&item.original, tr) {
-                warnings.insert(item.index, warn);
+                warnings.entry(item.index).or_insert(warn);
             }
         }
     }
@@ -4486,5 +5476,362 @@ mod tests {
         assert_eq!(proj.entries[1].status, TranslationStatus::Machine);
         assert_eq!(proj.entries[2].translated, "锁定 [Name] [Name]");
         assert_eq!(proj.entries[3].translated, "[任务] 欢迎，[player]");
+    }
+
+    #[test]
+    fn commit1_prompt_gating_glossary_bypass_names_and_roster_checks() {
+        // 1. Pure-EN prompt gates anti-romaji lecture & swaps PRESERVE_NAMES_PROMPT_RULE
+        let en_items = vec![
+            BatchTranslateItem {
+                index: 0,
+                original: "Mimikami".into(),
+                context: "renpy.who".into(),
+            },
+            BatchTranslateItem {
+                index: 1,
+                original: "I met Camila and Professor Burke at Shibuya.".into(),
+                context: "renpy.say".into(),
+            },
+        ];
+        let mut glossary = HashMap::new();
+        glossary.insert("dean".into(), "dean".into());
+        glossary.insert("shibuya".into(), "Shibuya".into());
+        let roster = vec![
+            "Camila".to_string(),
+            "Professor Burke".to_string(),
+            "Dean".to_string(),
+            "Grace".to_string(),
+        ];
+        let (sys_en, _) = build_batch_prompts_with_context_and_roster(
+            PRESERVE_NAMES_PROMPT_RULE,
+            "auto",
+            "zh-CN",
+            &en_items,
+            &glossary,
+            &[],
+            &roster,
+            true,
+        );
+        assert!(sys_en.contains(PRESERVE_NAMES_FOREIGN_ONLY_RULE));
+        assert!(!sys_en.contains(PRESERVE_NAMES_PROMPT_RULE));
+        assert!(!sys_en.contains("严禁改写为英文/罗马音名字"));
+        assert!(sys_en.contains("本批为非日文文本"));
+        assert!(sys_en.contains("说话人/角色名条目提示：键 0"));
+        assert!(sys_en.contains("Camila"));
+        assert!(sys_en.contains("Professor Burke"));
+        // Case-insensitive glossary match
+        assert!(sys_en.contains("shibuya => Shibuya"));
+        // Rule 3 no longer assumes 日文名 on non-JA batch
+        assert!(!sys_en.contains("\\n<日文名>"));
+
+        // JA batch keeps anti-romaji rule
+        let ja_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "プラネッタが来た。".into(),
+            context: "drawText".into(),
+        }];
+        let (sys_ja, _) = build_batch_prompts_with_context_and_roster(
+            PRESERVE_NAMES_PROMPT_RULE,
+            "auto",
+            "zh-CN",
+            &ja_items,
+            &HashMap::new(),
+            &[],
+            &[],
+            true,
+        );
+        assert!(sys_ja.contains(PRESERVE_NAMES_PROMPT_RULE));
+        assert!(sys_ja.contains("严禁改写为英文/罗马音名字"));
+
+        // 2. Deterministic sorted 50-term cap
+        let mut big_glossary = HashMap::new();
+        let mut big_text = String::new();
+        for i in 0..60 {
+            let k = format!("term_{i:02}");
+            big_glossary.insert(k.clone(), format!("术语{i:02}"));
+            big_text.push_str(&format!("{k} "));
+        }
+        let big_items = vec![BatchTranslateItem {
+            index: 0,
+            original: big_text,
+            context: "renpy.say".into(),
+        }];
+        let (sys_cap, _) = build_batch_prompts("p", "en", "zh-CN", &big_items, &big_glossary);
+        assert!(sys_cap.contains("term_00 => 术语00"));
+        assert!(sys_cap.contains("term_49 => 术语49"));
+        assert!(!sys_cap.contains("term_50 => 术语50"));
+
+        // 3. Glossary identity bypass FIRST (case-insensitive)
+        let mut id_gloss = HashMap::new();
+        id_gloss.insert("dean".into(), "Dean".into());
+        id_gloss.insert("daddy".into(), "daddy".into());
+        assert_eq!(
+            check_translation_quality_issue_with_glossary(
+                "Dean",
+                "Dean",
+                "zh-CN",
+                "renpy.who",
+                true,
+                Some(&id_gloss)
+            ),
+            None
+        );
+        assert_eq!(
+            check_translation_quality_issue_with_glossary(
+                "Daddy",
+                "Daddy",
+                "zh-CN",
+                "renpy.who",
+                true,
+                Some(&id_gloss)
+            ),
+            None
+        );
+
+        // 4. Stripped-body echo & Ren'Py >32-char / capitalized interpolations
+        assert_eq!(
+            check_translation_quality_issue_with_glossary(
+                "{color=#c55ffc}Camila{/color} [persistent.NameLucy!c] [rew_camila_unlocked_sum] [MC]",
+                "{color=#c55ffc}Camila{/color} [persistent.NameLucy!c] [rew_camila_unlocked_sum] [MC]",
+                "zh-CN",
+                "renpy.text",
+                true,
+                None
+            ),
+            None
+        );
+        let long_interp = "[very_long_persistent_character_variable_name_over_32_chars]";
+        assert_eq!(
+            check_translation_quality_issue_with_glossary(
+                &format!("Hello world {long_interp}"),
+                &format!("Hello world {long_interp}"),
+                "zh-CN",
+                "renpy.say",
+                true,
+                None
+            ),
+            Some("untranslated_echo")
+        );
+        assert!(looks_like_standalone_person_name_in_context(
+            "{color=#c55ffc}Camila{/color} [Name]",
+            "renpy.text"
+        ));
+
+        // 5. Proper names: Cyrillic, accented Latin, 1-3 word, paired, ALL-CAPS
+        for name in [
+            "Иван",
+            "Анна Петрова",
+            "Chloé Laurent",
+            "Mary Jane Watson",
+            "ISABELLA / JILL",
+            "ISABELLA",
+            "ALEXANDER",
+            "Nana Takahashi",
+            "Emily Baker",
+            "Tim Cook",
+            "Son Goku",
+            "Dean Winchester",
+            "Guy Pearce",
+            "Mimikami",
+        ] {
+            assert!(
+                looks_like_standalone_person_name(name),
+                "expected proper name: {name}"
+            );
+        }
+        // Kinship / title / descriptive speakers MUST still translate
+        for role in [
+            "Daddy",
+            "Father",
+            "Uncle",
+            "King Arthur",
+            "Prince Charming",
+            "Professor Burke",
+            "Cafeteria worker",
+            "Prep pledger",
+            "Random Thot",
+            "Hot Gyaru",
+            "START",
+            "PAUSE",
+            "LOCKED",
+        ] {
+            assert!(
+                !looks_like_standalone_person_name(role),
+                "expected non-proper-name: {role}"
+            );
+        }
+
+        // 6. Missing speaker contexts
+        for ctx in [
+            "Map001.E1 char",
+            "event chara",
+            "srpg.unit.name",
+            "srpg.npc.name",
+            "srpg.map.getenemylist",
+            "srpg.map.getallylist",
+            "srpg.restarea.getallylist",
+            "actor.name",
+            "Map001.E2 change_actor_name",
+        ] {
+            assert!(
+                is_standalone_speaker_context(ctx),
+                "expected speaker ctx: {ctx}"
+            );
+        }
+
+        // 7. In-sentence roster, Title+Name tail, and ambiguous-word checks
+        assert_eq!(
+            check_preserved_name_violation(
+                "I met Camila yesterday.",
+                "我昨天遇到了卡米拉。",
+                "zh-CN",
+                "renpy.say",
+                true,
+                &roster,
+                None,
+            ),
+            vec!["Camila".to_string()]
+        );
+        assert!(check_preserved_name_violation(
+            "I met Camila yesterday.",
+            "我昨天遇到了Camila。",
+            "zh-CN",
+            "renpy.say",
+            true,
+            &roster,
+            None,
+        )
+        .is_empty());
+        // Title + Name tail ("Professor Burke" -> "Burke")
+        assert_eq!(
+            check_preserved_name_violation(
+                "Talk to Professor Burke.",
+                "去找伯克教授吧。",
+                "zh-CN",
+                "renpy.say",
+                true,
+                &roster,
+                None,
+            ),
+            vec!["Burke".to_string()]
+        );
+        assert!(check_preserved_name_violation(
+            "Talk to Professor Burke.",
+            "去找Burke教授吧。",
+            "zh-CN",
+            "renpy.say",
+            true,
+            &roster,
+            None,
+        )
+        .is_empty());
+        // Ambiguous single word skipped in-sentence unless identity-locked in glossary
+        assert!(check_preserved_name_violation(
+            "Show some grace to the dean.",
+            "对院长宽容一点。",
+            "zh-CN",
+            "renpy.say",
+            true,
+            &roster,
+            None,
+        )
+        .is_empty());
+        assert_eq!(
+            check_preserved_name_violation(
+                "Ask Dean now.",
+                "现在去问院长。",
+                "zh-CN",
+                "renpy.say",
+                true,
+                &roster,
+                Some(&id_gloss),
+            ),
+            vec!["Dean".to_string()]
+        );
+        // Explicit translation override in term_glossary skips preservation check
+        let mut override_gloss = HashMap::new();
+        override_gloss.insert("Camila".into(), "卡米拉".into());
+        assert!(check_preserved_name_violation(
+            "I met Camila yesterday.",
+            "我昨天遇到了卡米拉。",
+            "zh-CN",
+            "renpy.say",
+            true,
+            &roster,
+            Some(&override_gloss),
+        )
+        .is_empty());
+        // Wrapped standalone roster match
+        assert_eq!(
+            check_preserved_name_violation(
+                "{color=#c55ffc}Camila{/color} [rew_camila_unlocked_sum]",
+                "{color=#c55ffc}卡米拉{/color} [rew_camila_unlocked_sum]",
+                "zh-CN",
+                "renpy.text",
+                true,
+                &roster,
+                None,
+            ),
+            vec!["Camila".to_string()]
+        );
+        assert!(is_standalone_roster_match(
+            "{color=#c55ffc}Camila{/color} [rew_camila_unlocked_sum]",
+            "renpy.text",
+            &roster
+        ));
+    }
+
+    #[tokio::test]
+    async fn translate_batch_with_roster_retries_and_preserves_standalone_verbatim() {
+        let (base_url, calls) = spawn_mock_ai_server(move |idx, _body| {
+            if idx == 0 {
+                (
+                    200,
+                    r#"{"choices":[{"message":{"content":"{\"0\":\"卡米拉\",\"1\":\"我见到了卡米拉。\"}"}}]}"#.to_string(),
+                )
+            } else {
+                // Simulate LLM fixing in-sentence name while stubbornly translating standalone Camila
+                (
+                    200,
+                    r#"{"choices":[{"message":{"content":"{\"0\":\"卡米拉\",\"1\":\"我见到了Camila。\"}"}}]}"#.to_string(),
+                )
+            }
+        })
+        .await;
+        let provider = sample_provider(AiProtocol::OpenAiCompatible, &base_url, "mock-model");
+        let items = vec![
+            BatchTranslateItem {
+                index: 0,
+                original: "Camila".into(),
+                context: "renpy.text".into(),
+            },
+            BatchTranslateItem {
+                index: 1,
+                original: "I saw Camila.".into(),
+                context: "renpy.say".into(),
+            },
+        ];
+        let roster = vec!["Camila".to_string()];
+        let out = translate_batch_with_roster(
+            &provider,
+            "sk-test",
+            PRESERVE_NAMES_PROMPT_RULE,
+            "auto",
+            "zh-CN",
+            &items,
+            &HashMap::new(),
+            &[],
+            "rpg",
+            true,
+            &roster,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(out.translations.get(&0).map(String::as_str), Some("Camila"));
+        assert_eq!(
+            out.translations.get(&1).map(String::as_str),
+            Some("我见到了Camila。")
+        );
     }
 }
