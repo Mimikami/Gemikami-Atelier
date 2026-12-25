@@ -23,10 +23,13 @@ _TRANS = {
     "capture": False,
     "max_captured": 2000,
     "dict": {},
+    "post_sub_dict": {},
     "num_tpl": {},
     "outputs": set(),
     "interp_output_res": [],
     "interp_output_seen": set(),
+    "recent_escaped_pre_sub": {},
+    "recent_escaped_order": [],
     "staged": None,
     "captured": [],
     "captured_set": set(),
@@ -80,12 +83,9 @@ _TRANS = {
     "orig_input": None,
 }
 _NUM_RE = re.compile(r"\d+")
-_PURE_INTERP_RE = re.compile(r"^\s*(?:\[[^\]]+\]\s*)+$")
 _HAS_LETTER_OR_CJK_RE = re.compile(u"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")
 _STRFTIME_SPEC_RE = re.compile(r"%[-#_0^]?([aAbBcdHIjmMpSwWxXyYZ])")
-_RENPY_TAG_OR_INTERP_RE = re.compile(r"\{[^{}]*\}|\[[^\[\]]*\]")
 _RENPY_TAG_ONLY_RE = re.compile(r"\{[^{}]*\}")
-_RENPY_INTERP_ONLY_RE = re.compile(r"(?<!\[)\[[^\[\]]+\](?!\])")
 
 try:
     _TEXT_TYPE = unicode  # Python 2
@@ -126,13 +126,140 @@ def _register_num_template(orig, tr, target_tpl=None):
     (target_tpl if target_tpl is not None else _TRANS["num_tpl"])[okey] = tval
 
 
+def _unescape_renpy_double_brackets(s):
+    return _safe_text(s).replace("[[", "[")
+
+
+def _record_recent_escaped_pre_sub(raw):
+    if isinstance(raw, (list, tuple)):
+        for it in raw:
+            _record_recent_escaped_pre_sub(it)
+        return
+    if not isinstance(raw, (_TEXT_TYPE, bytes)):
+        return
+    txt = _safe_text(raw)
+    if "[[" not in txt:
+        return
+    pk = _unescape_renpy_double_brackets(txt)
+    if not pk or pk == txt:
+        return
+    rec = _TRANS["recent_escaped_pre_sub"]
+    order = _TRANS["recent_escaped_order"]
+    if pk in rec:
+        rec[pk] = txt
+        return
+    rec[pk] = txt
+    order.append(pk)
+    while len(order) > 512:
+        old = order.pop(0)
+        rec.pop(old, None)
+
+
+def _strip_renpy_real_tags_and_interps(txt, keep_escaped=True):
+    if not txt:
+        return ""
+    n = len(txt)
+    i = 0
+    out = []
+    while i < n:
+        ch = txt[i]
+        if ch == "\\" and i + 1 < n and txt[i + 1] in ("[", "]", "{", "}", "\\"):
+            if keep_escaped:
+                out.append(txt[i + 1])
+            i += 2
+            continue
+        if i + 1 < n and ((ch == "[" and txt[i + 1] == "[") or (ch == "{" and txt[i + 1] == "{")):
+            if keep_escaped:
+                out.append(ch)
+            i += 2
+            continue
+        if ch == "[":
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                c2 = txt[j]
+                if c2 == "[":
+                    depth += 1
+                elif c2 == "]":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                i = j
+                continue
+        if ch == "{":
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                c2 = txt[j]
+                if c2 == "{":
+                    depth += 1
+                elif c2 == "}":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _is_pure_renpy_interp_or_tags(txt):
+    s = _safe_text(txt)
+    if not s or not s.strip():
+        return False
+    stripped = _strip_renpy_real_tags_and_interps(s, keep_escaped=True)
+    return not _HAS_LETTER_OR_CJK_RE.search(stripped)
+
+
+def _split_renpy_interps(txt):
+    parts = []
+    cur = []
+    n = len(txt)
+    i = 0
+    found = False
+    while i < n:
+        ch = txt[i]
+        if ch == "\\" and i + 1 < n and txt[i + 1] in ("[", "]", "\\"):
+            cur.append(ch)
+            cur.append(txt[i + 1])
+            i += 2
+            continue
+        if ch == "[" and i + 1 < n and txt[i + 1] == "[":
+            cur.append("[[")
+            i += 2
+            continue
+        if ch == "[":
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                c2 = txt[j]
+                if c2 == "[":
+                    depth += 1
+                elif c2 == "]":
+                    depth -= 1
+                j += 1
+            if depth == 0 and j > i + 2:
+                found = True
+                parts.append("".join(cur))
+                cur = []
+                i = j
+                continue
+        cur.append(ch)
+        i += 1
+    if not found:
+        return None
+    parts.append("".join(cur))
+    return parts
+
+
 def _is_renpy_file_time_text(raw):
     txt = _safe_text(raw)
     if not txt:
         return False
     if "{#file_time}" in txt:
         return True
-    stripped = _RENPY_TAG_OR_INTERP_RE.sub("", txt)
+    stripped = _strip_renpy_real_tags_and_interps(txt, keep_escaped=True)
     specs = _STRFTIME_SPEC_RE.findall(stripped)
     if not specs:
         return False
@@ -148,8 +275,8 @@ def _is_renpy_file_time_text(raw):
 def _parse_renpy_markup(txt):
     brackets = []
     tags = []
-    unbal_br = False
-    unbal_tg = False
+    unclosed_br = False
+    unclosed_tg = False
     n = len(txt)
     i = 0
     br_depth = 0
@@ -173,9 +300,7 @@ def _parse_renpy_markup(txt):
                 i += 1
                 continue
             if ch == "]":
-                if br_depth == 0:
-                    unbal_br = True
-                else:
+                if br_depth > 0:
                     br_depth -= 1
                     if br_depth == 0:
                         brackets.append(txt[br_start:i + 1])
@@ -189,9 +314,7 @@ def _parse_renpy_markup(txt):
                 i += 1
                 continue
             if ch == "}":
-                if tg_depth == 0:
-                    unbal_tg = True
-                else:
+                if tg_depth > 0:
                     tg_depth -= 1
                     if tg_depth == 0:
                         tags.append(txt[tg_start:i + 1])
@@ -199,10 +322,10 @@ def _parse_renpy_markup(txt):
                 continue
         i += 1
     if br_depth > 0:
-        unbal_br = True
+        unclosed_br = True
     if tg_depth > 0:
-        unbal_tg = True
-    return brackets, tags, unbal_br, unbal_tg
+        unclosed_tg = True
+    return brackets, tags, unclosed_br, unclosed_tg
 
 
 def _parse_renpy_tag_name(tok):
@@ -293,30 +416,36 @@ def _register_translated_output(tv, state=None):
     txt = _safe_text(tv)
     if not txt:
         return
-    st["outputs"].add(txt)
-    plain = _RENPY_TAG_ONLY_RE.sub("", txt.replace("{{", "\x00LB\x00")).replace("\x00LB\x00", "{{")
-    if plain and plain != txt:
-        st["outputs"].add(plain)
+    variants = [txt]
+    if "[[" in txt:
+        unesc = _unescape_renpy_double_brackets(txt)
+        if unesc and unesc != txt:
+            variants.append(unesc)
     seen_cand = set()
-    for cand in (txt, plain):
-        if not cand or cand in seen_cand:
-            continue
-        seen_cand.add(cand)
-        if "[" in cand and _RENPY_INTERP_ONLY_RE.search(cand):
-            parts = _RENPY_INTERP_ONLY_RE.split(cand)
-            if len(parts) < 2:
+    for v_txt in variants:
+        st["outputs"].add(v_txt)
+        plain = _RENPY_TAG_ONLY_RE.sub("", v_txt.replace("{{", "\x00LB\x00")).replace("\x00LB\x00", "{{")
+        if plain and plain != v_txt:
+            st["outputs"].add(plain)
+        for cand in (v_txt, plain):
+            if not cand or cand in seen_cand:
                 continue
-            non_ws = sum(len(p.strip()) for p in parts)
-            if non_ws < 3:
-                continue
-            anchor = max(parts, key=lambda p: len(p.strip()))
-            if len(anchor.strip()) < 2:
-                continue
-            key = tuple(parts)
-            if key not in st["interp_output_seen"] and len(st["interp_output_res"]) < 4000:
-                st["interp_output_seen"].add(key)
-                rx = re.compile("^" + ".*?".join([re.escape(p) for p in parts]) + "$", re.DOTALL)
-                st["interp_output_res"].append((anchor, rx))
+            seen_cand.add(cand)
+            if "[" in cand:
+                parts = _split_renpy_interps(cand)
+                if not parts or len(parts) < 2:
+                    continue
+                non_ws = sum(len(p.strip()) for p in parts)
+                if non_ws < 3:
+                    continue
+                anchor = max(parts, key=lambda p: len(p.strip()))
+                if len(anchor.strip()) < 2:
+                    continue
+                key = tuple(parts)
+                if key not in st["interp_output_seen"] and len(st["interp_output_res"]) < 4000:
+                    st["interp_output_seen"].add(key)
+                    rx = re.compile("^" + ".*?".join([re.escape(p) for p in parts]) + "$", re.DOTALL)
+                    st["interp_output_res"].append((anchor, rx))
 
 
 def _is_known_translated_output(val):
@@ -349,7 +478,7 @@ def _record_custom_name(val):
             return False
         if not _HAS_LETTER_OR_CJK_RE.search(s):
             return False
-        if _PURE_INTERP_RE.match(s):
+        if _is_pure_renpy_interp_or_tags(s):
             return False
         low = s.lower()
         if low not in _TRANS["custom_names_lower"]:
@@ -371,7 +500,7 @@ def _record_cast_name(val):
             return False
         if not _HAS_LETTER_OR_CJK_RE.search(s):
             return False
-        if _PURE_INTERP_RE.match(s):
+        if _is_pure_renpy_interp_or_tags(s):
             return False
         low = s.lower()
         if low not in _TRANS["cast_names_lower"]:
@@ -458,12 +587,18 @@ def _strip_balanced_outer_renpy_tag(txt):
     return ("".join(prefix_parts), s[start:end], "".join(suffix_parts))
 
 
-def _lookup_text_only(raw):
+def _queue_capture(txt, ctx):
+    if _TRANS["capture"] and len(_TRANS["captured"]) < _TRANS["max_captured"] and txt not in _TRANS["captured_set"]:
+        _TRANS["captured_set"].add(txt)
+        _TRANS["captured"].append({"original": txt, "context": ctx})
+
+
+def _lookup_text_only(raw, allow_post_sub=False):
     if not _TRANS["enabled"]:
         return raw
     txt = _safe_text(raw)
     stripped = txt.strip()
-    if not stripped or stripped.isdigit() or _is_known_translated_output(txt) or _PURE_INTERP_RE.match(stripped):
+    if not stripped or stripped.isdigit() or _is_known_translated_output(txt):
         return raw
     if stripped.lower() in _TRANS["custom_names_lower"]:
         return raw
@@ -472,6 +607,12 @@ def _lookup_text_only(raw):
     if len(stripped) == 1 and ord(stripped) < 128:
         return raw
     if "{a=edit:" in stripped or ('File "' in stripped and ("Exception:" in stripped or "line " in stripped)):
+        return raw
+    if allow_post_sub:
+        ps_hit = _TRANS["post_sub_dict"].get(txt)
+        if ps_hit is not None:
+            return ps_hit
+    if _is_pure_renpy_interp_or_tags(stripped):
         return raw
     hit = _TRANS["dict"].get(txt)
     if hit and _is_safe_renpy_translation(txt, hit):
@@ -491,12 +632,12 @@ def _lookup_text_only(raw):
     return raw
 
 
-def _translate_text(raw, ctx="renpy"):
+def _translate_text(raw, ctx="renpy", allow_post_sub=False):
     if not _TRANS["enabled"]:
         return raw
     txt = _safe_text(raw)
     stripped = txt.strip()
-    if not stripped or stripped.isdigit() or _is_known_translated_output(txt) or _PURE_INTERP_RE.match(stripped):
+    if not stripped or stripped.isdigit() or _is_known_translated_output(txt):
         return raw
     if stripped.lower() in _TRANS["custom_names_lower"]:
         return raw
@@ -505,6 +646,16 @@ def _translate_text(raw, ctx="renpy"):
     if len(stripped) == 1 and ord(stripped) < 128:
         return raw
     if "{a=edit:" in stripped or ('File "' in stripped and ("Exception:" in stripped or "line " in stripped)):
+        return raw
+    if allow_post_sub:
+        ps_hit = _TRANS["post_sub_dict"].get(txt)
+        if ps_hit is not None:
+            _TRANS["hits"] += 1
+            if ctx == "renpy.say":
+                pre_orig = _TRANS["recent_escaped_pre_sub"].get(txt, txt)
+                _record_recent_shown(pre_orig, ps_hit)
+            return ps_hit
+    if _is_pure_renpy_interp_or_tags(stripped):
         return raw
     hit = _TRANS["dict"].get(txt)
     if hit and _is_safe_renpy_translation(txt, hit):
@@ -528,9 +679,12 @@ def _translate_text(raw, ctx="renpy"):
                     _record_recent_shown(txt, out)
                 return out
     _TRANS["misses"] += 1
-    if _TRANS["capture"] and len(_TRANS["captured"]) < _TRANS["max_captured"] and txt not in _TRANS["captured_set"]:
-        _TRANS["captured_set"].add(txt)
-        _TRANS["captured"].append({"original": txt, "context": ctx})
+    if allow_post_sub and txt in _TRANS["recent_escaped_pre_sub"]:
+        pre_orig = _TRANS["recent_escaped_pre_sub"][txt]
+        if pre_orig not in _TRANS["dict"]:
+            _queue_capture(pre_orig, ctx)
+        return raw
+    _queue_capture(txt, ctx)
     return raw
 
 
@@ -560,7 +714,7 @@ def _is_untranslated_lookahead_candidate(raw):
         not stripped
         or stripped.isdigit()
         or _is_known_translated_output(txt)
-        or _PURE_INTERP_RE.match(stripped)
+        or _is_pure_renpy_interp_or_tags(stripped)
         or _is_renpy_file_time_text(txt)
     ):
         return False
@@ -683,6 +837,8 @@ def _walk_renpy_ast(start_node, script_obj, r, max_lines, base_dist, branch_peek
         if raw is None:
             return
         txt = _safe_text(raw)
+        if "[[" in txt:
+            _record_recent_escaped_pre_sub(txt)
         if not _is_untranslated_lookahead_candidate(txt) or txt in out_seen:
             return
         out_seen.add(txt)
@@ -953,8 +1109,10 @@ def _screen_text_needs_capture(raw):
         or stripped.isdigit()
         or _is_known_translated_output(txt)
         or txt in _TRANS["dict"]
+        or txt in _TRANS["post_sub_dict"]
+        or txt in _TRANS["recent_escaped_pre_sub"]
         or txt in _TRANS["captured_set"]
-        or _PURE_INTERP_RE.match(stripped)
+        or _is_pure_renpy_interp_or_tags(stripped)
         or _is_renpy_file_time_text(txt)
     ):
         return False
@@ -999,9 +1157,10 @@ def _has_renpy_interp(val):
         return False
     if not isinstance(val, (_TEXT_TYPE, bytes)):
         return False
-    txt = _safe_text(val).replace("[[", "")
-    l_idx = txt.find("[")
-    return l_idx != -1 and txt.find("]", l_idx + 1) != -1
+    txt = _safe_text(val)
+    if "[" not in txt:
+        return False
+    return _split_renpy_interps(txt) is not None
 
 
 def _is_okm_font_name(name):
@@ -1148,13 +1307,13 @@ def _track_live_text(text_obj):
     live.append(ref)
 
 
-def _translate_renpy_text_arg(text_arg, ctx="renpy.text", capture=True):
+def _translate_renpy_text_arg(text_arg, ctx="renpy.text", capture=True, allow_post_sub=False):
     if isinstance(text_arg, (list, tuple)):
         changed = False
         out_list = []
         for item in text_arg:
             if isinstance(item, (_TEXT_TYPE, bytes)):
-                tr_item = _translate_renpy_text_arg(item, ctx, capture)
+                tr_item = _translate_renpy_text_arg(item, ctx, capture, allow_post_sub)
                 if tr_item != item:
                     changed = True
                 out_list.append(tr_item)
@@ -1167,14 +1326,14 @@ def _translate_renpy_text_arg(text_arg, ctx="renpy.text", capture=True):
         return text_arg
     if _is_renpy_file_time_text(text_arg):
         return text_arg
-    tr = _translate_text(text_arg, ctx) if capture else _lookup_text_only(text_arg)
+    tr = _translate_text(text_arg, ctx, allow_post_sub) if capture else _lookup_text_only(text_arg, allow_post_sub)
     if tr != text_arg:
         return tr
     txt = _safe_text(text_arg)
     peeled = _strip_balanced_outer_renpy_tag(txt)
     if peeled:
         prefix, inner, suffix = peeled
-        tr_inner = _translate_text(inner, ctx) if capture else _lookup_text_only(inner)
+        tr_inner = _translate_text(inner, ctx, allow_post_sub) if capture else _lookup_text_only(inner, allow_post_sub)
         if tr_inner != inner:
             wrapped = prefix + _safe_text(tr_inner) + suffix
             _register_translated_output(wrapped)
@@ -1182,8 +1341,8 @@ def _translate_renpy_text_arg(text_arg, ctx="renpy.text", capture=True):
     return text_arg
 
 
-def _lookup_renpy_text_arg(text_arg):
-    return _translate_renpy_text_arg(text_arg, "renpy.lookup", False)
+def _lookup_renpy_text_arg(text_arg, allow_post_sub=False):
+    return _translate_renpy_text_arg(text_arg, "renpy.lookup", False, allow_post_sub)
 
 
 def _is_main_thread():
@@ -1918,7 +2077,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
             is_std = ks in _STD_SCOPE_KEYS
             if not is_std:
                 if _TRANS["enabled"]:
-                    if ks not in orig_map and _lookup_renpy_text_arg(cur_v) == cur_v:
+                    if ks not in orig_map and _lookup_renpy_text_arg(cur_v, allow_post_sub=True) == cur_v:
                         continue
                 elif ks not in orig_map:
                     continue
@@ -1926,7 +2085,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                 orig_map[ks] = cur_v
             base_v = orig_map.get(ks, cur_v)
             if _TRANS["enabled"]:
-                tr_v = _lookup_renpy_text_arg(base_v)
+                tr_v = _lookup_renpy_text_arg(base_v, allow_post_sub=True)
                 if tr_v != cur_v:
                     scope_dict[k] = tr_v
                     changed_local = True
@@ -1946,7 +2105,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                         pass
                 base_cap = getattr(item, "_okm_orig_caption", cap)
                 if _TRANS["enabled"]:
-                    tr_cap = _lookup_renpy_text_arg(base_cap)
+                    tr_cap = _lookup_renpy_text_arg(base_cap, allow_post_sub=True)
                     if tr_cap != cap:
                         try:
                             item.caption = tr_cap
@@ -2008,7 +2167,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                         if isinstance(bv, (_TEXT_TYPE, bytes)) and _is_known_translated_output(bv):
                             bv = av
                         if _TRANS["enabled"]:
-                            tv = _lookup_renpy_text_arg(bv)
+                            tv = _lookup_renpy_text_arg(bv, allow_post_sub=True)
                             new_args.append(tv)
                             if tv != av:
                                 args_changed = True
@@ -2081,10 +2240,11 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                             t_obj._okm_orig_text = orig_t
                         except Exception:
                             pass
-            if orig_t is None or getattr(t_obj, "_okm_has_interp", False) or _has_renpy_interp(orig_t):
+            has_ps_hit = isinstance(orig_t, (_TEXT_TYPE, bytes)) and _safe_text(orig_t) in _TRANS["post_sub_dict"]
+            if orig_t is None or (not has_ps_hit and (getattr(t_obj, "_okm_has_interp", False) or _has_renpy_interp(orig_t))):
                 continue
             if _TRANS["enabled"]:
-                desired = _lookup_renpy_text_arg(orig_t)
+                desired = _lookup_renpy_text_arg(orig_t, allow_post_sub=True)
                 if desired != orig_t and not _text_equals(cur_t, desired):
                     try:
                         t_obj._okm_applied_tr = desired
@@ -2335,7 +2495,8 @@ def _install_translation_hooks():
             if _TRANS["enabled"] and not _TRANS["in_hook"]:
                 _TRANS["in_hook"] = True
                 try:
-                    return _translate_renpy_text_arg(res, "renpy.string")
+                    _record_recent_escaped_pre_sub(res)
+                    return _translate_renpy_text_arg(res, "renpy.string", True, False)
                 finally:
                     _TRANS["in_hook"] = False
             return res
@@ -2386,10 +2547,10 @@ def _install_translation_hooks():
                         who = _resolve_renpy_active_lang(who)
                         if isinstance(who, (_TEXT_TYPE, bytes)):
                             resolved_who = _safe_text(who).strip()
-                        who = _translate_renpy_text_arg(who, "renpy.who")
+                        who = _translate_renpy_text_arg(who, "renpy.who", True, True)
                     if what is not None:
                         what = _resolve_renpy_active_lang(what)
-                        what = _translate_renpy_text_arg(what, "renpy.say")
+                        what = _translate_renpy_text_arg(what, "renpy.say", True, True)
                 finally:
                     _TRANS["in_hook"] = False
                 if _TRANS["in_do_display"] <= 0:
@@ -2419,10 +2580,10 @@ def _install_translation_hooks():
                         who = _resolve_renpy_active_lang(who)
                         if isinstance(who, (_TEXT_TYPE, bytes)):
                             resolved_who = _safe_text(who).strip()
-                        who = _translate_renpy_text_arg(who, "renpy.who")
+                        who = _translate_renpy_text_arg(who, "renpy.who", True, True)
                     if what is not None:
                         what = _resolve_renpy_active_lang(what)
-                        what = _translate_renpy_text_arg(what, "renpy.say")
+                        what = _translate_renpy_text_arg(what, "renpy.say", True, True)
                 finally:
                     _TRANS["in_hook"] = False
                 _capture_renpy_lookahead(start_at_current=False)
@@ -3402,7 +3563,9 @@ def __okm_renpy_dispatch(method, params_json):
                 if params.get("replace"):
                     _TRANS["staged"] = {
                         "tx_id": tx_id,
+                        "is_replace": True,
                         "dict": {},
+                        "post_sub_dict": {},
                         "num_tpl": {},
                         "outputs": set(),
                         "interp_output_res": [],
@@ -3424,15 +3587,25 @@ def __okm_renpy_dispatch(method, params_json):
                             rejected_unsafe += 1
                             continue
                         st_buf["dict"][tk] = tv
+                        if "[[" in tk:
+                            pk = _unescape_renpy_double_brackets(tk)
+                            if pk and pk != tk:
+                                pv = _unescape_renpy_double_brackets(tv)
+                                st_buf["post_sub_dict"][pk] = pv
+                                _register_translated_output(pv, st_buf)
                         _register_num_template(tk, tv, st_buf["num_tpl"])
                         _register_translated_output(tv, st_buf)
                         added += 1
                 if params.get("commit"):
                     _TRANS["dict"] = st_buf["dict"]
+                    _TRANS["post_sub_dict"] = st_buf["post_sub_dict"]
                     _TRANS["num_tpl"] = st_buf["num_tpl"]
                     _TRANS["outputs"] = st_buf["outputs"]
                     _TRANS["interp_output_res"] = st_buf["interp_output_res"]
                     _TRANS["interp_output_seen"] = st_buf["interp_output_seen"]
+                    if st_buf.get("is_replace"):
+                        _TRANS["recent_escaped_pre_sub"].clear()
+                        _TRANS["recent_escaped_order"][:] = []
                     _TRANS["staged"] = None
                     if _TRANS["enabled"] and not silent:
                         _install_periodic_pump(_get_renpy())
@@ -3467,10 +3640,13 @@ def __okm_renpy_dispatch(method, params_json):
                 if params.get("replace"):
                     _TRANS["staged"] = None
                     _TRANS["dict"].clear()
+                    _TRANS["post_sub_dict"].clear()
                     _TRANS["num_tpl"].clear()
                     _TRANS["outputs"].clear()
                     _TRANS["interp_output_res"][:] = []
                     _TRANS["interp_output_seen"].clear()
+                    _TRANS["recent_escaped_pre_sub"].clear()
+                    _TRANS["recent_escaped_order"][:] = []
                 incoming = params.get("entries") or {}
                 added = 0
                 rejected_unsafe = 0
@@ -3482,6 +3658,12 @@ def __okm_renpy_dispatch(method, params_json):
                             rejected_unsafe += 1
                             continue
                         _TRANS["dict"][tk] = tv
+                        if "[[" in tk:
+                            pk = _unescape_renpy_double_brackets(tk)
+                            if pk and pk != tk:
+                                pv = _unescape_renpy_double_brackets(tv)
+                                _TRANS["post_sub_dict"][pk] = pv
+                                _register_translated_output(pv)
                         _register_num_template(tk, tv)
                         _register_translated_output(tv)
                         added += 1

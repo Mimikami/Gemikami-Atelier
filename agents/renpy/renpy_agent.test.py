@@ -1602,4 +1602,181 @@ finally:
         renpy_mod.get_screen = orig_get_screen
     renpy_agent._TRANS["deferred_restart_for_input"] = False
 
+# 9) Escaped double brackets [[ / {{, post_sub_dict, recent_escaped_pre_sub, and live refresh
+# 9a) Markup safety: stray ] / } must not mask real EOF unclosed [ / { on [[...]/{{...} lines
+assert renpy_agent._is_safe_renpy_translation(
+    "[[We want you! {b}Yay!{/b}]", "[[我们要你！{b}耶！{/b}]"
+) is True
+assert renpy_agent._is_safe_renpy_translation("[[Hello]", "[[你好] [未闭合") is False
+assert renpy_agent._is_safe_renpy_translation("{{ok}", "{{好} {未闭合") is False
+
+# 9b) Scanner-based pure interp/tags, file-time, and interp detection
+assert renpy_agent._is_pure_renpy_interp_or_tags("[[We want you! {b}Yay!{/b}]") is False
+assert renpy_agent._is_pure_renpy_interp_or_tags("[[beep]") is False
+assert renpy_agent._is_pure_renpy_interp_or_tags("{{ok}") is False
+assert renpy_agent._is_pure_renpy_interp_or_tags(r"\[CLICK!]") is False
+assert renpy_agent._is_pure_renpy_interp_or_tags(r"\{bold}") is False
+assert renpy_agent._is_pure_renpy_interp_or_tags("[a if b else c]") is True
+assert renpy_agent._is_pure_renpy_interp_or_tags("[player_name]") is True
+assert renpy_agent._is_pure_renpy_interp_or_tags("[[[player_name]]") is True
+assert renpy_agent._is_pure_renpy_interp_or_tags("[items[0]]") is True
+
+assert renpy_agent._is_renpy_file_time_text("%H:%M [[note]") is False
+assert renpy_agent._is_renpy_file_time_text("%H:%M {{note}") is False
+assert renpy_agent._is_renpy_file_time_text(r"%H:%M \[note]") is False
+assert renpy_agent._is_renpy_file_time_text(r"%H:%M \{note}") is False
+assert renpy_agent._is_renpy_file_time_text("%H:%M [note]") is True
+assert renpy_agent._is_renpy_file_time_text("{#file_time}%H:%M") is True
+
+assert renpy_agent._has_renpy_interp("[[[player_name]]") is True
+assert renpy_agent._has_renpy_interp("[[We want you!]") is False
+assert renpy_agent._has_renpy_interp("[[We want you! {b}Yay!{/b}]") is False
+assert renpy_agent._has_renpy_interp(r"\[not_interp]") is False
+assert renpy_agent._has_renpy_interp("[[Notice] [player_name]") is True
+
+# 9c) Uncached capture dedup: translate_string -> do_display & AST lookahead -> do_display
+call_rpc("translation.setEntries", {"replace": True, "entries": {}, "silent": True})
+call_rpc("translation.pollCaptured", {"limit": 500})
+tv_pre = "TV: [[HONEYBEE: Don't miss it!]"
+tv_post = "TV: [HONEYBEE: Don't miss it!]"
+mari_pre = "[[We want you! {b}Yay!{/b}]"
+mari_post = "[We want you! {b}Yay!{/b}]"
+
+assert renpy_tr_mod.translate_string(tv_pre) == tv_pre
+assert tv_post in renpy_agent._TRANS["recent_escaped_pre_sub"]
+assert renpy_agent._screen_text_needs_capture(tv_post) is False
+assert renpy_agent._screen_text_needs_capture(mari_pre) is True
+assert renpy_agent._screen_text_needs_capture(mari_post) is False
+
+assert renpy_char_mod.ADVCharacter().do_display("Mari", tv_post).text == tv_post
+assert renpy_tr_mod.translate_string(mari_pre) == mari_pre
+assert renpy_char_mod.ADVCharacter().do_display("Mari", mari_post).text == mari_post
+
+polled_esc = call_rpc("translation.pollCaptured", {"limit": 100})
+esc_origs = [it["original"] for it in polled_esc["items"]]
+assert tv_pre in esc_origs, esc_origs
+assert tv_post not in esc_origs, esc_origs
+assert mari_pre in esc_origs, esc_origs
+assert mari_post not in esc_origs, esc_origs
+
+# AST lookahead populates recent_escaped_pre_sub even without translate_string first
+la_pre = "News: [[FLASH: Update soon!]"
+la_post = "News: [FLASH: Update soon!]"
+class Say(object):
+    filename = "esc.rpy"
+    name = "esc_say_1"
+    who = None
+    what = la_pre
+    next = None
+la_out = []
+renpy_agent._walk_renpy_ast(Say(), None, renpy_mod, 5, 0, 0, 0, set(), [], [0], la_out, set())
+assert any(it["original"] == la_pre for it in la_out), la_out
+assert la_post in renpy_agent._TRANS["recent_escaped_pre_sub"]
+assert renpy_agent._screen_text_needs_capture(la_post) is False
+assert renpy_char_mod.ADVCharacter().do_display("TV", la_post).text == la_post
+polled_la = call_rpc("translation.pollCaptured", {"limit": 100})
+la_origs = [it["original"] for it in polled_la["items"]]
+assert la_pre in la_origs, la_origs
+assert la_post not in la_origs, la_origs
+
+# 9d) recent_escaped_pre_sub bounded at 512
+for _idx in range(600):
+    renpy_agent._record_recent_escaped_pre_sub("Msg %d: [[TAG]" % _idx)
+assert len(renpy_agent._TRANS["recent_escaped_pre_sub"]) == 512
+assert len(renpy_agent._TRANS["recent_escaped_order"]) == 512
+assert "Msg 0: [TAG]" not in renpy_agent._TRANS["recent_escaped_pre_sub"]
+assert "Msg 599: [TAG]" in renpy_agent._TRANS["recent_escaped_pre_sub"]
+
+# 9e) Uncached live-refresh ADVCharacter.__call__ simulation + staged setEntries + unsafe reject
+mari_pre_tr = "[[我们要你！{b}耶！{/b}]"
+mari_post_tr = "[我们要你！{b}耶！{/b}]"
+tv_pre_tr = "电视：[[蜜蜂：别错过！]"
+tv_post_tr = "电视：[蜜蜂：别错过！]"
+unsafe_pre = "[[Bad test]"
+unsafe_tr = "[[坏译文] [未闭合"
+
+# Spawn uncached Text widget + say screen holding post-sub text (as Ren'Py does before translation finishes)
+class _EscScreen(object):
+    def __init__(self, what_txt, text_widget):
+        self.screen = object()
+        self.screen_name = "say"
+        self.scope = {"screen_name": "say", "what": what_txt, "who": "Mari", "_kwargs": {"what": what_txt}, "_args": [what_txt]}
+        self.widgets = {"what": text_widget}
+        self.children = [text_widget]
+
+uncached_what_widget = renpy_text_mod.Text(mari_post, id="what")
+uncached_what_widget._okm_has_interp = True
+uncached_what_widget._okm_orig_text = mari_post
+esc_scr = _EscScreen(mari_post, uncached_what_widget)
+
+orig_ctx_esc = renpy_mod.game.context
+class _EscSceneLists(object):
+    def __init__(self, screens):
+        self.layers = {"screens": [MockSLE(d) for d in screens]}
+    def get_all_displayables(self):
+        return []
+class _EscCtx(object):
+    def __init__(self, screens):
+        self.scene_lists = _EscSceneLists(screens)
+renpy_mod.game.context = lambda: _EscCtx([esc_scr])
+try:
+    # Staged replace loads valid [[ entries and rejects unsafe [[ entry
+    st_res = call_rpc("translation.setEntries", {
+        "txId": "esc-tx-1",
+        "staged": True,
+        "replace": True,
+        "commit": True,
+        "silent": True,
+        "entries": {
+            "Mari": "Mari",
+            "TV": "电视",
+            mari_pre: mari_pre_tr,
+            tv_pre: tv_pre_tr,
+            unsafe_pre: unsafe_tr,
+        },
+    })
+    assert st_res["rejectedUnsafe"] == 1
+    assert mari_post in renpy_agent._TRANS["post_sub_dict"]
+    assert renpy_agent._TRANS["post_sub_dict"][mari_post] == mari_post_tr
+    assert "[Bad test]" not in renpy_agent._TRANS["post_sub_dict"]
+    assert mari_post_tr in renpy_agent._TRANS["outputs"]
+    assert renpy_agent._is_known_translated_output(mari_post_tr) is True
+
+    # translate_string uses allow_post_sub=False (must NOT translate single-[ post-sub)
+    assert renpy_tr_mod.translate_string(mari_post) == mari_post
+    assert renpy_tr_mod.translate_string(mari_pre) == mari_pre_tr
+
+    # Live refresh must NOT skip orig_t in post_sub_dict even with _okm_has_interp=True
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert uncached_what_widget.text == mari_post_tr, uncached_what_widget.text
+    assert esc_scr.scope["what"] == mari_post_tr, esc_scr.scope["what"]
+    assert esc_scr.scope["_kwargs"]["what"] == mari_post_tr, esc_scr.scope["_kwargs"]
+    assert esc_scr.scope["_args"][0] == mari_post_tr, esc_scr.scope["_args"]
+
+    # Cached zero-backflow ADVCharacter.__call__ simulation (do_display -> display_say -> Text)
+    call_rpc("translation.pollCaptured", {"limit": 500})
+    hits_before = renpy_agent._TRANS["hits"]
+    misses_before = renpy_agent._TRANS["misses"]
+    cached_t = renpy_char_mod.ADVCharacter().do_display("Mari", mari_post)
+    assert cached_t.text == mari_post_tr, cached_t.text
+    assert renpy_agent._TRANS["hits"] >= hits_before + 1
+    assert renpy_agent._TRANS["misses"] == misses_before
+    # Post-sub TV hit as well (and backflow of translated output produces zero captures)
+    cached_tv = renpy_char_mod.ADVCharacter().do_display("TV", tv_post)
+    assert cached_tv.text == tv_post_tr, cached_tv.text
+    assert renpy_char_mod.display_say("Mari", mari_post_tr).text == mari_post_tr
+    assert renpy_agent._screen_text_needs_capture(mari_post_tr) is False
+    assert renpy_agent._screen_text_needs_capture(tv_post_tr) is False
+    polled_after = call_rpc("translation.pollCaptured", {"limit": 100})
+    assert polled_after["items"] == [], polled_after["items"]
+
+    # replace=True resets post_sub_dict and recent_escaped_pre_sub
+    renpy_agent._record_recent_escaped_pre_sub("Reset check: [[X]")
+    assert "Reset check: [X]" in renpy_agent._TRANS["recent_escaped_pre_sub"]
+    call_rpc("translation.setEntries", {"replace": True, "entries": {}, "silent": True})
+    assert renpy_agent._TRANS["post_sub_dict"] == {}
+    assert renpy_agent._TRANS["recent_escaped_pre_sub"] == {}
+finally:
+    renpy_mod.game.context = orig_ctx_esc
+
 print("renpy_agent.test.py: ALL TESTS PASSED")
