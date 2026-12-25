@@ -69,10 +69,19 @@ _TRANS = {
     "last_preloaded_scene": "",
     "current_label": "",
     "recent_shown": [],
+    "custom_names": [],
+    "custom_names_lower": set(),
+    "cast_names": [],
+    "cast_names_lower": set(),
+    "reported_roster": set(),
+    "active_say_who": None,
+    "active_say_what": None,
+    "input_editable_state": {},
+    "orig_input": None,
 }
 _NUM_RE = re.compile(r"\d+")
 _PURE_INTERP_RE = re.compile(r"^\s*(?:\[[^\]]+\]\s*)+$")
-_OUTER_TAG_RE = re.compile(r"^((?:\{[^}/][^}]*\})+)(.*?)((?:\{/[^}]+\})+)$", re.DOTALL)
+_HAS_LETTER_OR_CJK_RE = re.compile(u"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")
 _STRFTIME_SPEC_RE = re.compile(r"%[-#_0^]?([aAbBcdHIjmMpSwWxXyYZ])")
 _RENPY_TAG_OR_INTERP_RE = re.compile(r"\{[^{}]*\}|\[[^\[\]]*\]")
 _RENPY_TAG_ONLY_RE = re.compile(r"\{[^{}]*\}")
@@ -329,12 +338,124 @@ def _is_known_translated_output(val):
     return False
 
 
+def _record_custom_name(val):
+    try:
+        if not isinstance(val, (_TEXT_TYPE, bytes)):
+            return False
+        s = _safe_text(val).strip()
+        if len(s) < 2 or len(s) > 40:
+            return False
+        if "\n" in s or "\r" in s:
+            return False
+        if not _HAS_LETTER_OR_CJK_RE.search(s):
+            return False
+        if _PURE_INTERP_RE.match(s):
+            return False
+        low = s.lower()
+        if low not in _TRANS["custom_names_lower"]:
+            _TRANS["custom_names_lower"].add(low)
+            _TRANS["custom_names"].append(s)
+        return True
+    except Exception:
+        return False
+
+
+def _record_cast_name(val):
+    try:
+        if not isinstance(val, (_TEXT_TYPE, bytes)):
+            return False
+        s = _safe_text(val).strip()
+        if not s or len(s) > 48 or s.isdigit():
+            return False
+        if "\n" in s or "\r" in s:
+            return False
+        if not _HAS_LETTER_OR_CJK_RE.search(s):
+            return False
+        if _PURE_INTERP_RE.match(s):
+            return False
+        low = s.lower()
+        if low not in _TRANS["cast_names_lower"]:
+            _TRANS["cast_names_lower"].add(low)
+            _TRANS["cast_names"].append(s)
+        return True
+    except Exception:
+        return False
+
+
+def _is_renpy_predicting(r):
+    try:
+        disp = getattr(r, "display", None) if r is not None else None
+        pred_mod = (getattr(disp, "predict", None) if disp is not None else None) or sys.modules.get("renpy.display.predict")
+        if pred_mod is not None and bool(getattr(pred_mod, "predicting", False)):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _strip_balanced_outer_renpy_tag(txt):
+    s = _safe_text(txt)
+    if not s or not s.startswith("{"):
+        return None
+    n = len(s)
+    prefix_parts = []
+    suffix_parts = []
+    start = 0
+    end = n
+    while start < end and s[start] == "{":
+        close_idx = s.find("}", start + 1, end)
+        if close_idx <= start + 1:
+            break
+        open_tok = s[start:close_idx + 1]
+        inner_tok = open_tok[1:-1].strip()
+        if not inner_tok or inner_tok.startswith("/") or inner_tok.startswith("{"):
+            break
+        # Extract tag name before '=' or ':' or whitespace
+        m_name = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", inner_tok)
+        if not m_name:
+            break
+        tag_name = m_name.group(1)
+        close_tok = "{/" + tag_name + "}"
+        # Scan balanced occurrences of tag_name inside [close_idx+1, end)
+        pos = close_idx + 1
+        depth = 1
+        matched_close_start = -1
+        while pos < end:
+            next_open = s.find("{", pos, end)
+            if next_open == -1:
+                break
+            next_close = s.find("}", next_open + 1, end)
+            if next_close == -1:
+                break
+            tok_body = s[next_open + 1:next_close].strip()
+            if tok_body == "/" + tag_name:
+                depth -= 1
+                if depth == 0:
+                    matched_close_start = next_open
+                    matched_close_end = next_close + 1
+                    break
+            elif re.match(r"^" + re.escape(tag_name) + r"(?:[=:\s]|$)", tok_body):
+                depth += 1
+            pos = next_close + 1
+        if matched_close_start == -1 or matched_close_end != end:
+            break
+        prefix_parts.append(open_tok)
+        suffix_parts.insert(0, close_tok)
+        start = close_idx + 1
+        end = matched_close_start
+    if not prefix_parts:
+        return None
+    return ("".join(prefix_parts), s[start:end], "".join(suffix_parts))
+
+
 def _lookup_text_only(raw):
     if not _TRANS["enabled"]:
         return raw
     txt = _safe_text(raw)
     stripped = txt.strip()
     if not stripped or stripped.isdigit() or _is_known_translated_output(txt) or _PURE_INTERP_RE.match(stripped):
+        return raw
+    if stripped.lower() in _TRANS["custom_names_lower"]:
         return raw
     if _is_renpy_file_time_text(txt):
         return raw
@@ -366,6 +487,8 @@ def _translate_text(raw, ctx="renpy"):
     txt = _safe_text(raw)
     stripped = txt.strip()
     if not stripped or stripped.isdigit() or _is_known_translated_output(txt) or _PURE_INTERP_RE.match(stripped):
+        return raw
+    if stripped.lower() in _TRANS["custom_names_lower"]:
         return raw
     if _is_renpy_file_time_text(txt):
         return raw
@@ -1038,12 +1161,12 @@ def _translate_renpy_text_arg(text_arg, ctx="renpy.text", capture=True):
     if tr != text_arg:
         return tr
     txt = _safe_text(text_arg)
-    m = _OUTER_TAG_RE.match(txt)
-    if m:
-        inner = m.group(2)
+    peeled = _strip_balanced_outer_renpy_tag(txt)
+    if peeled:
+        prefix, inner, suffix = peeled
         tr_inner = _translate_text(inner, ctx) if capture else _lookup_text_only(inner)
         if tr_inner != inner:
-            wrapped = m.group(1) + _safe_text(tr_inner) + m.group(3)
+            wrapped = prefix + _safe_text(tr_inner) + suffix
             _register_translated_output(wrapped)
             return wrapped
     return text_arg
@@ -1322,12 +1445,21 @@ def _extract_input_bound_vars(obj, scope=None, dict_only=False):
         cls_names = [getattr(type(obj), "__name__", "")]
     if not dict_only:
         try:
-            if "ScreenVariableInputValue" in cls_names:
+            if "ScreenVariableInputValue" in cls_names or "VariableInputValue" in cls_names:
                 var_name = getattr(obj, "variable", None)
                 if isinstance(var_name, (_TEXT_TYPE, bytes)):
                     vn = _safe_text(var_name)
                     if vn:
                         bound.add(vn)
+        except Exception:
+            pass
+        try:
+            if "FieldInputValue" in cls_names:
+                field_name = getattr(obj, "field", None)
+                if isinstance(field_name, (_TEXT_TYPE, bytes)):
+                    fn = _safe_text(field_name)
+                    if fn:
+                        bound.add(fn)
         except Exception:
             pass
     try:
@@ -1341,6 +1473,71 @@ def _extract_input_bound_vars(obj, scope=None, dict_only=False):
     except Exception:
         pass
     return bound
+
+
+def _read_input_value_text(inp, r=None):
+    try:
+        val_obj = getattr(inp, "value", None)
+        if val_obj is not None:
+            cls_names = [getattr(b, "__name__", "") for b in getattr(type(val_obj), "__mro__", ())]
+            if "VariableInputValue" in cls_names:
+                var_name = getattr(val_obj, "variable", None)
+                store_obj = getattr(r, "store", None) if r is not None else None
+                if store_obj is not None and isinstance(var_name, (_TEXT_TYPE, bytes)):
+                    v = getattr(store_obj, _safe_text(var_name), None)
+                    if isinstance(v, (_TEXT_TYPE, bytes)):
+                        return v
+            elif "FieldInputValue" in cls_names:
+                target_obj = getattr(val_obj, "object", None)
+                field_name = getattr(val_obj, "field", None)
+                if target_obj is not None and isinstance(field_name, (_TEXT_TYPE, bytes)):
+                    v = getattr(target_obj, _safe_text(field_name), None)
+                    if isinstance(v, (_TEXT_TYPE, bytes)):
+                        return v
+            if hasattr(val_obj, "get_text") and callable(val_obj.get_text):
+                gt = val_obj.get_text()
+                if isinstance(gt, (_TEXT_TYPE, bytes)):
+                    return gt
+    except Exception:
+        pass
+    try:
+        content = getattr(inp, "content", None)
+        if isinstance(content, (_TEXT_TYPE, bytes)):
+            return content
+    except Exception:
+        pass
+    return None
+
+
+def _track_committed_inputs(live_inputs, r):
+    state_map = _TRANS["input_editable_state"]
+    live_ids = set()
+    for inp in (live_inputs or []):
+        try:
+            if getattr(inp, "mask", None):
+                continue
+            iid = id(inp)
+            live_ids.add(iid)
+            editable = bool(getattr(inp, "editable", False))
+            edit_text = _safe_text(getattr(inp, "edit_text", "") or "")
+            was_editable = state_map.get(iid, False)
+            state_map[iid] = editable
+            if editable or edit_text:
+                # Never record half-typed intermediate prefixes while actively editing or composing IME.
+                continue
+            val_obj = getattr(inp, "value", None)
+            cls_names = [getattr(b, "__name__", "") for b in getattr(type(val_obj), "__mro__", ())] if val_obj is not None else []
+            is_persistent_val = ("VariableInputValue" in cls_names) or ("FieldInputValue" in cls_names)
+            if was_editable or is_persistent_val:
+                committed = _read_input_value_text(inp, r)
+                if committed is not None:
+                    _record_custom_name(committed)
+        except Exception:
+            pass
+    if len(state_map) > 128:
+        for k in list(state_map.keys()):
+            if k not in live_ids:
+                state_map.pop(k, None)
 
 
 def _has_active_input(live_inputs):
@@ -1691,6 +1888,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
     invalidate_fn = getattr(render_mod, "invalidate", None) if render_mod is not None else None
 
     live_screens, tree_texts, live_inputs, screen_bound_vars, console_excluded_ids = _collect_live_tree_state(r)
+    _track_committed_inputs(live_inputs, r)
 
     def _record_err(exc):
         if not _TRANS["refresh_last_err"]:
@@ -2132,15 +2330,48 @@ def _install_translation_hooks():
                     _TRANS["in_hook"] = False
             return res
         tr_mod.translate_string = hooked_translate_string
+    exp_mod = getattr(r, "exports", None) or sys.modules.get("renpy.exports")
+    # Hook renpy.input / renpy.exports.input to persist player-entered custom names on commit.
+    input_targets = []
+    if exp_mod is not None and hasattr(exp_mod, "input"):
+        input_targets.append(exp_mod)
+    if hasattr(r, "input") and r is not exp_mod:
+        input_targets.append(r)
+    if input_targets:
+        orig_inp_fn = getattr(exp_mod, "input", None) if exp_mod is not None else getattr(r, "input", None)
+        if orig_inp_fn is not None and not getattr(orig_inp_fn, "_okm_input_hooked", False):
+            _TRANS["orig_input"] = orig_inp_fn
+            def hooked_input(*args, **kwargs):
+                ret = orig_inp_fn(*args, **kwargs)
+                if isinstance(ret, (_TEXT_TYPE, bytes)):
+                    _record_custom_name(ret)
+                return ret
+            try:
+                hooked_input._okm_input_hooked = True
+            except Exception:
+                pass
+            for host in input_targets:
+                try:
+                    if getattr(host, "input", None) is orig_inp_fn:
+                        host.input = hooked_input
+                except Exception:
+                    pass
     char_mod = getattr(r, "character", None) or sys.modules.get("renpy.character")
     if char_mod is not None and hasattr(char_mod, "display_say"):
         orig_display_say = char_mod.display_say
         def hooked_display_say(who, what, *args, **kwargs):
+            prev_who = _TRANS["active_say_who"]
+            prev_what = _TRANS["active_say_what"]
+            resolved_who = None
+            if who is not None and isinstance(who, (_TEXT_TYPE, bytes)):
+                resolved_who = _safe_text(who).strip()
             if _TRANS["enabled"] and not _TRANS["in_hook"]:
                 _TRANS["in_hook"] = True
                 try:
                     if who is not None:
                         who = _resolve_renpy_active_lang(who)
+                        if isinstance(who, (_TEXT_TYPE, bytes)):
+                            resolved_who = _safe_text(who).strip()
                         who = _translate_renpy_text_arg(who, "renpy.who")
                     if what is not None:
                         what = _resolve_renpy_active_lang(what)
@@ -2150,17 +2381,30 @@ def _install_translation_hooks():
                 if _TRANS["in_do_display"] <= 0:
                     _capture_renpy_lookahead(start_at_current=False)
                     _maybe_preload_current_scene(force=False)
-            return orig_display_say(who, what, *args, **kwargs)
+            _TRANS["active_say_who"] = resolved_who
+            _TRANS["active_say_what"] = _safe_text(what).strip() if isinstance(what, (_TEXT_TYPE, bytes)) else None
+            try:
+                return orig_display_say(who, what, *args, **kwargs)
+            finally:
+                _TRANS["active_say_who"] = prev_who
+                _TRANS["active_say_what"] = prev_what
         char_mod.display_say = hooked_display_say
     adv_cls = getattr(char_mod, "ADVCharacter", None) if char_mod is not None else None
     if adv_cls is not None and hasattr(adv_cls, "do_display"):
         orig_disp = adv_cls.do_display
         def hooked_do_display(self, who, what, *args, **kwargs):
+            prev_who = _TRANS["active_say_who"]
+            prev_what = _TRANS["active_say_what"]
+            resolved_who = None
+            if who is not None and isinstance(who, (_TEXT_TYPE, bytes)):
+                resolved_who = _safe_text(who).strip()
             if _TRANS["enabled"] and not _TRANS["in_hook"]:
                 _TRANS["in_hook"] = True
                 try:
                     if who is not None:
                         who = _resolve_renpy_active_lang(who)
+                        if isinstance(who, (_TEXT_TYPE, bytes)):
+                            resolved_who = _safe_text(who).strip()
                         who = _translate_renpy_text_arg(who, "renpy.who")
                     if what is not None:
                         what = _resolve_renpy_active_lang(what)
@@ -2169,11 +2413,15 @@ def _install_translation_hooks():
                     _TRANS["in_hook"] = False
                 _capture_renpy_lookahead(start_at_current=False)
                 _maybe_preload_current_scene(force=False)
+            _TRANS["active_say_who"] = resolved_who
+            _TRANS["active_say_what"] = _safe_text(what).strip() if isinstance(what, (_TEXT_TYPE, bytes)) else None
             _TRANS["in_do_display"] += 1
             try:
                 return orig_disp(self, who, what, *args, **kwargs)
             finally:
                 _TRANS["in_do_display"] -= 1
+                _TRANS["active_say_who"] = prev_who
+                _TRANS["active_say_what"] = prev_what
         adv_cls.do_display = hooked_do_display
     text_pkg = getattr(r, "text", None)
     text_mod = (getattr(text_pkg, "text", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.text")
@@ -2199,6 +2447,8 @@ def _install_translation_hooks():
                         if cjk_tok and not _is_icon_font_name(kwargs.get("font")):
                             kwargs["font"] = cjk_tok
                     return orig_t_init(self, text, *args, **kwargs)
+                if _is_renpy_predicting(r):
+                    return orig_t_init(self, text, *args, **kwargs)
                 raw_text = text
                 has_interp = False
                 is_what_widget = (kwargs.get("id") == "what")
@@ -2206,6 +2456,16 @@ def _install_translation_hooks():
                     self._okm_is_what = is_what_widget
                 except Exception:
                     pass
+                style_kw = kwargs.get("style")
+                style_name = _safe_text(style_kw) if isinstance(style_kw, (_TEXT_TYPE, bytes)) else _safe_text(getattr(getattr(self, "style", None), "name", "") or "")
+                raw_stripped = _safe_text(raw_text).strip() if isinstance(raw_text, (_TEXT_TYPE, bytes)) else ""
+                active_who_match = bool(
+                    _TRANS["in_do_display"] > 0
+                    and _TRANS["active_say_who"] is not None
+                    and raw_stripped
+                    and raw_stripped == _TRANS["active_say_who"]
+                )
+                is_who_widget = (kwargs.get("id") == "who" or style_name == "say_label" or active_who_match)
                 if not _TRANS["in_hook"]:
                     if _TRANS["enabled"] and not is_what_widget and kwargs.get("substitute", True) is not False:
                         raw_text = _resolve_renpy_active_lang(raw_text)
@@ -2220,7 +2480,7 @@ def _install_translation_hooks():
                     if _TRANS["enabled"] and not is_what_widget:
                         _TRANS["in_hook"] = True
                         try:
-                            text_ctx = "renpy.who" if kwargs.get("id") == "who" else "renpy.text"
+                            text_ctx = "renpy.who" if is_who_widget else "renpy.text"
                             text = _translate_renpy_text_arg(text, text_ctx)
                         finally:
                             _TRANS["in_hook"] = False
@@ -2251,6 +2511,8 @@ def _install_translation_hooks():
                     except Exception:
                         pass
                     return orig_set_text(self, text, *args, **kwargs)
+                if _is_renpy_predicting(r):
+                    return orig_set_text(self, text, *args, **kwargs)
                 raw_text = text
                 has_interp = False
                 if not _TRANS["in_hook"]:
@@ -2279,7 +2541,8 @@ def _install_translation_hooks():
                     _track_live_text(self)
                 return res
             text_cls.set_text = hooked_set_text
-    exp_mod = getattr(r, "exports", None) or sys.modules.get("renpy.exports")
+    if exp_mod is None:
+        exp_mod = getattr(r, "exports", None) or sys.modules.get("renpy.exports")
     menu_host = exp_mod if (exp_mod is not None and hasattr(exp_mod, "display_menu")) else (r if hasattr(r, "display_menu") else None)
     if menu_host is not None:
         orig_menu = menu_host.display_menu
@@ -3237,6 +3500,18 @@ def __okm_renpy_dispatch(method, params_json):
             if _TRANS["preload_queue"]:
                 pre_batch = _TRANS["preload_queue"][:100]
                 del _TRANS["preload_queue"][:100]
+            new_custom = []
+            for cn in _TRANS["custom_names"]:
+                key = ("custom", cn.lower())
+                if key not in _TRANS["reported_roster"]:
+                    _TRANS["reported_roster"].add(key)
+                    new_custom.append(cn)
+            new_cast = []
+            for cn in _TRANS["cast_names"]:
+                key = ("cast", cn.lower())
+                if key not in _TRANS["reported_roster"]:
+                    _TRANS["reported_roster"].add(key)
+                    new_cast.append(cn)
             res = {
                 "items": batch,
                 "remaining": len(_TRANS["captured"]),
@@ -3248,6 +3523,8 @@ def __okm_renpy_dispatch(method, params_json):
                 "preloadItems": pre_batch,
                 "preloadReset": pre_reset,
                 "recentContext": list(_TRANS["recent_shown"]),
+                "customNames": new_custom,
+                "castNames": new_cast,
             }
         elif method == "translation.extractRuntime":
             ext_items = []
@@ -3277,7 +3554,14 @@ def __okm_renpy_dispatch(method, params_json):
                             who = getattr(node, "who", None)
                             what = getattr(node, "what", None)
                             if who:
-                                _add_rp(who, fname + " speaker")
+                                resolved_who = _resolve_ast_speaker(who, r)
+                                if resolved_who:
+                                    _add_rp(resolved_who, fname + " speaker")
+                                    _record_cast_name(resolved_who)
+                                else:
+                                    ws = _safe_text(who).strip()
+                                    if ws and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", ws):
+                                        _add_rp(ws, fname + " speaker")
                             if what:
                                 _add_rp(what, fname)
                         elif cls_name == "Menu":
@@ -3291,10 +3575,17 @@ def __okm_renpy_dispatch(method, params_json):
                             continue
                         try:
                             sv = getattr(store_obj, sk)
-                            if getattr(sv, "__class__", None).__name__ == "ADVCharacter":
+                            cls_names = [getattr(b, "__name__", "") for b in getattr(type(sv), "__mro__", ())]
+                            is_char = (
+                                "ADVCharacter" in cls_names
+                                or "NVLCharacter" in cls_names
+                                or (hasattr(sv, "do_display") and isinstance(getattr(sv, "name", None), (_TEXT_TYPE, bytes)))
+                            )
+                            if is_char:
                                 nm = getattr(sv, "name", None)
-                                if nm:
+                                if nm and isinstance(nm, (_TEXT_TYPE, bytes)):
                                     _add_rp(nm, "Character:" + sk)
+                                    _record_cast_name(nm)
                         except Exception:
                             pass
             for cap in _TRANS["captured"]:

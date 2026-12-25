@@ -1448,6 +1448,125 @@ try:
     renpy_agent._do_live_refresh(renpy_mod, force_restart=True, allow_capture=False)
     assert renpy_mod.restart_count == 0, "Active Input in get_screen('input') must not be starved by 600-node cap"
     assert renpy_agent._TRANS["deferred_restart_for_input"] is True
+
+    # 8) Regression: renpy.input custom name persistence, predicting guard, balanced outer tag, NVLCharacter & Say.who
+    call_rpc("translation.setEntries", {
+        "entries": {
+            "Mimikami": "耳神",
+            "Mi": "米",
+            "Mim": "米姆",
+            "Camila": "卡米拉",
+            "Predicted Line": "预测台词",
+            "Unseen Predicted": "未见预测",
+        },
+        "replace": False,
+        "silent": True,
+    })
+    call_rpc("translation.pollCaptured", {"limit": 500})
+
+    # 8a) Hooked renpy.input records committed "Mimikami", while editable=True prefixes are NOT recorded
+    renpy_agent._TRANS["custom_names"][:] = []
+    renpy_agent._TRANS["custom_names_lower"].clear()
+    renpy_agent._TRANS["reported_roster"].clear()
+    renpy_exp_mod.input = lambda *a, **kw: "Mimikami"
+    renpy_mod.input = renpy_exp_mod.input
+    # Re-run input hook install on newly attached mock input
+    renpy_agent._TRANS["hooked"] = False
+    renpy_agent._install_translation_hooks()
+    typing_inp = MockInput("Mi", editable=True)
+    typing_inp.update_text("Mim", editable=True, edit_text="")
+    renpy_mod.game.context = lambda: FlatCtx([PreInputScreen([typing_inp])])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert "mi" not in renpy_agent._TRANS["custom_names_lower"]
+    assert "mim" not in renpy_agent._TRANS["custom_names_lower"]
+    # Simulate renpy.input returning committed player name
+    assert renpy_exp_mod.input("Name?") == "Mimikami"
+    assert "mimikami" in renpy_agent._TRANS["custom_names_lower"]
+    assert renpy_agent._translate_text("Mimikami", "renpy.who") == "Mimikami"
+    assert renpy_agent._lookup_text_only("Mimikami") == "Mimikami"
+
+    # VariableInputValue & FieldInputValue committed vs editable=True
+    class VariableInputValue(object):
+        def __init__(self, variable):
+            self.variable = variable
+    class FieldInputValue(object):
+        def __init__(self, obj, field):
+            self.object = obj
+            self.field = field
+    store_mod.player_custom_var = "KiraTmp"
+    class _HeroObj(object):
+        nick = "SoraNick"
+    hero_obj = _HeroObj()
+    viv_inp = MockInput("KiraTmp", editable=True, value=VariableInputValue("player_custom_var"))
+    fiv_inp = MockInput("SoraNick", editable=False, value=FieldInputValue(hero_obj, "nick"))
+    renpy_mod.game.context = lambda: FlatCtx([PreInputScreen([viv_inp, fiv_inp])])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert "kiratmp" not in renpy_agent._TRANS["custom_names_lower"], "editable=True VariableInputValue must not be recorded"
+    assert "soranick" in renpy_agent._TRANS["custom_names_lower"], "committed FieldInputValue must be recorded"
+    store_mod.player_custom_var = "KiraFinal"
+    viv_inp.editable = False
+    viv_inp.edit_text = ""
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert "kirafinal" in renpy_agent._TRANS["custom_names_lower"]
+
+    # 8b) predict_screen("say") predicting=True race guard
+    pred_mod = types.ModuleType("renpy.display.predict")
+    pred_mod.predicting = True
+    sys.modules["renpy.display.predict"] = pred_mod
+    renpy_disp_pkg.predict = pred_mod
+    try:
+        pt = renpy_text_mod.Text("Predicted Line")
+        assert pt.text == "Predicted Line", "predicting=True must skip translation in Text.__init__"
+        pt.set_text("Unseen Predicted")
+        assert pt.text == "Unseen Predicted", "predicting=True must skip translation in Text.set_text"
+    finally:
+        pred_mod.predicting = False
+    polled_pred = call_rpc("translation.pollCaptured", {"limit": 100})
+    assert not any(it["original"] in ("Predicted Line", "Unseen Predicted") for it in polled_pred["items"])
+    assert "Mimikami" in polled_pred.get("customNames", [])
+    assert "SoraNick" in polled_pred.get("customNames", [])
+
+    # 8c) Balanced outer tag stripping must never corrupt sibling tagged segments
+    bad_nested = "{color=#c55ffc}Camila{/color} [a]/{color=#c55ffc}[b]{/color}"
+    assert renpy_agent._strip_balanced_outer_renpy_tag(bad_nested) is None
+    assert renpy_agent._translate_renpy_text_arg(bad_nested, "renpy.text", True) == bad_nested
+    good_outer = "{color=#c55ffc}Camila{/color}"
+    assert renpy_agent._strip_balanced_outer_renpy_tag(good_outer) == ("{color=#c55ffc}", "Camila", "{/color}")
+    assert renpy_agent._translate_renpy_text_arg(good_outer, "renpy.text", True) == "{color=#c55ffc}卡米拉{/color}"
+
+    # 8d) Speaker Text detection via style="say_label" and active_say_who inside do_display
+    call_rpc("translation.pollCaptured", {"limit": 500})
+    lbl_t = renpy_text_mod.Text("BrandNewSpeakerLabel", style="say_label")
+    polled_lbl = call_rpc("translation.pollCaptured", {"limit": 100})
+    lbl_hits = [it for it in polled_lbl["items"] if it["original"] == "BrandNewSpeakerLabel"]
+    assert len(lbl_hits) == 1 and lbl_hits[0]["context"] == "renpy.who", lbl_hits
+
+    # 8e) extractRuntime resolves AST Say.who and discovers both ADVCharacter & NVLCharacter
+    class NVLCharacter(object):
+        def __init__(self, name):
+            self.name = name
+        def do_display(self, who, what, *args, **kwargs):
+            return None
+    class _CustomSubChar(ADVCharacter):
+        def __init__(self, name):
+            self.name = name
+    store_mod.nvl_char = NVLCharacter("Yui")
+    store_mod.adv_sub = _CustomSubChar("Camila")
+    class Say(object):
+        filename = "script.rpy"
+        who = "adv_sub"
+        what = "Hello from runtime extract"
+    orig_all_stmts = getattr(renpy_mod.game.script, "all_stmts", None)
+    renpy_mod.game.script.all_stmts = [Say()]
+    try:
+        ext_res = call_rpc("translation.extractRuntime")
+    finally:
+        renpy_mod.game.script.all_stmts = orig_all_stmts
+    assert any(it["original"] == "Yui" and it["context"] == "Character:nvl_char" for it in ext_res["items"])
+    assert any(it["original"] == "Camila" and it["context"] == "script.rpy speaker" for it in ext_res["items"])
+    polled_cast = call_rpc("translation.pollCaptured", {"limit": 100})
+    assert "Yui" in polled_cast.get("castNames", [])
+    assert "Camila" in polled_cast.get("castNames", [])
 finally:
     renpy_mod.game.context = orig_ctx_for_inp
     renpy_scr_mod.current_screen = None
