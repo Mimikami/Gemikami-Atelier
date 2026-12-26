@@ -4,11 +4,11 @@
   const THEME_KEY = "gemikami.docs.theme";
   const LANG_KEY = "gemikami.docs.lang";
   const REPO_API_LATEST = "https://api.github.com/repos/Mimikami/Gemikami-Atelier/releases/latest";
-  const FALLBACK_VERSION = "v0.3.4";
+  const FALLBACK_VERSION = "v0.3.5";
   const FALLBACK_ZIP_URL =
-    "https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.3.4/Gemikami-Atelier-v0.3.4-windows-x64.zip";
-  const FALLBACK_ASSET_NAME = "Gemikami-Atelier-v0.3.4-windows-x64.zip";
-  const FALLBACK_DATE = "2026-12-24";
+    "https://github.com/Mimikami/Gemikami-Atelier/releases/download/v0.3.5/Gemikami-Atelier-v0.3.5-windows-x64.zip";
+  const FALLBACK_ASSET_NAME = "Gemikami-Atelier-v0.3.5-windows-x64.zip";
+  const FALLBACK_DATE = "2026-12-26";
 
   const I18N = {
     "zh-CN": {
@@ -32,7 +32,7 @@
       "theme.dark": "深色模式",
       "lang.aria": "切换界面语言",
 
-      "hero.badgeVersion": "最新版本 v0.3.4",
+      "hero.badgeVersion": "最新版本 v0.3.5",
       "hero.badgeClean": "免费开源 · GPL-3.0",
       "hero.titleLine1": "基米神工坊",
       "hero.titleAccent": "多引擎游戏修改 × 实时 AI 翻译",
@@ -140,7 +140,7 @@
       "dl.btnRelease": "查看更新日志",
       "dl.pillVersionPrefix": "版本：",
       "dl.pillSizePrefix": "大小：",
-      "dl.pillSizeFallback": "约 9.0 MB",
+      "dl.pillSizeFallback": "约 9.2 MB",
       "dl.pillDatePrefix": "发布：",
       "dl.req": "运行环境：Windows 10 / 11（支持 32 位与 64 位游戏）· 请解压至普通可写文件夹（勿放在系统受保护目录）",
       "dl.step1Title": "下载并解压",
@@ -182,7 +182,7 @@
       "theme.dark": "Dark",
       "lang.aria": "Switch language",
 
-      "hero.badgeVersion": "Latest Release v0.3.4",
+      "hero.badgeVersion": "Latest Release v0.3.5",
       "hero.badgeClean": "Free & Open Source · GPL-3.0",
       "hero.titleLine1": "Gemikami Atelier",
       "hero.titleAccent": "Multi-Engine Game Modding & Live AI Translation",
@@ -290,7 +290,7 @@
       "dl.btnRelease": "Release Notes",
       "dl.pillVersionPrefix": "Version: ",
       "dl.pillSizePrefix": "Size: ",
-      "dl.pillSizeFallback": "~9.0 MB",
+      "dl.pillSizeFallback": "~9.2 MB",
       "dl.pillDatePrefix": "Released: ",
       "dl.req": "Requirements: Windows 10 / 11 (32-bit & 64-bit games) · Extract to a normal writable folder (avoid protected system folders)",
       "dl.step1Title": "Download & Extract",
@@ -332,7 +332,7 @@
       "theme.dark": "ダーク",
       "lang.aria": "言語を切り替え",
 
-      "hero.badgeVersion": "最新リリース v0.3.4",
+      "hero.badgeVersion": "最新リリース v0.3.5",
       "hero.badgeClean": "無料オープンソース · GPL-3.0",
       "hero.titleLine1": "基米神工坊",
       "hero.titleAccent": "マルチエンジン改造 × リアルタイムAI翻訳",
@@ -440,7 +440,7 @@
       "dl.btnRelease": "更新履歴を見る",
       "dl.pillVersionPrefix": "バージョン: ",
       "dl.pillSizePrefix": "サイズ: ",
-      "dl.pillSizeFallback": "約 9.0 MB",
+      "dl.pillSizeFallback": "約 9.2 MB",
       "dl.pillDatePrefix": "公開日: ",
       "dl.req": "動作環境: Windows 10 / 11（32bit・64bit ゲーム対応）· 通常の書き込み可能なフォルダへ展開してください",
       "dl.step1Title": "ダウンロード＆解凍",
@@ -658,7 +658,7 @@
       window.__GEMIKAMI_RELEASE__ = release;
       renderReleaseInfo(release, document.documentElement.lang || "zh-CN");
     } catch {
-      // Keep static v0.3.4 fallback gracefully
+      // Keep static v0.3.5 fallback gracefully
     } finally {
       if (timer) window.clearTimeout(timer);
     }

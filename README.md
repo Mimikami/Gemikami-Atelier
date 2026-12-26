@@ -42,7 +42,7 @@
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases) 下载最新 `Gemikami-Atelier-v0.3.4-windows-x64.zip`。
+1. 前往 [Releases](https://github.com/Mimikami/Gemikami-Atelier/releases) 下载最新 `Gemikami-Atelier-v0.3.5-windows-x64.zip`。
 2. 解压至任意可写目录（请勿放在需要管理员权限的系统受保护目录）。
 3. 运行 `gemikami-atelier.exe`，选择或拖入游戏主程序 `.exe`，点击 **启动并注入** 即可。
 
