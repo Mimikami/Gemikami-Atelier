@@ -372,11 +372,44 @@ def _paired_renpy_tag_names(tags):
     return opens.intersection(closes)
 
 
+def _count_renpy_literal_escapes(txt):
+    n = len(txt)
+    i = 0
+    lit_n = 0
+    lit_r = 0
+    lit_t = 0
+    while i < n:
+        ch = txt[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = txt[i + 1]
+            if nxt == "\\":
+                i += 2
+                continue
+            if nxt == "n":
+                lit_n += 1
+                i += 2
+                continue
+            if nxt == "r":
+                lit_r += 1
+                i += 2
+                continue
+            if nxt == "t":
+                lit_t += 1
+                i += 2
+                continue
+        i += 1
+    return (lit_n, lit_r, lit_t)
+
+
 def _is_safe_renpy_translation(orig, tr):
     o_txt = _safe_text(orig)
     t_txt = _safe_text(tr)
     if not t_txt:
         return True
+    o_n, o_r, o_t = _count_renpy_literal_escapes(o_txt)
+    t_n, t_r, t_t = _count_renpy_literal_escapes(t_txt)
+    if t_n > o_n or t_r > o_r or t_t > o_t:
+        return False
     o_br, o_tg, o_ubr, o_utg = _parse_renpy_markup(o_txt)
     t_br, t_tg, t_ubr, t_utg = _parse_renpy_markup(t_txt)
     if (t_ubr and not o_ubr) or (t_utg and not o_utg):

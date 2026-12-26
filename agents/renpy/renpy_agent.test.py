@@ -1609,6 +1609,25 @@ assert renpy_agent._is_safe_renpy_translation(
 ) is True
 assert renpy_agent._is_safe_renpy_translation("[[Hello]", "[[你好] [未闭合") is False
 assert renpy_agent._is_safe_renpy_translation("{{ok}", "{{好} {未闭合") is False
+# 9a-lit) Reject hallucinated standalone literal \n, \r, \t (Mode A / Mode B) while allowing \\n and equal counts
+assert renpy_agent._count_renpy_literal_escapes("hello") == (0, 0, 0)
+assert renpy_agent._count_renpy_literal_escapes("a\\nb") == (1, 0, 0)
+assert renpy_agent._count_renpy_literal_escapes("a\\\\nb") == (0, 0, 0)
+assert renpy_agent._count_renpy_literal_escapes("a\\\\\\nb") == (1, 0, 0)
+assert renpy_agent._count_renpy_literal_escapes("\\n\\r\\t") == (1, 1, 1)
+assert renpy_agent._count_renpy_literal_escapes("trailing\\") == (0, 0, 0)
+assert renpy_agent._is_safe_renpy_translation(
+    "Thank you, [player_name]-kun! You don't know how much this means to me!",
+    u"谢谢你，\\n[player_name]君！你不知道这对我来说有多重要！",
+) is False
+assert renpy_agent._is_safe_renpy_translation("Line1\nLine2", u"第一行\\n第二行") is False
+assert renpy_agent._is_safe_renpy_translation("Hello", u"你好\\r") is False
+assert renpy_agent._is_safe_renpy_translation("Hello", u"你好\\t") is False
+assert renpy_agent._is_safe_renpy_translation("a", u"甲\\\\n") is True
+assert renpy_agent._is_safe_renpy_translation("a", u"甲\\\\\\n") is False
+assert renpy_agent._is_safe_renpy_translation("a\\nb", u"甲\\n乙") is True
+assert renpy_agent._is_safe_renpy_translation("a\\nb", u"甲\n乙") is True
+assert renpy_agent._is_safe_renpy_translation("a\\nb", u"甲\\n乙\\n丙") is False
 
 # 9b) Scanner-based pure interp/tags, file-time, and interp detection
 assert renpy_agent._is_pure_renpy_interp_or_tags("[[We want you! {b}Yay!{/b}]") is False
