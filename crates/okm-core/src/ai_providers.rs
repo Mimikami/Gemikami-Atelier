@@ -329,7 +329,7 @@ pub fn builtin_prompt_presets() -> Vec<PromptPreset> {
             id: "general",
             name: "通用游戏翻译",
             description: "平衡忠实度与自然度，适合各类游戏菜单、道具和对话。",
-            system_prompt: "你是一名资深游戏本地化译者。请将游戏原文准确、自然地翻译为目标语言，保留角色语气、标点习惯与全部控制符（如 \\N[1]、\\C[2]、\\n、[r]、%s 等），不要添加额外解释。",
+            system_prompt: "你是一名资深游戏本地化译者。请将游戏原文准确、自然地翻译为目标语言，保留角色语气、标点习惯与全部控制符、变量占位符、文本标签与原有换行，不要添加额外解释。",
         },
         PromptPreset {
             id: "rpg",

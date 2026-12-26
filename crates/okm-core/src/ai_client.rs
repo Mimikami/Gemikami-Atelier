@@ -1153,6 +1153,98 @@ fn normalize_wrapper_key(prefix: &str, close: char) -> (String, char) {
     (prefix.to_ascii_lowercase(), close)
 }
 
+fn has_name_tag_backslash(s: &str) -> bool {
+    s.contains("\\n[")
+        || s.contains("\\N[")
+        || s.contains("\\n<")
+        || s.contains("\\N<")
+        || s.contains("\\name[")
+        || s.contains("\\Name[")
+        || s.contains("\\NAME[")
+}
+
+/// Counts standalone literal `\n`, `\r`, `\t` two-character sequences that are not
+/// escaped backslashes (`\\`), RPG Maker namebox/actor tags (`\n[digits/\...]`, `\n<...>`,
+/// `\name[...]`), or ruby/tab bracket tags (`\r[...]`, `\ruby[...]`, `\t[...]`).
+fn count_standalone_literal_escapes(s: &str) -> (usize, usize, usize) {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    let (mut lit_n, mut lit_r, mut lit_t) = (0usize, 0usize, 0usize);
+
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == '\\' {
+                i += 2;
+                continue;
+            }
+            if next == 'n' {
+                if chars.get(i + 2) == Some(&'[') {
+                    if let Some(close_idx) = find_matching_bracket(&chars, i + 2) {
+                        let inner: String = chars[i + 3..close_idx].iter().collect();
+                        if is_valid_lowercase_n_bracket_inner(&inner) {
+                            i += 3;
+                            continue;
+                        }
+                    }
+                } else if chars.get(i + 2) == Some(&'<')
+                    && find_matching_angle(&chars, i + 2).is_some()
+                {
+                    i += 3;
+                    continue;
+                } else if i + 6 < chars.len()
+                    && chars[i + 2].eq_ignore_ascii_case(&'a')
+                    && chars[i + 3].eq_ignore_ascii_case(&'m')
+                    && chars[i + 4].eq_ignore_ascii_case(&'e')
+                    && chars[i + 5] == '['
+                    && find_matching_bracket(&chars, i + 5).is_some()
+                {
+                    i += 5;
+                    continue;
+                }
+                lit_n += 1;
+                i += 2;
+                continue;
+            }
+            if next == 'r' {
+                if chars.get(i + 2) == Some(&'[')
+                    && find_matching_bracket(&chars, i + 2).is_some()
+                {
+                    i += 3;
+                    continue;
+                }
+                if i + 6 < chars.len()
+                    && chars[i + 2].eq_ignore_ascii_case(&'u')
+                    && chars[i + 3].eq_ignore_ascii_case(&'b')
+                    && chars[i + 4].eq_ignore_ascii_case(&'y')
+                    && chars[i + 5] == '['
+                    && find_matching_bracket(&chars, i + 5).is_some()
+                {
+                    i += 5;
+                    continue;
+                }
+                lit_r += 1;
+                i += 2;
+                continue;
+            }
+            if next == 't' {
+                if chars.get(i + 2) == Some(&'[')
+                    && find_matching_bracket(&chars, i + 2).is_some()
+                {
+                    i += 3;
+                    continue;
+                }
+                lit_t += 1;
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    (lit_n, lit_r, lit_t)
+}
+
 /// Checks whether critical parameterized/structural control codes (e.g. `\N[n]`, `\n[n]`,
 /// `\P[n]`, `\V[n]`, `\C[n]`, `\I[n]`, `\n<...>`, `\name[...]`, `\FF[...]`, `\cself[...]`,
 /// `\cdb[...]`, `%1`, `%s`, `[tag]`, `{tag}`) were lost, split, or corrupted during translation.
@@ -1266,6 +1358,22 @@ pub fn check_critical_control_code_corruption(original: &str, translated: &str) 
     }
     if !extra.is_empty() {
         return Some(format!("非法新增关键控制符: {}", extra.join(", ")));
+    }
+
+    let (o_n, o_r, o_t) = count_standalone_literal_escapes(original);
+    let (t_n, t_r, t_t) = count_standalone_literal_escapes(translated);
+    let mut extra_lit = Vec::new();
+    if t_n > o_n {
+        extra_lit.push("\\n");
+    }
+    if t_r > o_r {
+        extra_lit.push("\\r");
+    }
+    if t_t > o_t {
+        extra_lit.push("\\t");
+    }
+    if !extra_lit.is_empty() {
+        return Some(format!("非法新增字面转义符: {}", extra_lit.join(", ")));
     }
 
     None
@@ -2972,16 +3080,24 @@ pub fn check_translation_quality_issue_with_glossary(
 }
 
 pub fn build_quality_retry_instruction(target_lang: &str) -> String {
-    build_quality_retry_instruction_for_batch(target_lang, true, true, &[])
+    build_quality_retry_instruction_for_batch(target_lang, true, true, true, true, &[])
 }
 
 pub fn build_quality_retry_instruction_for_batch(
     target_lang: &str,
     preserve_names: bool,
     any_kana: bool,
+    any_backslash: bool,
+    any_name_tag_backslash: bool,
     violated_names: &[String],
 ) -> String {
-    let base = "【质量纠错重试】上一轮输出存在控制符/变量插值损坏（如把 \\n[1] 拆成 \\n 与 [1]、丢失 \\N[1]/\\P[1]/\\V[1]/\\n<...>/\\name[...]/\\FF[...]/%1/%s、把 [mom] 译成 [妈]、丢失或破坏 {i}...{/i}、或擅自新增 []/{}）或质量异常。请严格保留原文全部控制符、参数占位符与标签一字不改；特别注意 \\n[1] 是角色名占位符、\\n<...> 是人名框标签，绝不是换行符，严禁拆开或丢弃，严禁翻译方括号/花括号内的变量名或标签名。";
+    let base = if !any_backslash {
+        "【质量纠错重试】上一轮输出存在变量占位符、文本标签或换行损坏（如丢失或破坏 %1/%s/[var]/{i}...{/i}、把 [mom] 译成 [妈]、擅自新增 []/{} 或反斜杠转义符、或把真实换行双转义为反斜杠加字母）或质量异常。请严格保留原文全部变量占位符、文本标签与原有换行位置一字不改，严禁翻译方括号/花括号内的变量名或标签名。"
+    } else if any_name_tag_backslash {
+        "【质量纠错重试】上一轮输出存在控制符/变量插值损坏（如把 \\n[1] 拆成 \\n 与 [1]、丢失 \\N[1]/\\P[1]/\\V[1]/\\n<...>/\\name[...]/\\FF[...]/%1/%s、把 [mom] 译成 [妈]、丢失或破坏 {i}...{/i}、或擅自新增 []/{}）或质量异常。请严格保留原文全部控制符、参数占位符与标签一字不改；特别注意 \\n[1] 是角色名占位符、\\n<...> 是人名框标签，绝不是换行符，严禁拆开或丢弃，严禁翻译方括号/花括号内的变量名或标签名。"
+    } else {
+        "【质量纠错重试】上一轮输出存在控制符/变量插值损坏（如丢失 \\V[1]/\\C[2]/\\FF[...]/%1/%s、把 [mom] 译成 [妈]、丢失或破坏 {i}...{/i}、或擅自新增 []/{} 或多余反斜杠转义符）或质量异常。请严格保留原文全部控制符、参数占位符、标签与原有换行位置一字不改，严禁翻译方括号/花括号内的变量名或标签名。"
+    };
     if target_lang.trim().to_ascii_lowercase().starts_with("zh") {
         let mut msg = String::from(base);
         if any_kana {
@@ -3118,17 +3234,56 @@ pub fn build_batch_prompts_with_context_and_roster(
     } else {
         ""
     };
-    let name_tag_rule = if preserve_names && !is_ja_source {
-        "对于 \\n<角色名>/\\name[角色名] 保留外层标签，标签内若为外文人物专名则原样保留，若为亲属称谓/头衔/职业则翻译"
+    let any_backslash = items.iter().any(|it| it.original.contains('\\'));
+    let any_name_tag_backslash = items
+        .iter()
+        .any(|it| has_name_tag_backslash(&it.original));
+    let any_real_newline = items.iter().any(|it| it.original.contains('\n'));
+    let any_literal_escaped_nl = items.iter().any(|it| {
+        it.original.contains("\\n") || it.original.contains("\\r") || it.original.contains("\\t")
+    });
+    let newline_note = if any_real_newline && !any_literal_escaped_nl {
+        "；原文中的换行是 JSON 真实换行符，请保持为真实换行，切勿双转义为反斜杠加字母的字面序列"
     } else {
-        "对于 \\n<角色名>/\\name[角色名] 仅翻译标签内需要翻译的文本并保留外层标签（外文专名按人名规则保留）"
+        ""
+    };
+    let rule3 = if !any_backslash {
+        format!(
+            "3. 严格保留全部变量占位符、文本标签与原有换行位置（如 [var]、[mom]、[r]、{{i}}...{{/i}}、{{var}}、%1、%s 等）；严禁翻译方括号 [] 或花括号 {{}} 内的变量名/标签名，也严禁自行添加原文没有的 []、{{}} 或反斜杠控制符{newline_note}。"
+        )
+    } else {
+        let name_examples = if any_name_tag_backslash {
+            "\\n[1]、\\n<角色名>、\\n<\\n[1]>、\\name[...]、"
+        } else {
+            ""
+        };
+        let nl_example = if any_literal_escaped_nl {
+            "\\n、"
+        } else {
+            ""
+        };
+        let name_tag_clause = if any_name_tag_backslash {
+            let name_tag_rule = if preserve_names && !is_ja_source {
+                "对于 \\n<角色名>/\\name[角色名] 保留外层标签，标签内若为外文人物专名则原样保留，若为亲属称谓/头衔/职业则翻译"
+            } else {
+                "对于 \\n<角色名>/\\name[角色名] 仅翻译标签内需要翻译的文本并保留外层标签（外文专名按人名规则保留）"
+            };
+            format!(
+                "；注意 \\n[数字] 是角色名占位符、\\n<...> 是人名框标签，均不是换行符，严禁将 \\n 与 [数字] 或 <...> 拆开；{name_tag_rule}"
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "3. 严格保留全部控制符、变量插值、插件指令与文本标签（如 \\N[1]、\\P[1]、\\V[1]、\\C[2]、\\I[1]、{name_examples}\\ruby[...]、\\r[汉字,注音]、\\<、\\>、\\g、\\G、\\FF[...]、\\FFF[...]、\\FH[...]、\\AA[...]、\\cself[0]、\\s[1]、\\v[2]、\\cdb[0:0:0]、\\f[1]、\\@、{nl_example}[mom]、[r]、%1、%s、{{var}}、{{i}}...{{/i}} 等）及原有换行位置{name_tag_clause}；严禁翻译方括号 [] 或花括号 {{}} 内的变量名/插件参数/标签名，也严禁自行添加原文没有的 [] 或 {{}}{newline_note}。"
+        )
     };
     sys.push_str(&format!(
         "源语言: {effective_src}，目标语言: {target_lang}。\n\
          输出要求：\n\
          1. 仅返回合法的 JSON 对象，键名必须与输入 JSON 的数字字符串键名完全一致（例如 \"0\", \"1\"），值为对应译文字符串。\n\
          2. 不要输出 Markdown 代码块标记或任何解释。\n\
-         3. 严格保留全部控制符、变量插值、插件指令与文本标签（如 \\N[1]、\\n[1]、\\P[1]、\\V[1]、\\C[2]、\\I[1]、\\n<角色名>、\\n<\\n[1]>、\\name[...]、\\ruby[...]、\\r[汉字,注音]、\\<、\\>、\\g、\\G、\\FF[...]、\\FFF[...]、\\FH[...]、\\AA[...]、\\cself[0]、\\s[1]、\\v[2]、\\cdb[0:0:0]、\\f[1]、\\@、\\n、[mom]、[r]、%1、%s、{{var}}、{{i}}...{{/i}} 等）及原有换行位置；注意 \\n[数字] 是角色名占位符、\\n<...> 是人名框标签，均不是换行符，严禁将 \\n 与 [数字] 或 <...> 拆开；{name_tag_rule}；严禁翻译方括号 [] 或花括号 {{}} 内的变量名/插件参数/标签名，也严禁自行添加原文没有的 [] 或 {{}}。{zh_rule}"
+         {rule3}{zh_rule}"
     ));
 
     let speaker_indices: Vec<String> = items
@@ -4218,12 +4373,18 @@ pub async fn translate_batch_with_roster(
             })
             .collect();
         let any_kana_retry = retry_items.iter().any(|it| contains_kana(&it.original));
+        let any_backslash_retry = retry_items.iter().any(|it| it.original.contains('\\'));
+        let any_name_tag_backslash_retry = retry_items
+            .iter()
+            .any(|it| has_name_tag_backslash(&it.original));
         let retry_sys = format!(
             "{system_template}\n\n{}",
             build_quality_retry_instruction_for_batch(
                 target_lang,
                 preserve_character_names,
                 any_kana_retry,
+                any_backslash_retry,
+                any_name_tag_backslash_retry,
                 &all_violated_names,
             )
         );
@@ -6301,5 +6462,142 @@ mod tests {
             build_batch_prompts("p", "en", "zh-CN", &esc_brace_items, &HashMap::new());
         assert!(sys_brace.contains("转义方括号/花括号提示"));
         assert!(sys_brace.contains("{{"));
+    }
+
+    #[test]
+    fn prompt_gating_and_standalone_literal_escape_validation() {
+        // 1. general preset no longer primes \N[1] / \n
+        let presets = crate::ai_providers::builtin_prompt_presets();
+        let general = presets.iter().find(|p| p.id == "general").unwrap();
+        assert!(!general.system_prompt.contains("\\N[1]"));
+        assert!(!general.system_prompt.contains("\\n"));
+        assert!(general
+            .system_prompt
+            .contains("全部控制符、变量占位符、文本标签与原有换行"));
+
+        // 2. Prompt gating: no backslash -> zero RPG Maker / \n priming
+        let no_bs_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "Thank you, [player_name]-kun!".into(),
+            context: "renpy.say".into(),
+        }];
+        let (sys_no_bs, _) =
+            build_batch_prompts("p", "en", "zh-CN", &no_bs_items, &HashMap::new());
+        assert!(!sys_no_bs.contains("\\N[1]"));
+        assert!(!sys_no_bs.contains("\\n[1]"));
+        assert!(!sys_no_bs.contains("\\n<"));
+        assert!(!sys_no_bs.contains("\\name["));
+        assert!(!sys_no_bs.contains("\\n"));
+        assert!(sys_no_bs.contains("[var]"));
+        assert!(sys_no_bs.contains("反斜杠控制符"));
+
+        // 3. Prompt gating: real LF without literal \n -> appends double-escape warning without literal \n token
+        let real_lf_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "Line1\nLine2".into(),
+            context: "renpy.say".into(),
+        }];
+        let (sys_lf, _) =
+            build_batch_prompts("p", "en", "zh-CN", &real_lf_items, &HashMap::new());
+        assert!(sys_lf.contains("JSON 真实换行符"));
+        assert!(!sys_lf.contains("\\n"));
+        assert!(!sys_lf.contains("\\N[1]"));
+
+        // 4. Prompt gating: backslash without name tag -> RPG Maker examples present, no namebox lecture or \n priming
+        let bs_no_name_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "\\V[1] 個入手した".into(),
+            context: "drawText".into(),
+        }];
+        let (sys_bs_no_name, _) =
+            build_batch_prompts("p", "ja", "zh-CN", &bs_no_name_items, &HashMap::new());
+        assert!(sys_bs_no_name.contains("\\V[1]"));
+        assert!(!sys_bs_no_name.contains("\\n[数字]"));
+        assert!(!sys_bs_no_name.contains("\\n<"));
+        assert!(!sys_bs_no_name.contains("\\name["));
+        assert!(!sys_bs_no_name.contains("\\n、"));
+
+        // 5. Prompt gating: backslash with name tag -> includes namebox lecture
+        let bs_name_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "\\n<Alice>\\n[1]こんにちは".into(),
+            context: "drawText".into(),
+        }];
+        let (sys_bs_name, _) =
+            build_batch_prompts("p", "ja", "zh-CN", &bs_name_items, &HashMap::new());
+        assert!(sys_bs_name.contains("\\n[数字]"));
+        assert!(sys_bs_name.contains("\\n<角色名>"));
+        assert!(sys_bs_name.contains("\\name[...]"));
+
+        // 6. Retry instruction gating
+        let retry_no_bs = build_quality_retry_instruction_for_batch("zh-CN", true, false, false, false, &[]);
+        assert!(!retry_no_bs.contains("\\n[1]"));
+        assert!(!retry_no_bs.contains("\\N[1]"));
+        assert!(!retry_no_bs.contains("\\n<"));
+        assert!(!retry_no_bs.contains("\\name["));
+        assert!(!retry_no_bs.contains("\\n"));
+
+        let retry_bs_no_name = build_quality_retry_instruction_for_batch("zh-CN", true, true, true, false, &[]);
+        assert!(retry_bs_no_name.contains("\\V[1]"));
+        assert!(!retry_bs_no_name.contains("\\n[1]"));
+        assert!(!retry_bs_no_name.contains("\\n<"));
+
+        let retry_bs_name = build_quality_retry_instruction_for_batch("zh-CN", true, true, true, true, &[]);
+        assert!(retry_bs_name.contains("\\n[1]"));
+        assert!(retry_bs_name.contains("\\n<...>"));
+
+        // 7. count_standalone_literal_escapes edge cases
+        assert_eq!(count_standalone_literal_escapes("hello"), (0, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("a\\nb"), (1, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("a\\\\nb"), (0, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("a\\\\\\nb"), (1, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("\\n[1]\\n<Alice>\\n<\\n[1]>\\name[Bob]"), (0, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("\\n[player_name]"), (1, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("\\n<Alice\\nBob>"), (1, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("\\n\\r\\t"), (1, 1, 1));
+        assert_eq!(count_standalone_literal_escapes("\\r[漢,かん]\\ruby[魔術,まじゅつ]\\t[tab]"), (0, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("trailing\\n"), (1, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("\\nname"), (1, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("\\name[unclosed"), (1, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("\\r[unclosed"), (0, 1, 0));
+        assert_eq!(count_standalone_literal_escapes("\\t[unclosed"), (0, 0, 1));
+        assert_eq!(count_standalone_literal_escapes("\\n[\\V[1]]"), (0, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("\\n[\\n]"), (1, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("\\n[1]"), (0, 0, 0));
+
+        // 8. check_critical_control_code_corruption rejects Mode A, Mode B, extra \r / \t
+        let err_a = check_critical_control_code_corruption(
+            "Thank you, [player_name]-kun! You don't know how much this means to me!",
+            "谢谢你，\\n[player_name]君！你不知道这对我来说有多重要！",
+        )
+        .unwrap();
+        assert!(err_a.contains("\\n"), "got: {err_a}");
+        assert!(check_critical_control_code_corruption("Hey Asuka!", "嘿，\\nAsuka！").is_some());
+        assert!(check_critical_control_code_corruption(
+            "Line1\nLine2",
+            "第一行\\n第二行"
+        )
+        .is_some());
+        assert!(check_critical_control_code_corruption(
+            "俺の名前はレオン\n職業は錬金術師\n",
+            "我的名字是莱昂\\n职业是炼金师\\n"
+        )
+        .is_some());
+        let err_r = check_critical_control_code_corruption("Hello", "你好\\r").unwrap();
+        assert!(err_r.contains("\\r"), "got: {err_r}");
+        let err_t = check_critical_control_code_corruption("Hello", "你好\\t").unwrap();
+        assert!(err_t.contains("\\t"), "got: {err_t}");
+
+        // Valid cases preserved
+        assert!(check_critical_control_code_corruption("a\\nb", "甲\\n乙").is_none());
+        assert!(check_critical_control_code_corruption("a\\nb", "甲\n乙").is_none());
+        assert!(check_critical_control_code_corruption("a\\n", "甲\\n\\n").is_some());
+        assert!(check_critical_control_code_corruption(
+            "\\n[1]と\\n<Alice>と\\n<\\n[1]>と\\name[Bob]\\r[漢,かん]",
+            "\\n[1]和\\n<Alice>和\\n<\\n[1]>和\\name[Bob]\\r[漢,かん]"
+        )
+        .is_none());
+        assert!(check_critical_control_code_corruption("a", "甲\\\\n").is_none());
+        assert!(check_critical_control_code_corruption("まだ...\\.だ...\\^", "还没...呢...").is_none());
     }
 }
