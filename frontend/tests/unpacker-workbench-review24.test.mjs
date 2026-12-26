@@ -977,3 +977,219 @@ test("scenario 10: completed item during in-flight analyzeQueue does not resurre
   assert.deepEqual(ui.queuePaths.value, ["C:/in/b.zip"]);
   assert.deepEqual(ui.analyses.value.map((a) => a.path), ["C:/in/b.zip"]);
 });
+
+test("scenario 11: reverse TOCTOU on unpackIsRunning, listen rollback, and IPC failure still mounts drag", async () => {
+  // 1) Stale unpackIsRunning() returning true after unpack:finished must NOT deadlock running=true
+  let resolveIsRunning;
+  let signalIsRunningStarted;
+  const isRunningStarted = new Promise((res) => {
+    signalIsRunningStarted = res;
+  });
+  const env1 = setupUnpackWorkbench({
+    unpackIsRunning: () => {
+      signalIsRunningStarted();
+      return new Promise((res) => {
+        resolveIsRunning = res;
+      });
+    },
+  });
+  const mountP = env1.mount();
+  await isRunningStarted;
+  env1.listeners.get("unpack:finished")({
+    payload: {
+      taskId: "race-fin",
+      succeeded: 1,
+      failed: 0,
+      cancelled: false,
+      results: [makeResult({ srcPath: "C:/in/a.zip", fileName: "a.zip", ok: true })],
+    },
+  });
+  assert.equal(env1.ui.running.value, false);
+  resolveIsRunning(true);
+  await mountP;
+  assert.equal(env1.ui.running.value, false, "stale unpackIsRunning=true must not clobber finished state");
+  assert.equal(env1.getDragStats().active, true);
+
+  // 2) unpackIsRunning rejection must not block attaching onDragDropEvent
+  const env2 = setupUnpackWorkbench({
+    unpackIsRunning: async () => {
+      throw new Error("ipc transient");
+    },
+  });
+  await env2.mount();
+  assert.equal(env2.getDragStats().active, true, "drag listener must still attach if unpackIsRunning fails");
+
+  // 3) If second listen() fails, first unlisten must be called before retrying
+  let progUnlistens = 0;
+  let attempt = 0;
+  const win = { __TAURI_INTERNALS__: {} };
+  const eventMock = {
+    listen: async (name, cb) => {
+      attempt++;
+      if (name === "unpack:progress") {
+        return () => {
+          progUnlistens++;
+        };
+      }
+      if (attempt === 2) {
+        throw new Error("listen finished failed");
+      }
+      return () => {};
+    },
+  };
+  const storeExports = {};
+  new Function("require", "exports", "window", storeOutput)(
+    (n) => {
+      if (n === "vue") return vue;
+      if (n === "@tauri-apps/api/event") return eventMock;
+      if (n === "../api/tauri") {
+        return {
+          unpackAnalyzePaths: async () => [],
+          unpackCancel: async () => {},
+          unpackIsRunning: async () => false,
+          unpackStart: async () => {},
+        };
+      }
+      throw new Error(`Unexpected: ${n}`);
+    },
+    storeExports,
+    win
+  );
+  storeExports.resetUnpackerWorkbenchState();
+  await assert.rejects(() => storeExports.ensureUnpackBackendListeners(), /listen finished failed/);
+  assert.equal(progUnlistens, 1, "progress listener must be cleaned up when finished listener registration fails");
+  await storeExports.ensureUnpackBackendListeners();
+});
+
+test("scenario 12: clearQueue cancels in-flight folder analysis, error rollback clears superseded zombies, and depth-1 retry sets inFlightKeys", async () => {
+  // 1) clearQueue while folder analysis is pending prevents expanded children from resurrecting
+  let resolveFolder;
+  const env1 = setupUnpackWorkbench({
+    unpackAnalyzePaths: (paths) => {
+      if (paths.includes("C:/folder")) {
+        return new Promise((res) => {
+          resolveFolder = () =>
+            res([makeAnalysis("C:/in/a.zip"), makeAnalysis("C:/folder/x.zip"), makeAnalysis("C:/folder/y.zip")]);
+        });
+      }
+      return Promise.resolve(paths.map((p) => makeAnalysis(p)));
+    },
+  });
+  await env1.ui.addPaths(["C:/in/a.zip"]);
+  await env1.ui.startExtract();
+  const folderP = env1.ui.addPaths(["C:/folder"]);
+  env1.ui.clearQueue();
+  assert.deepEqual(env1.ui.queuePaths.value, ["C:/in/a.zip"]);
+  resolveFolder();
+  await folderP;
+  assert.deepEqual(env1.ui.queuePaths.value, ["C:/in/a.zip"]);
+  assert.deepEqual(env1.ui.analyses.value.map((a) => a.path), ["C:/in/a.zip"]);
+
+  // 2) Concurrent addPaths where the superseding request errors leaves queuePaths aligned with analyses
+  let callIdx = 0;
+  let resolveGood;
+  const env2 = setupUnpackWorkbench({
+    unpackAnalyzePaths: (paths) => {
+      callIdx++;
+      if (callIdx === 2) {
+        return new Promise((res) => {
+          resolveGood = () => res(paths.map((p) => makeAnalysis(p)));
+        });
+      }
+      if (callIdx === 3) {
+        return Promise.reject(new Error("bad archive"));
+      }
+      return Promise.resolve(paths.map((p) => makeAnalysis(p)));
+    },
+  });
+  await env2.ui.addPaths(["C:/in/base.zip"]);
+  const goodP = env2.ui.addPaths(["C:/in/good.zip"]);
+  await env2.ui.addPaths(["C:/in/bad.zip"]);
+  resolveGood();
+  await goodP;
+  assert.deepEqual(env2.ui.queuePaths.value, ["C:/in/base.zip"]);
+  assert.deepEqual(env2.ui.analyses.value.map((a) => a.path), ["C:/in/base.zip"]);
+  assert.equal(env2.ui.errorMsg.value, "bad archive");
+
+  // 3) depth-1 retry marks retried paths as in-flight & removeFromQueue cleans normalized expandedPreviews keys
+  const env3 = setupUnpackWorkbench({
+    unpackSaveSettings: async () => {
+      throw new Error("save failed");
+    },
+  });
+  await env3.ui.addPaths(["C:/in/d1.zip", "C:/in/other.zip"]);
+  env3.ui.expandedPreviews.value["C:\\in\\other.zip"] = true;
+  env3.ui.removeFromQueue("C:/in/other.zip");
+  assert.deepEqual(env3.ui.expandedPreviews.value, {});
+
+  // allowPackage save error reverts checkbox
+  env3.ui.allowPackage.value = true;
+  await env3.ui.onAllowPackageChange();
+  assert.equal(env3.ui.allowPackage.value, false);
+  assert.equal(env3.ui.errorMsg.value, "save failed");
+
+  // resumeResultWithPassword sets inFlightKeys on depth-1 failure
+  const env3b = setupUnpackWorkbench();
+  await env3b.ui.addPaths(["C:/in/d1.zip"]);
+  env3b.ui.lastBatch.value = {
+    taskId: "d1",
+    succeeded: 0,
+    failed: 1,
+    cancelled: false,
+    results: [
+      makeResult({
+        srcPath: "C:/in/d1.zip",
+        sourcePaths: ["C:/in/d1.zip"],
+        fileName: "d1.zip",
+        needsPassword: true,
+        innerPaused: false,
+      }),
+    ],
+  };
+  await env3b.ui.resumeResultWithPassword(env3b.ui.lastBatch.value.results[0], "pw");
+  assert.equal(env3b.ui.isPathInFlight("C:/in/d1.zip"), true);
+  env3b.ui.removeFromQueue("C:/in/d1.zip");
+  assert.deepEqual(env3b.ui.queuePaths.value, ["C:/in/d1.zip"]);
+  env3b.ui.handleUnpackFinished({
+    taskId: "d1-ok",
+    succeeded: 1,
+    failed: 0,
+    cancelled: false,
+    results: [makeResult({ srcPath: "C:/in/d1.zip", sourcePaths: ["C:/in/d1.zip"], fileName: "d1.zip", ok: true })],
+  });
+  assert.equal(env3b.ui.isPathInFlight("C:/in/d1.zip"), false);
+  assert.deepEqual(env3b.ui.queuePaths.value, []);
+
+  // retryFailedWithPassword also sets inFlightKeys on depth-1 failure
+  const env3c = setupUnpackWorkbench();
+  await env3c.ui.addPaths(["C:/in/d2.zip"]);
+  env3c.ui.manualPassword.value = "pw2";
+  env3c.ui.lastBatch.value = {
+    taskId: "d2",
+    succeeded: 0,
+    failed: 1,
+    cancelled: false,
+    results: [
+      makeResult({
+        srcPath: "C:/in/d2.zip",
+        sourcePaths: ["C:/in/d2.zip"],
+        fileName: "d2.zip",
+        needsPassword: true,
+        innerPaused: false,
+      }),
+    ],
+  };
+  await env3c.ui.retryFailedWithPassword();
+  assert.equal(env3c.ui.isPathInFlight("C:/in/d2.zip"), true);
+  env3c.ui.removeFromQueue("C:/in/d2.zip");
+  assert.deepEqual(env3c.ui.queuePaths.value, ["C:/in/d2.zip"]);
+  env3c.ui.handleUnpackFinished({
+    taskId: "d2-ok",
+    succeeded: 1,
+    failed: 0,
+    cancelled: false,
+    results: [makeResult({ srcPath: "C:/in/d2.zip", sourcePaths: ["C:/in/d2.zip"], fileName: "d2.zip", ok: true })],
+  });
+  assert.equal(env3c.ui.isPathInFlight("C:/in/d2.zip"), false);
+  assert.deepEqual(env3c.ui.queuePaths.value, []);
+});

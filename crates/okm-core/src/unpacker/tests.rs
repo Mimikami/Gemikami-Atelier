@@ -2942,8 +2942,10 @@ fn recheck24_deeper_pause_releases_parent_while_keeping_unfinished_sibling() {
 fn explicit_allow_package_unpack_false_overrides_settings_true() {
     let td = TempDir::new("allow_pkg_override");
     let cancel = AtomicBool::new(false);
-    let mut settings = UnpackSettings::default();
-    settings.allow_package_unpack = true;
+    let settings = UnpackSettings {
+        allow_package_unpack: true,
+        ..UnpackSettings::default()
+    };
     let engines = resolve_engines(&settings);
 
     let pkg_path = td.path().join("sample.apk");
@@ -3067,8 +3069,10 @@ exit /b 0
     fs::write(&f_b, &part_b).unwrap();
     fs::write(&f_a, &part_a).unwrap();
 
-    let mut settings = UnpackSettings::default();
-    settings.custom_7z_path = mock_7z.to_string_lossy().into_owned();
+    let settings = UnpackSettings {
+        custom_7z_path: mock_7z.to_string_lossy().into_owned(),
+        ..UnpackSettings::default()
+    };
     let cancel = AtomicBool::new(false);
     let out_dir = td.path().join("out");
     let mut req = default_req(&f_b, Some(&out_dir));

@@ -166,10 +166,19 @@ async function addPaths(incoming: string[]) {
   await wb.addPaths(incoming, t("unpacker.workbench.emptyFolderHint"));
 }
 
+async function handlePrefChange(): Promise<void> {
+  try {
+    await persistPrefs();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
 async function onAllowPackageChange() {
   try {
     await persistPrefs();
   } catch (err) {
+    allowPackage.value = props.settings.allowPackageUnpack;
     errorMsg.value = err instanceof Error ? err.message : String(err);
     return;
   }
@@ -197,7 +206,7 @@ async function handlePickOutputDir() {
   if (dir) {
     customOutDir.value = dir;
     useCustomOut.value = true;
-    await persistPrefs();
+    await handlePrefChange();
   }
 }
 
@@ -344,7 +353,7 @@ onUnmounted(() => {
           <select
             v-model="conflictPolicy"
             class="w-full rounded-lg border border-slate-700 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-100 outline-none"
-            @change="persistPrefs"
+            @change="handlePrefChange"
           >
             <option value="overwrite">{{ t("unpacker.workbench.conflictOverwrite") }}</option>
             <option value="skip">{{ t("unpacker.workbench.conflictSkip") }}</option>
@@ -358,7 +367,7 @@ onUnmounted(() => {
           <select
             v-model="namingMode"
             class="w-full rounded-lg border border-slate-700 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-100 outline-none"
-            @change="persistPrefs"
+            @change="handlePrefChange"
           >
             <option value="same">{{ t("unpacker.workbench.namingSame") }}</option>
             <option value="unpacked">{{ t("unpacker.workbench.namingUnpacked") }}</option>
@@ -375,7 +384,7 @@ onUnmounted(() => {
             min="1"
             max="10"
             class="w-full rounded-lg border border-slate-700 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-100 outline-none"
-            @change="persistPrefs"
+            @change="handlePrefChange"
           />
         </label>
       </div>
@@ -383,7 +392,7 @@ onUnmounted(() => {
       <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
         <div class="flex flex-wrap items-center gap-4 text-xs text-slate-300">
           <label class="inline-flex cursor-pointer items-center gap-1.5">
-            <input v-model="recursive" type="checkbox" class="accent-indigo-500" @change="persistPrefs" />
+            <input v-model="recursive" type="checkbox" class="accent-indigo-500" @change="handlePrefChange" />
             {{ t("unpacker.workbench.recursive") }}
           </label>
           <label class="inline-flex cursor-pointer items-center gap-1.5">
@@ -396,7 +405,7 @@ onUnmounted(() => {
             {{ t("unpacker.workbench.allowPackage") }}
           </label>
           <label class="inline-flex cursor-pointer items-center gap-1.5">
-            <input v-model="useCustomOut" type="checkbox" class="accent-indigo-500" @change="persistPrefs" />
+            <input v-model="useCustomOut" type="checkbox" class="accent-indigo-500" @change="handlePrefChange" />
             {{ t("unpacker.workbench.customOutput") }}
           </label>
           <template v-if="useCustomOut">
@@ -406,7 +415,7 @@ onUnmounted(() => {
                 type="text"
                 :placeholder="t('unpacker.workbench.customOutputPlaceholder')"
                 class="w-56 rounded-lg border border-slate-700 bg-slate-950/70 px-2 py-1 text-xs text-slate-100 outline-none"
-                @change="persistPrefs"
+                @change="handlePrefChange"
               />
               <button
                 type="button"
@@ -416,7 +425,7 @@ onUnmounted(() => {
                 <FolderOutput class="h-3.5 w-3.5" />
               </button>
               <label class="inline-flex cursor-pointer items-center gap-1 text-[11px] text-slate-400">
-                <input v-model="autoSubfolder" type="checkbox" class="accent-indigo-500" @change="persistPrefs" />
+                <input v-model="autoSubfolder" type="checkbox" class="accent-indigo-500" @change="handlePrefChange" />
                 {{ t("unpacker.workbench.autoSubfolder") }}
               </label>
             </div>

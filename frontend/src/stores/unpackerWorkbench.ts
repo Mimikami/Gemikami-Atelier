@@ -85,6 +85,7 @@ const inFlightKeys = ref<Set<string>>(new Set());
 let activeResumeMerge: ResumeMergeState | null = null;
 let analyzeSeq = 0;
 let cardSeq = 0;
+let backendStateSeq = 0;
 let startDispatching = false;
 let stateGeneration = 0;
 let unlistenProgress: (() => void) | null = null;
@@ -146,6 +147,10 @@ export async function ensureUnpackBackendListeners(): Promise<void> {
       }
     })().catch((err) => {
       if (gen === stateGeneration) {
+        unlistenProgress?.();
+        unlistenProgress = null;
+        unlistenFinished?.();
+        unlistenFinished = null;
         listenerInitPromise = null;
       }
       throw err;
@@ -156,9 +161,16 @@ export async function ensureUnpackBackendListeners(): Promise<void> {
   if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
 
   // Subscribe BEFORE querying unpackIsRunning() so a finish event cannot slip into a TOCTOU gap.
-  const backendRunning = await unpackIsRunning();
+  // Also snapshot backendStateSeq so a stale `true` response cannot overwrite a newer finish event.
+  const stateSeqBefore = backendStateSeq;
+  let backendRunning: boolean;
+  try {
+    backendRunning = await unpackIsRunning();
+  } catch {
+    return;
+  }
   if (gen !== stateGeneration) return;
-  if (startDispatching) return;
+  if (startDispatching || stateSeqBefore !== backendStateSeq) return;
   if (!backendRunning && running.value) {
     running.value = false;
     progress.value = null;
@@ -209,8 +221,8 @@ export async function analyzeQueue(
   } catch (err) {
     if (seq !== analyzeSeq) return;
     if (rollbackOnErrorPaths && rollbackOnErrorPaths.length > 0) {
-      const dropKeys = new Set(rollbackOnErrorPaths.map(normalizePathKey));
-      queuePaths.value = queuePaths.value.filter((p) => !dropKeys.has(normalizePathKey(p)));
+      // Keep queuePaths strictly aligned with committed analyses so superseded additions cannot leave zombies.
+      queuePaths.value = analyses.value.map((a) => a.path);
     }
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -245,7 +257,11 @@ export function removeFromQueue(path: string): void {
   const targetKey = normalizePathKey(path);
   analyses.value = analyses.value.filter((a) => normalizePathKey(a.path) !== targetKey);
   queuePaths.value = queuePaths.value.filter((p) => normalizePathKey(p) !== targetKey);
-  delete expandedPreviews.value[path];
+  for (const k of Object.keys(expandedPreviews.value)) {
+    if (normalizePathKey(k) === targetKey) {
+      delete expandedPreviews.value[k];
+    }
+  }
   if (analyzing.value) {
     suppressedWhileAnalyzing.add(targetKey);
   }
@@ -253,26 +269,25 @@ export function removeFromQueue(path: string): void {
 
 export function clearQueue(): void {
   const retainedAnalyses: UnpackAnalysisReport[] = [];
-  const removedKeys = new Set<string>();
   for (const item of analyses.value) {
     if (isPathInFlight(item.path)) {
       retainedAnalyses.push(item);
     } else {
-      removedKeys.add(normalizePathKey(item.path));
-      delete expandedPreviews.value[item.path];
-    }
-  }
-  for (const p of queuePaths.value) {
-    if (!isPathInFlight(p)) {
-      removedKeys.add(normalizePathKey(p));
+      const key = normalizePathKey(item.path);
+      for (const k of Object.keys(expandedPreviews.value)) {
+        if (normalizePathKey(k) === key) {
+          delete expandedPreviews.value[k];
+        }
+      }
     }
   }
   analyses.value = retainedAnalyses;
   queuePaths.value = queuePaths.value.filter((p) => isPathInFlight(p));
   if (analyzing.value) {
-    for (const k of removedKeys) {
-      suppressedWhileAnalyzing.add(k);
-    }
+    // Cancel any in-flight folder/file analysis so expanded child archives cannot resurrect.
+    analyzeSeq++;
+    analyzing.value = false;
+    suppressedWhileAnalyzing.clear();
   }
   errorMsg.value = "";
   noticeMsg.value = "";
@@ -301,7 +316,10 @@ export async function startExtract(
   if (!preserveMerge) {
     activeResumeMerge = null;
     inFlightKeys.value = new Set(targets.map(normalizePathKey));
+  } else if (activeResumeMerge?.mode === "retry-depth1") {
+    inFlightKeys.value = new Set(targets.map(normalizePathKey));
   }
+  backendStateSeq++;
   running.value = true;
   startDispatching = true;
   try {
@@ -350,11 +368,13 @@ export async function resumeResultWithPassword(
     fileName: r.fileName,
     outputDir: r.outputDir,
   };
+  backendStateSeq++;
   running.value = true;
   startDispatching = true;
   try {
     await beforeStart?.();
     if (r.innerPaused && r.pendingPasswordPaths.length > 0) {
+      inFlightKeys.value = new Set();
       await unpackStart({
         paths: r.pendingPasswordPaths,
         outRoot: r.outputDir,
@@ -371,6 +391,7 @@ export async function resumeResultWithPassword(
       });
     } else {
       const retryPaths = r.sourcePaths?.length ? r.sourcePaths : [r.srcPath];
+      inFlightKeys.value = new Set(retryPaths.map(normalizePathKey));
       await unpackStart({
         paths: retryPaths,
         outRoot: opts.outRoot,
@@ -385,6 +406,7 @@ export async function resumeResultWithPassword(
     }
   } catch (err) {
     activeResumeMerge = null;
+    inFlightKeys.value = new Set();
     running.value = false;
     errorMsg.value = err instanceof Error ? err.message : String(err);
   } finally {
@@ -435,6 +457,7 @@ export async function retryFailedWithPassword(
 }
 
 export function handleUnpackFinished(payload: BatchExtractResult): void {
+  backendStateSeq++;
   const incomingWithIds: UnpackResultCard[] = (payload.results ?? []).map((r) => ({
     ...r,
     cardId: nextCardId(),
@@ -537,9 +560,13 @@ export function handleUnpackFinished(payload: BatchExtractResult): void {
             ...prev,
             cardId: prev.cardId,
             srcPath: merge.srcPath,
-            sourcePaths: prev.sourcePaths?.length
-              ? prev.sourcePaths
-              : incomingWithIds[0]?.sourcePaths,
+            sourcePaths: prev.innerPaused
+              ? prev.sourcePaths?.length
+                ? prev.sourcePaths
+                : incomingWithIds[0]?.sourcePaths
+              : incomingWithIds[0]?.sourcePaths?.length
+                ? incomingWithIds[0].sourcePaths
+                : prev.sourcePaths,
             fileName: merge.fileName,
             outputDir: nextOutputDir,
             ok: allOk,
@@ -692,6 +719,7 @@ export function resetUnpackerWorkbenchState(): void {
   activeResumeMerge = null;
   analyzeSeq = 0;
   cardSeq = 0;
+  backendStateSeq = 0;
   startDispatching = false;
   suppressedWhileAnalyzing.clear();
 
