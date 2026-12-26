@@ -928,9 +928,86 @@ use super::mvmz_extract::extract_json_value_recursive;
     }
 
     #[test]
+    fn heal_corrupted_control_code_entries_clears_literal_newline_hallucinations() {
+        let mut proj = TranslationProject::new("p_heal_lit_nl", "Test");
+        let now = now_unix_secs();
+        let mut push = |orig: &str, tr: &str, ctx: &str, status: TranslationStatus, locked: bool| {
+            proj.entries.push(TranslationEntry {
+                original: orig.into(),
+                translated: tr.into(),
+                context: ctx.into(),
+                status,
+                locked,
+                warning: None,
+                updated_at: now,
+            });
+        };
+        // 0: Mode A (WaifuAcademy) unlocked Machine -> MUST heal
+        push(
+            "Thank you, [player_name]-kun! You don't know how much this means to me!",
+            "谢谢你，\\n[player_name]君！你不知道这对我来说有多重要！",
+            "renpy.say",
+            TranslationStatus::Machine,
+            false,
+        );
+        // 1: Mode B (Ren'Py double-escaped multiline) unlocked Machine -> MUST heal
+        push(
+            "That's pretty presumptuous of you\n(Though probably true...)",
+            "你这话说得可真够自以为是\\n（不过大概是真的……）",
+            "renpy.say",
+            TranslationStatus::Machine,
+            false,
+        );
+        // 2: Mode B (RGSS double-escaped multiline) unlocked Machine -> MUST heal
+        push(
+            "俺の名前はレオン\n職業は錬金術師\n",
+            "我的名字是莱昂\\n职业是炼金师\\n",
+            "Window_Base.escape",
+            TranslationStatus::Machine,
+            false,
+        );
+        // 3: Locked Mode A -> MUST NOT auto-clear
+        push(
+            "Thank you, [player_name]-kun!",
+            "谢谢你，\\n[player_name]君！",
+            "renpy.say",
+            TranslationStatus::Machine,
+            true,
+        );
+        // 4: Reviewed Mode B -> MUST NOT auto-clear
+        push(
+            "Line1\nLine2",
+            "第一行\\n第二行",
+            "renpy.say",
+            TranslationStatus::Reviewed,
+            false,
+        );
+        // 5: Legitimate WOLF RPG literal \n preserved -> MUST NOT auto-clear
+        push(
+            "一行目\\n二行目",
+            "第一行\\n第二行",
+            "wolf.common",
+            TranslationStatus::Machine,
+            false,
+        );
+
+        let healed = heal_corrupted_control_code_entries(&mut proj);
+        assert_eq!(healed, 3);
+        assert_eq!(proj.entries[0].translated, "");
+        assert_eq!(proj.entries[0].status, TranslationStatus::Untranslated);
+        assert_eq!(proj.entries[1].translated, "");
+        assert_eq!(proj.entries[1].status, TranslationStatus::Untranslated);
+        assert_eq!(proj.entries[2].translated, "");
+        assert_eq!(proj.entries[2].status, TranslationStatus::Untranslated);
+        assert_eq!(proj.entries[3].translated, "谢谢你，\\n[player_name]君！");
+        assert_eq!(proj.entries[4].translated, "第一行\\n第二行");
+        assert_eq!(proj.entries[5].translated, "第一行\\n第二行");
+    }
+
+    #[test]
     fn commit3_context_upgrade_roster_hard_preserve_and_self_heal() {
         use std::collections::HashSet;
-        assert_eq!(HEAL_VALIDATOR_VERSION, 5);
+        assert_eq!(HEAL_VALIDATOR_VERSION, 6);
 
         let mut proj = TranslationProject::new("commit3-test", "Commit3");
         proj.entries.push(TranslationEntry {

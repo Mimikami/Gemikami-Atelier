@@ -8804,4 +8804,114 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn heal_project_if_needed_clears_literal_newline_hallucinations_on_v6() {
+        assert_eq!(HEAL_VALIDATOR_VERSION, 6);
+        let base = std::env::temp_dir().join(format!(
+            "okm_heal_lit_nl_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let rt = TranslationRuntime::new_with_path(base.join("ai_providers.json"));
+        let pid = "lit-nl-heal";
+        let mut proj = TranslationProject::new(pid, "LitNlHeal");
+        proj.entries.push(TranslationEntry {
+            original: "Thank you, [player_name]-kun! You don't know how much this means to me!".into(),
+            translated: "谢谢你，\\n[player_name]君！你不知道这对我来说有多重要！".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "That's pretty presumptuous of you\n(Though probably true...)".into(),
+            translated: "你这话说得可真够自以为是\\n（不过大概是真的……）".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "俺の名前はレオン\n職業は錬金術師\n".into(),
+            translated: "我的名字是莱昂\\n职业是炼金师\\n".into(),
+            context: "Window_Base.escape".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "一行目\\n二行目".into(),
+            translated: "第一行\\n第二行".into(),
+            context: "wolf.common".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Locked [player_name]".into(),
+            translated: "锁定\\n[player_name]".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: true,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Reviewed\nline".into(),
+            translated: "审校\\n行".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Reviewed,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        save_project_atomic_in(&base, &proj).unwrap();
+
+        // Simulate a stale v5 cached fingerprint so the v6 bump forces a re-scan.
+        let (file_mtime_nanos, file_len) = file_mtime_and_len(&project_path_in(&base, pid));
+        rt.healed_cache.lock().unwrap().insert(
+            pid.to_string(),
+            HealedFingerprint {
+                file_mtime_nanos,
+                file_len,
+                updated_at: proj.updated_at,
+                project_gen: rt.current_project_generation(pid),
+                validator_version: 5,
+                preserve_character_names: rt.get_preserve_character_names(),
+            },
+        );
+
+        let healed = rt
+            .heal_project_if_needed_in(&base, pid, &mut proj, "test", "load")
+            .unwrap();
+        assert_eq!(healed, 3);
+        assert_eq!(proj.entries[0].translated, "");
+        assert_eq!(proj.entries[0].status, TranslationStatus::Untranslated);
+        assert_eq!(proj.entries[1].translated, "");
+        assert_eq!(proj.entries[1].status, TranslationStatus::Untranslated);
+        assert_eq!(proj.entries[2].translated, "");
+        assert_eq!(proj.entries[2].status, TranslationStatus::Untranslated);
+        assert_eq!(proj.entries[3].translated, "第一行\\n第二行");
+        assert_eq!(proj.entries[4].translated, "锁定\\n[player_name]");
+        assert_eq!(proj.entries[5].translated, "审校\\n行");
+        assert_eq!(
+            rt.healed_cache
+                .lock()
+                .unwrap()
+                .get(pid)
+                .map(|fp| fp.validator_version),
+            Some(6)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

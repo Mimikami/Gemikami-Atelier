@@ -310,7 +310,7 @@ pub fn heal_corrupted_renpy_markup_entries(project: &mut TranslationProject) -> 
     (repaired_count, cleared_count)
 }
 
-pub const HEAL_VALIDATOR_VERSION: u32 = 5;
+pub const HEAL_VALIDATOR_VERSION: u32 = 6;
 
 fn is_foreign_name_only_script(s: &str) -> bool {
     let t = s.trim();
