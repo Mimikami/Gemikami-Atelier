@@ -1154,18 +1154,41 @@ fn normalize_wrapper_key(prefix: &str, close: char) -> (String, char) {
 }
 
 fn has_name_tag_backslash(s: &str) -> bool {
-    s.contains("\\n[")
-        || s.contains("\\N[")
-        || s.contains("\\n<")
-        || s.contains("\\N<")
-        || s.contains("\\name[")
-        || s.contains("\\Name[")
-        || s.contains("\\NAME[")
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 2 < bytes.len() {
+            let next = bytes[i + 1];
+            if matches!(next, b'n' | b'N') && matches!(bytes[i + 2], b'[' | b'<') {
+                return true;
+            }
+            if next == b'n'
+                && i + 5 < bytes.len()
+                && bytes[i + 2].eq_ignore_ascii_case(&b'a')
+                && bytes[i + 3].eq_ignore_ascii_case(&b'm')
+                && bytes[i + 4].eq_ignore_ascii_case(&b'e')
+                && bytes[i + 5] == b'['
+            {
+                return true;
+            }
+            if next == b'N'
+                && i + 5 < bytes.len()
+                && bytes[i + 2].eq_ignore_ascii_case(&b'a')
+                && bytes[i + 3].eq_ignore_ascii_case(&b'm')
+                && bytes[i + 4].eq_ignore_ascii_case(&b'e')
+                && bytes[i + 5] == b'['
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Counts standalone literal `\n`, `\r`, `\t` two-character sequences that are not
 /// escaped backslashes (`\\`), RPG Maker namebox/actor tags (`\n[digits/\...]`, `\n<...>`,
-/// `\name[...]`), or ruby/tab bracket tags (`\r[...]`, `\ruby[...]`, `\t[...]`).
+/// `\name[...]`), or ruby/tab bracket tags (`\r[...]`, `\rb[...]`, `\ruby[...]`, `\t[...]`).
 fn count_standalone_literal_escapes(s: &str) -> (usize, usize, usize) {
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0usize;
@@ -1209,6 +1232,14 @@ fn count_standalone_literal_escapes(s: &str) -> (usize, usize, usize) {
             if next == 'r' {
                 if chars.get(i + 2) == Some(&'[')
                     && find_matching_bracket(&chars, i + 2).is_some()
+                {
+                    i += 3;
+                    continue;
+                }
+                if i + 4 < chars.len()
+                    && chars[i + 2].eq_ignore_ascii_case(&'b')
+                    && chars[i + 3] == '['
+                    && find_matching_bracket(&chars, i + 3).is_some()
                 {
                     i += 3;
                     continue;
@@ -3239,9 +3270,9 @@ pub fn build_batch_prompts_with_context_and_roster(
         .iter()
         .any(|it| has_name_tag_backslash(&it.original));
     let any_real_newline = items.iter().any(|it| it.original.contains('\n'));
-    let any_literal_escaped_nl = items.iter().any(|it| {
-        it.original.contains("\\n") || it.original.contains("\\r") || it.original.contains("\\t")
-    });
+    let any_literal_escaped_nl = items
+        .iter()
+        .any(|it| count_standalone_literal_escapes(&it.original) != (0, 0, 0));
     let newline_note = if any_real_newline && !any_literal_escaped_nl {
         "；原文中的换行是 JSON 真实换行符，请保持为真实换行，切勿双转义为反斜杠加字母的字面序列"
     } else {
@@ -6518,9 +6549,11 @@ mod tests {
         assert!(!sys_bs_no_name.contains("\\n、"));
 
         // 5. Prompt gating: backslash with name tag -> includes namebox lecture
+        // Also verifies that \n[1] + real LF does NOT falsely trigger standalone \n priming
+        // or suppress the JSON real-newline anti-double-escape note.
         let bs_name_items = vec![BatchTranslateItem {
             index: 0,
-            original: "\\n<Alice>\\n[1]こんにちは".into(),
+            original: "\\n<Alice>\n\\n[1]こんにちは".into(),
             context: "drawText".into(),
         }];
         let (sys_bs_name, _) =
@@ -6528,6 +6561,31 @@ mod tests {
         assert!(sys_bs_name.contains("\\n[数字]"));
         assert!(sys_bs_name.contains("\\n<角色名>"));
         assert!(sys_bs_name.contains("\\name[...]"));
+        assert!(!sys_bs_name.contains("\\n、"));
+        assert!(sys_bs_name.contains("JSON 真实换行符"));
+
+        // 5b. Mixed-case \nAmE[...] and ruby \r[...] + real LF
+        assert!(has_name_tag_backslash("\\nAmE[Alice]"));
+        let bs_ruby_lf_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "\\r[漢,かん]\n二行目".into(),
+            context: "drawText".into(),
+        }];
+        let (sys_bs_ruby_lf, _) =
+            build_batch_prompts("p", "ja", "zh-CN", &bs_ruby_lf_items, &HashMap::new());
+        assert!(!sys_bs_ruby_lf.contains("\\n、"));
+        assert!(sys_bs_ruby_lf.contains("JSON 真实换行符"));
+
+        // 5c. Genuine standalone literal \n (WOLF RPG) keeps \n、 example and skips LF note
+        let wolf_lit_nl_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "外すことができない装備があるため、\\nこの装備を付けることができませんでした。".into(),
+            context: "wolf.common".into(),
+        }];
+        let (sys_wolf_nl, _) =
+            build_batch_prompts("p", "ja", "zh-CN", &wolf_lit_nl_items, &HashMap::new());
+        assert!(sys_wolf_nl.contains("\\n、"));
+        assert!(!sys_wolf_nl.contains("JSON 真实换行符"));
 
         // 6. Retry instruction gating
         let retry_no_bs = build_quality_retry_instruction_for_batch("zh-CN", true, false, false, false, &[]);
@@ -6555,11 +6613,13 @@ mod tests {
         assert_eq!(count_standalone_literal_escapes("\\n[player_name]"), (1, 0, 0));
         assert_eq!(count_standalone_literal_escapes("\\n<Alice\\nBob>"), (1, 0, 0));
         assert_eq!(count_standalone_literal_escapes("\\n\\r\\t"), (1, 1, 1));
-        assert_eq!(count_standalone_literal_escapes("\\r[漢,かん]\\ruby[魔術,まじゅつ]\\t[tab]"), (0, 0, 0));
+        assert_eq!(count_standalone_literal_escapes("\\r[漢,かん]\\rb[漢字,かんじ]\\rB[字,じ]\\ruby[魔術,まじゅつ]\\t[tab]"), (0, 0, 0));
         assert_eq!(count_standalone_literal_escapes("trailing\\n"), (1, 0, 0));
         assert_eq!(count_standalone_literal_escapes("\\nname"), (1, 0, 0));
         assert_eq!(count_standalone_literal_escapes("\\name[unclosed"), (1, 0, 0));
         assert_eq!(count_standalone_literal_escapes("\\r[unclosed"), (0, 1, 0));
+        assert_eq!(count_standalone_literal_escapes("\\rb[unclosed"), (0, 1, 0));
+        assert_eq!(count_standalone_literal_escapes("\\rbold"), (0, 1, 0));
         assert_eq!(count_standalone_literal_escapes("\\t[unclosed"), (0, 0, 1));
         assert_eq!(count_standalone_literal_escapes("\\n[\\V[1]]"), (0, 0, 0));
         assert_eq!(count_standalone_literal_escapes("\\n[\\n]"), (1, 0, 0));
@@ -6585,6 +6645,8 @@ mod tests {
         .is_some());
         let err_r = check_critical_control_code_corruption("Hello", "你好\\r").unwrap();
         assert!(err_r.contains("\\r"), "got: {err_r}");
+        let err_rb_drop_r = check_critical_control_code_corruption("\\rb[漢字,かんじ]の魔法", "魔法\\r").unwrap();
+        assert!(err_rb_drop_r.contains("\\r"), "got: {err_rb_drop_r}");
         let err_t = check_critical_control_code_corruption("Hello", "你好\\t").unwrap();
         assert!(err_t.contains("\\t"), "got: {err_t}");
 
