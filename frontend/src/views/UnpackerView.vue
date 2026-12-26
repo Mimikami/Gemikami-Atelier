@@ -53,6 +53,15 @@ async function handleSaveSettings(next: UnpackSettings) {
   engines.value = await unpackListEngines();
 }
 
+async function handleSettingsSaved(saved: UnpackSettings) {
+  settings.value = saved;
+  try {
+    engines.value = await unpackListEngines();
+  } catch {
+    // ignore transient engine refresh errors
+  }
+}
+
 onMounted(() => {
   void refreshMeta();
 });
@@ -113,6 +122,7 @@ onMounted(() => {
       v-if="subTab === 'workbench'"
       :settings="settings"
       @save-settings="handleSaveSettings"
+      @settings-saved="handleSettingsSaved"
     />
     <UnpackDictionaryTab
       v-else-if="subTab === 'dictionary'"

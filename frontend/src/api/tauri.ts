@@ -1233,6 +1233,7 @@ export interface DetectedGameCandidate {
 
 export interface SingleExtractResult {
   srcPath: string;
+  sourcePaths?: string[];
   fileName: string;
   outputDir: string;
   ok: boolean;

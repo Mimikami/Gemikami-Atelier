@@ -2,7 +2,6 @@
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { listen } from "@tauri-apps/api/event";
 import {
   FileArchive,
   FolderOpen,
@@ -24,18 +23,17 @@ import {
 } from "lucide-vue-next";
 import { useAppStore } from "../../stores/app";
 import {
+  useUnpackerWorkbenchStore,
+  type UnpackResultCard,
+  type UnpackRunOptions,
+} from "../../stores/unpackerWorkbench";
+import {
   pickUnpackFiles,
   pickUnpackFolder,
-  unpackAnalyzePaths,
-  unpackCancel,
-  unpackIsRunning,
   unpackOpenDir,
-  unpackStart,
-  type BatchExtractResult,
-  type UnpackAnalysisReport,
+  unpackSaveSettings,
   type UnpackConflictPolicy,
   type UnpackFolderNamingMode,
-  type UnpackProgressEvent,
   type UnpackSettings,
 } from "../../api/tauri";
 
@@ -45,19 +43,40 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: "save-settings", next: UnpackSettings): void;
+  (e: "settings-saved", saved: UnpackSettings): void;
 }>();
 
 const { t } = useI18n();
 const store = useAppStore();
+const wb = useUnpackerWorkbenchStore();
 
-const queuePaths = ref<string[]>([]);
-const analyses = ref<UnpackAnalysisReport[]>([]);
-const analyzing = ref(false);
-const running = ref(false);
-const errorMsg = ref("");
+const {
+  queuePaths,
+  analyses,
+  analyzing,
+  running,
+  progress,
+  lastBatch,
+  manualPassword,
+  resumePasswords,
+  expandedPreviews,
+  expandedLogs,
+  addedExePaths,
+  errorMsg,
+  noticeMsg,
+  hasNeedsPassword,
+  canClearResults,
+  cardKey,
+  isPathInFlight,
+  ensureUnpackBackendListeners,
+  removeFromQueue,
+  clearQueue,
+  clearResults,
+  cancelExtract,
+} = wb;
 
-const manualPassword = ref("");
 const showPassword = ref(false);
+const isDragOver = ref(false);
 const conflictPolicy = ref<UnpackConflictPolicy>(props.settings.conflictPolicy);
 const namingMode = ref<UnpackFolderNamingMode>(props.settings.folderNamingMode);
 const recursive = ref(props.settings.recursiveExtract);
@@ -82,33 +101,8 @@ watch(
   { deep: true }
 );
 
-const progress = ref<UnpackProgressEvent | null>(null);
-const lastBatch = ref<BatchExtractResult | null>(null);
-const expandedPreviews = ref<Record<string, boolean>>({});
-const expandedLogs = ref<Record<string, boolean>>({});
-const addedExePaths = ref<Record<string, boolean>>({});
-const resumePasswords = ref<Record<string, string>>({});
-
-type ResumeMergeState =
-  | {
-      mode: "resume-card";
-      srcPath: string;
-      pendingPathKeys: string[];
-      fileName: string;
-      outputDir: string;
-    }
-  | {
-      mode: "retry-depth1";
-      targetSrcPaths: string[];
-    };
-
-const normalizePathKey = (p: string) => p.replace(/\\/g, "/").toLowerCase();
-
-let activeResumeMerge: ResumeMergeState | null = null;
-
 let unlistenDrag: (() => void) | null = null;
-let unlistenProgress: (() => void) | null = null;
-let unlistenFinished: (() => void) | null = null;
+let disposed = false;
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -128,8 +122,8 @@ function zoneBarClass(role: string): string {
   return "bg-slate-600";
 }
 
-function persistPrefs() {
-  emit("save-settings", {
+function buildSettingsPayload(): UnpackSettings {
+  return {
     ...props.settings,
     conflictPolicy: conflictPolicy.value,
     folderNamingMode: namingMode.value,
@@ -139,37 +133,49 @@ function persistPrefs() {
     customOutputDir: customOutDir.value,
     autoSubfolder: autoSubfolder.value,
     allowPackageUnpack: allowPackage.value,
-  });
+  };
 }
 
-async function analyzeQueue(paths: string[]) {
-  if (paths.length === 0) {
-    analyses.value = [];
-    return;
+function buildRunOptions(): UnpackRunOptions {
+  return {
+    outRoot: useCustomOut.value && customOutDir.value.trim() ? customOutDir.value.trim() : null,
+    subfolder: useCustomOut.value ? autoSubfolder.value : false,
+    recursive: recursive.value,
+    maxDepth: Math.max(1, Math.min(10, Number(maxDepth.value) || 5)),
+    naming: namingMode.value,
+    conflict: conflictPolicy.value,
+    allowPackageUnpack: allowPackage.value,
+  };
+}
+
+async function persistPrefs(): Promise<void> {
+  const next = buildSettingsPayload();
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    const saved = await unpackSaveSettings(next);
+    emit("settings-saved", saved);
+  } else {
+    emit("save-settings", next);
   }
-  analyzing.value = true;
-  errorMsg.value = "";
-  try {
-    const res = await unpackAnalyzePaths(paths);
-    analyses.value = res;
-  } catch (err) {
-    errorMsg.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    analyzing.value = false;
-  }
+}
+
+async function analyzeQueue(paths: string[], rollbackOnErrorPaths?: string[]) {
+  await wb.analyzeQueue(paths, rollbackOnErrorPaths, t("unpacker.workbench.emptyFolderHint"));
 }
 
 async function addPaths(incoming: string[]) {
-  if (incoming.length === 0) return;
-  const seen = new Set(queuePaths.value.map((p) => p.toLowerCase()));
-  for (const p of incoming) {
-    const key = p.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      queuePaths.value.push(p);
-    }
+  await wb.addPaths(incoming, t("unpacker.workbench.emptyFolderHint"));
+}
+
+async function onAllowPackageChange() {
+  try {
+    await persistPrefs();
+  } catch (err) {
+    errorMsg.value = err instanceof Error ? err.message : String(err);
+    return;
   }
-  await analyzeQueue(queuePaths.value);
+  if (queuePaths.value.length > 0) {
+    await analyzeQueue(queuePaths.value);
+  }
 }
 
 async function handlePickFiles() {
@@ -191,269 +197,30 @@ async function handlePickOutputDir() {
   if (dir) {
     customOutDir.value = dir;
     useCustomOut.value = true;
-    persistPrefs();
+    await persistPrefs();
   }
 }
 
-function removeFromQueue(path: string) {
-  analyses.value = analyses.value.filter((a) => a.path !== path);
-  queuePaths.value = analyses.value.map((a) => a.path);
-}
-
-function clearQueue() {
-  queuePaths.value = [];
-  analyses.value = [];
-  lastBatch.value = null;
-  errorMsg.value = "";
-}
-
-const hasNeedsPassword = computed(() =>
-  Boolean(lastBatch.value?.results.some((r) => r.needsPassword))
+const hasClearableQueue = computed(
+  () =>
+    analyses.value.some((a) => !isPathInFlight(a.path)) ||
+    queuePaths.value.some((p) => !isPathInFlight(p))
 );
 
 async function startExtract(overridePaths?: string[], preserveMerge = false) {
-  const targets = overridePaths ?? analyses.value.map((a) => a.path);
-  if (targets.length === 0 || running.value) return;
-  persistPrefs();
-  errorMsg.value = "";
-  progress.value = null;
-  if (!preserveMerge) {
-    activeResumeMerge = null;
-    lastBatch.value = null;
-  }
-  running.value = true;
-  try {
-    await unpackStart({
-      paths: targets,
-      outRoot: useCustomOut.value && customOutDir.value.trim() ? customOutDir.value.trim() : null,
-      subfolder: useCustomOut.value ? autoSubfolder.value : false,
-      manualPassword: manualPassword.value,
-      recursive: recursive.value,
-      maxDepth: Math.max(1, Math.min(10, Number(maxDepth.value) || 5)),
-      naming: namingMode.value,
-      conflict: conflictPolicy.value,
-      allowPackageUnpack: allowPackage.value,
-    });
-  } catch (err) {
-    activeResumeMerge = null;
-    running.value = false;
-    errorMsg.value = err instanceof Error ? err.message : String(err);
-  }
+  await wb.startExtract(buildRunOptions(), overridePaths, preserveMerge, persistPrefs);
 }
 
-async function resumeResultWithPassword(r: BatchExtractResult["results"][number], pwOverride?: string) {
-  if (running.value) return;
-  const pw = (pwOverride ?? resumePasswords.value[r.srcPath] ?? manualPassword.value).trim();
-  if (!pw) return;
-  persistPrefs();
-  errorMsg.value = "";
-  progress.value = null;
-  activeResumeMerge = {
-    mode: "resume-card",
-    srcPath: r.srcPath,
-    pendingPathKeys: r.pendingPasswordPaths.map(normalizePathKey),
-    fileName: r.fileName,
-    outputDir: r.outputDir,
-  };
-  running.value = true;
-  try {
-    if (r.innerPaused && r.pendingPasswordPaths.length > 0) {
-      await unpackStart({
-        paths: r.pendingPasswordPaths,
-        outRoot: r.outputDir,
-        subfolder: false,
-        manualPassword: pw,
-        recursive: recursive.value,
-        maxDepth: Math.max(1, Math.min(10, Number(maxDepth.value) || 5)),
-        naming: namingMode.value,
-        conflict: conflictPolicy.value,
-        allowPackageUnpack: allowPackage.value,
-        reuseExactOutDir: true,
-        deleteSourceOnSuccess: true,
-        resumeToken: r.resumeToken,
-      });
-    } else {
-      await unpackStart({
-        paths: [r.srcPath],
-        outRoot: useCustomOut.value && customOutDir.value.trim() ? customOutDir.value.trim() : null,
-        subfolder: useCustomOut.value ? autoSubfolder.value : false,
-        manualPassword: pw,
-        recursive: recursive.value,
-        maxDepth: Math.max(1, Math.min(10, Number(maxDepth.value) || 5)),
-        naming: namingMode.value,
-        conflict: conflictPolicy.value,
-        allowPackageUnpack: allowPackage.value,
-      });
-    }
-  } catch (err) {
-    activeResumeMerge = null;
-    running.value = false;
-    errorMsg.value = err instanceof Error ? err.message : String(err);
-  }
+async function resumeResultWithPassword(r: UnpackResultCard, pwOverride?: string) {
+  await wb.resumeResultWithPassword(r, buildRunOptions(), pwOverride, persistPrefs);
 }
 
 async function retryFailedWithPassword() {
-  if (!lastBatch.value || running.value) return;
-  const pausedCards = lastBatch.value.results.filter(
-    (r) => r.needsPassword && r.innerPaused && r.pendingPasswordPaths.length > 0
-  );
-  const depth1Failures = lastBatch.value.results.filter(
-    (r) => r.needsPassword && !r.innerPaused
-  );
-  if (pausedCards.length > 0) {
-    await resumeResultWithPassword(pausedCards[0], manualPassword.value);
-    return;
-  }
-  if (depth1Failures.length > 0) {
-    const retryPaths = depth1Failures.map((r) => r.srcPath);
-    activeResumeMerge = {
-      mode: "retry-depth1",
-      targetSrcPaths: retryPaths,
-    };
-    await startExtract(retryPaths, true);
-  }
-}
-
-function handleUnpackFinished(payload: BatchExtractResult) {
-  const merge = activeResumeMerge;
-  activeResumeMerge = null;
-  if (merge && lastBatch.value) {
-    const nextResults = lastBatch.value.results.map((item) => ({ ...item }));
-    if (merge.mode === "resume-card") {
-      const idx = nextResults.findIndex((item) => item.srcPath === merge.srcPath);
-      if (idx >= 0) {
-        const prev = nextResults[idx];
-        const incoming = payload.results ?? [];
-        if (incoming.length === 0) {
-          nextResults[idx] = {
-            ...prev,
-            cancelled: payload.cancelled,
-          };
-        } else {
-          const resolvedKeys = new Set<string>();
-          for (const res of incoming) {
-            const srcKey = normalizePathKey(res.srcPath);
-            if (res.ok && !res.innerPaused && !res.cancelled) {
-              resolvedKeys.add(srcKey);
-            } else if (
-              res.needsPassword &&
-              res.innerPaused &&
-              !res.cancelled &&
-              res.pendingPasswordPaths.length > 0 &&
-              !res.pendingPasswordPaths.some((p) => normalizePathKey(p) === srcKey)
-            ) {
-              // This pending archive finished extracting and re-paused on deeper child archive(s).
-              resolvedKeys.add(srcKey);
-            }
-          }
-          const pendingSeen = new Set<string>();
-          const stillPending: string[] = [];
-          const pushPending = (p: string) => {
-            const key = normalizePathKey(p);
-            if (!pendingSeen.has(key)) {
-              pendingSeen.add(key);
-              stillPending.push(p);
-            }
-          };
-          for (const p of prev.pendingPasswordPaths) {
-            if (!resolvedKeys.has(normalizePathKey(p))) {
-              pushPending(p);
-            }
-          }
-          for (const res of incoming) {
-            if (res.needsPassword && res.innerPaused) {
-              for (const p of res.pendingPasswordPaths) {
-                pushPending(p);
-              }
-            }
-          }
-          const incomingGames = incoming.flatMap((x) => x.detectedGames ?? []);
-          const seenGames = new Set<string>();
-          const mergedGames = [...(prev.detectedGames ?? []), ...incomingGames].filter((g) => {
-            const gk = g.exePath.toLowerCase();
-            if (seenGames.has(gk)) return false;
-            seenGames.add(gk);
-            return true;
-          });
-          const anyCancelled = incoming.some((x) => x.cancelled);
-          const anyNeedsPw = stillPending.length > 0 || incoming.some((x) => x.needsPassword);
-          const allOk =
-            incoming.every((x) => x.ok) && stillPending.length === 0 && !anyCancelled;
-          const nextInnerPaused =
-            stillPending.length > 0 &&
-            (prev.innerPaused || incoming.some((x) => x.innerPaused));
-          const nextResumeToken =
-            incoming.find((x) => x.resumeToken)?.resumeToken ??
-            (stillPending.length > 0 ? prev.resumeToken : undefined);
-          nextResults[idx] = {
-            ...prev,
-            srcPath: merge.srcPath,
-            fileName: merge.fileName,
-            outputDir: merge.outputDir || prev.outputDir,
-            ok: allOk,
-            cancelled: anyCancelled,
-            needsPassword: anyNeedsPw,
-            innerPaused: nextInnerPaused,
-            pendingPasswordPaths: stillPending,
-            resumeToken: nextResumeToken,
-            blockedPackage: incoming.some((x) => x.blockedPackage),
-            layers: prev.layers + incoming.reduce((acc, x) => acc + x.layers, 0),
-            files: prev.files + incoming.reduce((acc, x) => acc + x.files, 0),
-            skippedConflicts:
-              prev.skippedConflicts + incoming.reduce((acc, x) => acc + x.skippedConflicts, 0),
-            blockedEntries:
-              prev.blockedEntries + incoming.reduce((acc, x) => acc + x.blockedEntries, 0),
-            elapsedSec: Number(
-              (prev.elapsedSec + incoming.reduce((acc, x) => acc + x.elapsedSec, 0)).toFixed(2)
-            ),
-            passwordUsed: incoming.find((x) => x.passwordUsed)?.passwordUsed || prev.passwordUsed,
-            engineUsed: incoming.find((x) => x.engineUsed)?.engineUsed || prev.engineUsed,
-            message: incoming[incoming.length - 1]?.message || prev.message,
-            logs: [...(prev.logs ?? []), ...incoming.flatMap((x) => x.logs ?? [])],
-            detectedGames: mergedGames,
-          };
-        }
-      }
-    } else if (merge.mode === "retry-depth1") {
-      const targetSet = new Set(merge.targetSrcPaths.map(normalizePathKey));
-      const incomingByKey = new Map<string, BatchExtractResult["results"][number]>();
-      for (const res of payload.results ?? []) {
-        incomingByKey.set(normalizePathKey(res.srcPath), res);
-      }
-      for (let i = 0; i < nextResults.length; i++) {
-        const key = normalizePathKey(nextResults[i].srcPath);
-        if (targetSet.has(key) && incomingByKey.has(key)) {
-          nextResults[i] = incomingByKey.get(key)!;
-        }
-      }
-    }
-    const succeeded = nextResults.filter((r) => r.ok).length;
-    const failed = nextResults.length - succeeded;
-    const cancelled = Boolean(payload.cancelled || nextResults.some((r) => r.cancelled));
-    const warnings = [
-      ...(lastBatch.value.warnings ?? []),
-      ...(payload.warnings ?? []),
-    ];
-    lastBatch.value = {
-      taskId: payload.taskId || lastBatch.value.taskId,
-      succeeded,
-      failed,
-      cancelled,
-      results: nextResults,
-      warnings: warnings.length > 0 ? warnings : undefined,
-    };
-  } else {
-    lastBatch.value = payload;
-  }
-  if (payload.warnings && payload.warnings.length > 0) {
-    errorMsg.value = payload.warnings.join("；");
-  }
-  running.value = false;
-  progress.value = null;
+  await wb.retryFailedWithPassword(buildRunOptions(), persistPrefs);
 }
 
 async function handleCancel() {
-  await unpackCancel();
+  await cancelExtract();
 }
 
 async function handleAddGame(exePath: string) {
@@ -467,38 +234,53 @@ async function handleAddGame(exePath: string) {
 }
 
 onMounted(async () => {
-  running.value = await unpackIsRunning();
+  disposed = false;
+  await ensureUnpackBackendListeners();
+  if (disposed) return;
   if ("__TAURI_INTERNALS__" in window) {
-    unlistenDrag = await getCurrentWebview().onDragDropEvent((event) => {
-      if (event.payload.type === "drop" && event.payload.paths.length > 0) {
-        void addPaths(event.payload.paths);
+    const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+      if (event.payload.type === "enter" || event.payload.type === "over") {
+        isDragOver.value = true;
+      } else if (event.payload.type === "leave") {
+        isDragOver.value = false;
+      } else if (event.payload.type === "drop") {
+        isDragOver.value = false;
+        if (event.payload.paths.length > 0) {
+          void addPaths(event.payload.paths);
+        }
       }
     });
-    unlistenProgress = await listen<UnpackProgressEvent>("unpack:progress", (event) => {
-      progress.value = event.payload;
-    });
-    unlistenFinished = await listen<BatchExtractResult>("unpack:finished", (event) => {
-      handleUnpackFinished(event.payload);
-    });
+    if (disposed) {
+      unlisten();
+    } else {
+      unlistenDrag = unlisten;
+    }
   }
 });
 
 onUnmounted(() => {
+  disposed = true;
+  isDragOver.value = false;
   unlistenDrag?.();
-  unlistenProgress?.();
-  unlistenFinished?.();
+  unlistenDrag = null;
 });
 </script>
 
 <template>
   <div class="space-y-5">
     <!-- Drop Zone -->
-    <div class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-slate-700 bg-slate-900/40 p-6 text-center">
+    <div
+      class="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed p-6 text-center transition-colors"
+      :class="
+        isDragOver
+          ? 'border-indigo-400 bg-indigo-950/35'
+          : 'border-slate-700 bg-slate-900/40'
+      "
+    >
       <div class="flex flex-wrap items-center justify-center gap-2.5">
         <button
           type="button"
-          :disabled="running"
-          class="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-indigo-500 disabled:opacity-50"
+          class="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-sm hover:bg-indigo-500"
           @click="handlePickFiles"
         >
           <FileArchive class="h-4 w-4" />
@@ -506,8 +288,7 @@ onUnmounted(() => {
         </button>
         <button
           type="button"
-          :disabled="running"
-          class="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+          class="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-sm font-medium text-slate-200 hover:bg-slate-800"
           @click="handlePickFolder"
         >
           <FolderOpen class="h-4 w-4" />
@@ -516,7 +297,7 @@ onUnmounted(() => {
         <button
           v-if="queuePaths.length > 0"
           type="button"
-          :disabled="running"
+          :disabled="!hasClearableQueue"
           class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
           @click="clearQueue"
         >
@@ -524,11 +305,12 @@ onUnmounted(() => {
           {{ t("unpacker.workbench.clearQueue") }}
         </button>
       </div>
-      <div class="flex items-center gap-2 text-xs text-slate-400">
+      <div class="flex items-center gap-2 text-xs" :class="isDragOver ? 'text-indigo-200' : 'text-slate-400'">
         <Upload class="h-3.5 w-3.5 text-indigo-400" />
-        <span>{{ t("unpacker.workbench.dropHint") }}</span>
+        <span>{{ isDragOver ? t("unpacker.workbench.dragOverHint") : t("unpacker.workbench.dropHint") }}</span>
       </div>
       <p v-if="analyzing" class="text-xs text-indigo-300">{{ t("unpacker.workbench.analyzing") }}</p>
+      <p v-if="noticeMsg" class="text-xs text-amber-300">{{ noticeMsg }}</p>
       <p v-if="errorMsg" class="font-mono text-xs text-rose-400">{{ errorMsg }}</p>
     </div>
 
@@ -609,12 +391,7 @@ onUnmounted(() => {
               v-model="allowPackage"
               type="checkbox"
               class="accent-amber-500"
-              @change="
-                () => {
-                  persistPrefs();
-                  if (queuePaths.length > 0) void analyzeQueue(queuePaths);
-                }
-              "
+              @change="onAllowPackageChange"
             />
             {{ t("unpacker.workbench.allowPackage") }}
           </label>
@@ -659,12 +436,16 @@ onUnmounted(() => {
           <button
             v-else
             type="button"
-            :disabled="analyses.length === 0"
+            :disabled="running || analyzing || analyses.length === 0"
             class="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-medium text-white shadow-sm hover:bg-emerald-500 disabled:opacity-50"
             @click="() => startExtract()"
           >
             <Play class="h-3.5 w-3.5" />
-            {{ t("unpacker.workbench.start") }}
+            {{
+              analyses.length > 0
+                ? t("unpacker.workbench.startWithCount", { count: analyses.length })
+                : t("unpacker.workbench.start")
+            }}
           </button>
         </div>
       </div>
@@ -712,7 +493,7 @@ onUnmounted(() => {
         />
         <button
           type="button"
-          :disabled="!manualPassword"
+          :disabled="!manualPassword.trim()"
           class="rounded-lg bg-amber-600 px-3 py-1 font-medium text-white hover:bg-amber-500 disabled:opacity-50"
           @click="retryFailedWithPassword"
         >
@@ -721,10 +502,10 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <!-- X-Ray Analysis Cards -->
+    <!-- Pending Queue / X-Ray Analysis Cards -->
     <div v-if="analyses.length > 0" class="space-y-3">
       <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
-        {{ t("unpacker.workbench.xrayTitle") }} ({{ analyses.length }})
+        {{ t("unpacker.workbench.xrayTitleWithCount", { count: analyses.length }) }}
       </h2>
 
       <div
@@ -736,6 +517,13 @@ onUnmounted(() => {
           <div class="min-w-0">
             <div class="flex flex-wrap items-center gap-2">
               <span class="truncate text-sm font-semibold text-white">{{ item.fileName }}</span>
+              <span
+                v-if="isPathInFlight(item.path)"
+                class="inline-flex items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-300"
+              >
+                <RefreshCw class="h-3 w-3 animate-spin" />
+                {{ t("unpacker.workbench.inFlightBadge") }}
+              </span>
               <span class="rounded bg-indigo-500/20 px-2 py-0.5 text-[11px] font-medium text-indigo-300">
                 {{ item.label }}
               </span>
@@ -765,7 +553,8 @@ onUnmounted(() => {
           </div>
           <button
             type="button"
-            class="shrink-0 rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-300"
+            :disabled="isPathInFlight(item.path)"
+            class="shrink-0 rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-rose-300 disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-slate-400"
             @click="removeFromQueue(item.path)"
           >
             <Trash2 class="h-4 w-4" />
@@ -843,23 +632,42 @@ onUnmounted(() => {
 
     <!-- Results Summary & Detected Games -->
     <div v-if="lastBatch" class="space-y-3">
-      <div class="flex items-center justify-between">
-        <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          {{ t("unpacker.workbench.resultsTitle") }}
-        </h2>
-        <span class="text-xs text-slate-300">
-          {{
-            t("unpacker.workbench.batchSummary", {
-              ok: lastBatch.succeeded,
-              fail: lastBatch.failed,
-            })
-          }}
-        </span>
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-3">
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-400">
+            {{ t("unpacker.workbench.resultsTitle") }}
+          </h2>
+          <span class="text-xs text-slate-300">
+            {{
+              t("unpacker.workbench.batchSummary", {
+                ok: lastBatch.succeeded,
+                fail: lastBatch.failed,
+              })
+            }}
+          </span>
+        </div>
+        <button
+          type="button"
+          :disabled="!canClearResults"
+          class="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+          @click="clearResults"
+        >
+          <Trash2 class="h-3.5 w-3.5" />
+          {{ t("unpacker.workbench.clearResults") }}
+        </button>
+      </div>
+
+      <div
+        v-if="lastBatch.cancelled && lastBatch.results.length === 0"
+        class="flex items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-950/20 px-4 py-3 text-xs text-amber-200"
+      >
+        <AlertTriangle class="h-4 w-4 shrink-0 text-amber-400" />
+        <span>{{ t("unpacker.workbench.cancelledEmptyNotice") }}</span>
       </div>
 
       <div
         v-for="r in lastBatch.results"
-        :key="r.srcPath"
+        :key="cardKey(r)"
         class="rounded-xl border p-4 space-y-3"
         :class="
           r.ok
@@ -942,7 +750,7 @@ onUnmounted(() => {
               v-if="r.logs.length > 0"
               type="button"
               class="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
-              @click="expandedLogs[r.srcPath] = !expandedLogs[r.srcPath]"
+              @click="expandedLogs[cardKey(r)] = !expandedLogs[cardKey(r)]"
             >
               {{ t("unpacker.workbench.toggleLogs") }}
             </button>
@@ -956,7 +764,7 @@ onUnmounted(() => {
         >
           <Lock class="h-3.5 w-3.5 shrink-0 text-amber-400" />
           <input
-            v-model="resumePasswords[r.srcPath]"
+            v-model="resumePasswords[cardKey(r)]"
             type="text"
             :placeholder="
               r.innerPaused
@@ -968,7 +776,7 @@ onUnmounted(() => {
           />
           <button
             type="button"
-            :disabled="!(resumePasswords[r.srcPath] || manualPassword)"
+            :disabled="!(resumePasswords[cardKey(r)]?.trim() || manualPassword.trim())"
             class="rounded-md bg-amber-600 px-3 py-1 font-medium text-white hover:bg-amber-500 disabled:opacity-50"
             @click="resumeResultWithPassword(r)"
           >
@@ -981,7 +789,7 @@ onUnmounted(() => {
         </div>
 
         <div
-          v-if="expandedLogs[r.srcPath]"
+          v-if="expandedLogs[cardKey(r)]"
           class="max-h-32 overflow-y-auto rounded-lg bg-slate-950/60 p-2 font-mono text-[11px] text-slate-300 space-y-0.5"
         >
           <div v-for="(line, li) in r.logs" :key="li">{{ line }}</div>
