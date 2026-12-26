@@ -828,6 +828,7 @@ mod tests {
         let dummy_pw = "FAKE_TEST_SECRET_123";
         let res = okm_core::unpacker::SingleExtractResult {
             src_path: "a.zip".into(),
+            source_paths: Vec::new(),
             file_name: "a.zip".into(),
             output_dir: "out".into(),
             ok: true,
@@ -951,6 +952,7 @@ mod tests {
             warnings: Vec::new(),
             results: vec![okm_core::unpacker::SingleExtractResult {
                 src_path: "a.zip".into(),
+                source_paths: Vec::new(),
                 file_name: "a.zip".into(),
                 output_dir: "out".into(),
                 ok: true,

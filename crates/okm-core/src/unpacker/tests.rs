@@ -2937,3 +2937,172 @@ fn recheck24_deeper_pause_releases_parent_while_keeping_unfinished_sibling() {
     let active_done = sessions.active_pending_paths_excluding(&std::collections::HashSet::new());
     assert!(active_done.is_empty(), "leftover active pending: {active_done:?}");
 }
+
+#[test]
+fn explicit_allow_package_unpack_false_overrides_settings_true() {
+    let td = TempDir::new("allow_pkg_override");
+    let cancel = AtomicBool::new(false);
+    let mut settings = UnpackSettings::default();
+    settings.allow_package_unpack = true;
+    let engines = resolve_engines(&settings);
+
+    let pkg_path = td.path().join("sample.apk");
+    fs::write(&pkg_path, build_test_zip(&[("app.txt", b"apk")], None, false)).unwrap();
+    let out_dir = td.path().join("out");
+
+    let mut req = default_req(&pkg_path, Some(&out_dir));
+    req.allow_package_unpack = false;
+    let res = extract_universal(&pkg_path, &req, &settings, &engines, &[], 1, 1, "t", &cancel, |_| {});
+    assert!(!res.ok, "explicit req.allow_package_unpack=false must block package unpack");
+    assert!(res.blocked_package, "expected blocked_package=true");
+}
+
+#[test]
+fn source_paths_populates_single_and_split_volumes() {
+    let td = TempDir::new("source_paths_single_split");
+    let cancel = AtomicBool::new(false);
+    let settings = UnpackSettings::default();
+    let engines = resolve_engines(&settings);
+
+    // 1) Single archive
+    let single = td.path().join("one.zip");
+    fs::write(&single, build_test_zip(&[("a.txt", b"hello")], None, false)).unwrap();
+    let out1 = td.path().join("out1");
+    let r1 = extract_universal(&single, &default_req(&single, Some(&out1)), &settings, &engines, &[], 1, 1, "t1", &cancel, |_| {});
+    assert!(r1.ok, "{}", r1.message);
+    assert_eq!(r1.source_paths.len(), 1);
+    assert_eq!(
+        super::pipeline::norm_file_key(Path::new(&r1.source_paths[0])),
+        super::pipeline::norm_file_key(&single)
+    );
+
+    // 2) Multi-volume set (fake .zip.001 + .zip.002 — source_paths captures all discovered members)
+    let v1 = td.path().join("vol.zip.001");
+    let v2 = td.path().join("vol.zip.002");
+    fs::write(&v1, b"part-one-data").unwrap();
+    fs::write(&v2, b"part-two-data").unwrap();
+    let out2 = td.path().join("out2");
+    let r2 = extract_universal(&v1, &default_req(&v1, Some(&out2)), &settings, &engines, &[], 1, 1, "t2", &cancel, |_| {});
+    let keys: std::collections::HashSet<String> = r2
+        .source_paths
+        .iter()
+        .map(|p| super::pipeline::norm_file_key(Path::new(p)))
+        .collect();
+    assert_eq!(keys.len(), 2, "expected both volume members in source_paths: {:?}", r2.source_paths);
+    assert!(keys.contains(&super::pipeline::norm_file_key(&v1)));
+    assert!(keys.contains(&super::pipeline::norm_file_key(&v2)));
+}
+
+#[test]
+#[cfg(windows)]
+fn renamed_encrypted_volume_group_populates_source_paths_and_strips_temp_pending_paths() {
+    use super::pipeline::extract_batch_readonly;
+
+    let td = TempDir::new("renamed_vol_source_paths");
+    // Deterministic mock 7z engine emitting RAR-style Volume Index metadata for renamed files
+    // and failing with Wrong password on depth-1 extract when manual password is absent.
+    let mock_7z = td.path().join("mock_7z.cmd");
+    let script = r#"@echo off
+setlocal enabledelayedexpansion
+set "CMD=%~1"
+set "ALL=%*"
+if /i "%CMD%"=="l" (
+  echo 7-Zip Mock
+  echo --
+  echo !ALL! | findstr /i "renamed_a.dat" >nul && (
+    echo Type = Rar5
+    echo Volume Index = 1
+    echo ----------
+    echo Path = secret.txt
+    echo Size = 12
+    echo Encrypted = +
+    exit /b 0
+  )
+  echo !ALL! | findstr /i "renamed_b.dat" >nul && (
+    echo Type = Rar5
+    echo Volume Index = 0
+    echo ----------
+    echo Path = secret.txt
+    echo Size = 12
+    echo Encrypted = +
+    exit /b 0
+  )
+  echo !ALL! | findstr /i "renamed_archive.7z.001" >nul && (
+    echo Type = Rar5
+    echo Volume Index = 0
+    echo ----------
+    echo Path = secret.txt
+    echo Size = 12
+    echo Encrypted = +
+    exit /b 0
+  )
+  exit /b 2
+)
+if /i "%CMD%"=="x" (
+  echo !ALL! | findstr /i /c:"-pSecretVolPw" >nul && (
+    for %%A in (%*) do (
+      set "ARG=%%~A"
+      if /i "!ARG:~0,2!"=="-o" (
+        set "ODIR=!ARG:~2!"
+        if not exist "!ODIR!" mkdir "!ODIR!"
+        echo unlocked>"!ODIR!\secret.txt"
+      )
+    )
+    exit /b 0
+  )
+  echo ERROR: Wrong password : secret.txt
+  exit /b 2
+)
+exit /b 0
+"#;
+    fs::write(&mock_7z, script.replace('\n', "\r\n")).unwrap();
+
+    // Two renamed encrypted-header split files (>=128 bytes so looks_like_split_head_or_body matches).
+    let mut part_b = vec![0x52u8, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00];
+    part_b.resize(256, 0x11);
+    let mut part_a = vec![0x52u8, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00];
+    part_a.resize(256, 0x22);
+    let f_b = td.path().join("renamed_b.dat");
+    let f_a = td.path().join("renamed_a.dat");
+    fs::write(&f_b, &part_b).unwrap();
+    fs::write(&f_a, &part_a).unwrap();
+
+    let mut settings = UnpackSettings::default();
+    settings.custom_7z_path = mock_7z.to_string_lossy().into_owned();
+    let cancel = AtomicBool::new(false);
+    let out_dir = td.path().join("out");
+    let mut req = default_req(&f_b, Some(&out_dir));
+    req.paths = vec![
+        f_b.to_string_lossy().into_owned(),
+        f_a.to_string_lossy().into_owned(),
+    ];
+
+    let batch = extract_batch_readonly(&req, &settings, &[], "t_ren_fail", &cancel, |_| {});
+    assert_eq!(batch.results.len(), 1, "expected 1 merged renamed group result: {:?}", batch.results);
+    let r = &batch.results[0];
+    let src_keys: std::collections::HashSet<String> = r
+        .source_paths
+        .iter()
+        .map(|p| super::pipeline::norm_file_key(Path::new(p)))
+        .collect();
+    let expected_keys: std::collections::HashSet<String> = [f_b.as_path(), f_a.as_path()]
+        .into_iter()
+        .map(super::pipeline::norm_file_key)
+        .collect();
+    assert_eq!(src_keys, expected_keys, "source_paths must contain all renamed volumes");
+    assert!(r.needs_password, "expected depth-1 needs_password on encrypted split volume: {}", r.message);
+    assert!(
+        r.pending_password_paths
+            .iter()
+            .all(|p| Path::new(p).exists()),
+        "temp paths inside assembled.dir must be stripped from pending_password_paths: {:?}",
+        r.pending_password_paths
+    );
+
+    // Retry with correct password using source_paths succeeds
+    req.paths = r.source_paths.clone();
+    req.manual_password = "SecretVolPw".into();
+    let batch_ok = extract_batch_readonly(&req, &settings, &[], "t_ren_ok", &cancel, |_| {});
+    assert_eq!(batch_ok.results.len(), 1);
+    assert!(batch_ok.results[0].ok, "{}", batch_ok.results[0].message);
+}

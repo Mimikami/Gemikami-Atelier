@@ -294,6 +294,8 @@ pub struct DetectedGameCandidate {
 #[serde(rename_all = "camelCase")]
 pub struct SingleExtractResult {
     pub src_path: String,
+    #[serde(default)]
+    pub source_paths: Vec<String>,
     pub file_name: String,
     pub output_dir: String,
     pub ok: bool,
@@ -2523,7 +2525,7 @@ where
         .to_string();
 
     let mut eff_settings = settings.clone();
-    eff_settings.allow_package_unpack = req.allow_package_unpack || settings.allow_package_unpack;
+    eff_settings.allow_package_unpack = req.allow_package_unpack;
 
     let out_root = req
         .out_root
@@ -2538,6 +2540,7 @@ where
 
     let mut result = SingleExtractResult {
         src_path: src.to_string_lossy().into_owned(),
+        source_paths: Vec::new(),
         file_name: file_name.clone(),
         output_dir: out_dir.to_string_lossy().into_owned(),
         ok: false,
@@ -2568,6 +2571,10 @@ where
             let fp = file_fingerprint(&p);
             (p, fp)
         })
+        .collect();
+    result.source_paths = src_targets
+        .iter()
+        .map(|(p, _)| p.to_string_lossy().into_owned())
         .collect();
     let mut root_protected_keys: HashSet<String> = extra_protected_keys.clone();
     for (p, _) in &src_targets {
@@ -3133,6 +3140,10 @@ where
                 &mut on_progress,
             );
             r.src_path = orig_first.to_string_lossy().into_owned();
+            r.source_paths = group
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
             r.file_name = orig_first
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -3151,6 +3162,17 @@ where
                 }
                 r.output_dir = safe_out_dir.to_string_lossy().into_owned();
             }
+            // Strip temporary staging paths inside assembled.dir before it is dropped on depth-1 failure.
+            let temp_dir_prefix = norm_file_key(&assembled.dir);
+            let temp_dir_with_sep = format!("{}\\", temp_dir_prefix.trim_end_matches('\\'));
+            r.pending_password_paths.retain(|p| {
+                let p_path = Path::new(p);
+                if p_path.starts_with(&assembled.dir) {
+                    return false;
+                }
+                let pk = norm_file_key(p_path);
+                pk != temp_dir_prefix && !pk.starts_with(&temp_dir_with_sep)
+            });
             if r.ok && !r.inner_paused && !r.cancelled && is_resume_attempt {
                 if let Some(store) = external_sessions.as_deref_mut() {
                     store.mark_pending_completed(
