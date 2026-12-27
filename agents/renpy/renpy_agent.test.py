@@ -141,10 +141,12 @@ class PrefObj(object):
     afm_enable = False
 
 class MockScreenDisp(object):
-    def __init__(self, scope):
+    def __init__(self, scope, screen_name=None):
         self.scope = scope
+        if screen_name is not None:
+            self.screen_name = screen_name
 
-mock_say_screen = MockScreenDisp({"what": "The garden is being upgraded.", "who": "Ashley"})
+mock_say_screen = MockScreenDisp({"what": "The garden is being upgraded.", "who": "Ashley"}, screen_name="say")
 
 class SceneListsObj(object):
     def get_all_displayables(self):
@@ -446,8 +448,9 @@ class MockTransform(object):
         self.child = child
 
 class MockRealScreenDisplayable(object):
-    def __init__(self, scope):
+    def __init__(self, scope, screen_name="say"):
         self.screen = object()  # blueprint has NO .scope
+        self.screen_name = screen_name
         self.scope = scope
 
 real_scr = MockRealScreenDisplayable({
@@ -456,6 +459,8 @@ real_scr = MockRealScreenDisplayable({
     "_kwargs": {"who": "耳神", "what": "From one castle to another."},
     "_args": ("Loading will lose unsaved progress.",),
 })
+real_scr_who_t = renpy_text_mod.Text("耳神")
+real_scr_arg_t = renpy_text_mod.Text("Loading will lose unsaved progress.")
 wrapped_scr = MockTransform(real_scr)
 
 class MockSLE(object):
@@ -463,7 +468,7 @@ class MockSLE(object):
         self.displayable = disp
 
 class LayersSceneLists(object):
-    layers = {"transient": [MockSLE(wrapped_scr)]}
+    layers = {"transient": [MockSLE(wrapped_scr), MockSLE(real_scr_arg_t)]}
     def get_all_displayables(self):
         return []
 
@@ -479,13 +484,15 @@ call_rpc("translation.setEntries", {
     "replace": False,
 })
 assert real_scr.scope["what"] == "从一座城堡到另一座城堡。"
-assert real_scr.scope["_kwargs"]["what"] == "从一座城堡到另一座城堡。"
-assert real_scr.scope["_args"] == ("读取将丢失未保存的进度。",)
+assert real_scr.scope["_kwargs"]["what"] == "From one castle to another."
+assert real_scr.scope["_args"] == ("Loading will lose unsaved progress.",)
+assert real_scr_arg_t.text == "读取将丢失未保存的进度。"
 
 call_rpc("translation.configure", {"enabled": False})
 assert real_scr.scope["what"] == "From one castle to another."
 assert real_scr.scope["_kwargs"]["what"] == "From one castle to another."
 assert real_scr.scope["_args"] == ("Loading will lose unsaved progress.",)
+assert real_scr_arg_t.text == "Loading will lose unsaved progress."
 call_rpc("translation.configure", {"enabled": True})
 renpy_mod.game.context = orig_ctx_fn
 
@@ -1183,7 +1190,8 @@ try:
     inp_scr.scope = {"screen_name": "input", "prompt": "Enter your name:"}
     renpy_mod.game.context = lambda: TempCtx([inp_scr])
     renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=True)
-    assert inp_scr.scope["prompt"] == "请输入你的名字："
+    assert inp_scr.scope["prompt"] == "Enter your name:"
+    assert prompt_t.text == "请输入你的名字："
     assert sib_inp.text[1] == "Alice"
     polled_prompt = call_rpc("translation.pollCaptured", {"limit": 100})
     assert any(it["original"] == "Type nickname:" for it in polled_prompt["items"])
@@ -1230,8 +1238,6 @@ try:
     assert sv_scope["_kwargs"]["text"] == "Start"
     assert sv_scope["custom_var"] == "Al"
     assert sv_scope["_kwargs"]["custom_var"] == "Al"
-    assert "text" not in sv_scr._okm_orig_scope
-    assert "text" not in sv_scr._okm_orig_scope["_kwargs"]
     assert dict_scope["text"] == "Start"
     assert dict_scope["_kwargs"]["text"] == "Start"
     assert sv_only_scope["text"] == "Start"
@@ -1414,13 +1420,15 @@ try:
     inner_sv_scr = PreInputScreen([inner_sv_inp])
     inner_sv_scr.screen_name = ("inner_input",)
     inner_sv_scr.scope = {"screen_name": "inner_input", "text": "Start"}
-    outer_sv_scr = PreInputScreen([inner_sv_scr])
+    outer_label_t = renpy_text_mod.Text("Start")
+    outer_sv_scr = PreInputScreen([inner_sv_scr, outer_label_t])
     outer_sv_scr.screen_name = ("outer_display",)
     outer_sv_scr.scope = {"screen_name": "outer_display", "text": "Start"}
-    renpy_mod.game.context = lambda: FlatCtx([inner_sv_inp, inner_sv_scr, outer_sv_scr])
+    renpy_mod.game.context = lambda: FlatCtx([inner_sv_inp, inner_sv_scr, outer_sv_scr, outer_label_t])
     renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
     assert inner_sv_scr.scope["text"] == "Start"
-    assert outer_sv_scr.scope["text"] == "开始", "Inner screen input binding must not leak to outer screen"
+    assert outer_sv_scr.scope["text"] == "Start", "Non-say screen scope must never be mutated"
+    assert outer_label_t.text == "开始", "Display Text widget still refreshes without mutating scope"
 
     # 7d) _is_console_screen_obj recognizes tuple scr.name == ("_console",)
     class _TupleNameScr(object):
@@ -1786,8 +1794,8 @@ try:
     assert uncached_what_widget.text == mari_post_tr, uncached_what_widget.text
     assert wrapped_widget.text == "{i}" + mari_post_tr + "{/i}", wrapped_widget.text
     assert esc_scr.scope["what"] == mari_post_tr, esc_scr.scope["what"]
-    assert esc_scr.scope["_kwargs"]["what"] == mari_post_tr, esc_scr.scope["_kwargs"]
-    assert esc_scr.scope["_args"][0] == mari_post_tr, esc_scr.scope["_args"]
+    assert esc_scr.scope["_kwargs"]["what"] == mari_post, esc_scr.scope["_kwargs"]
+    assert esc_scr.scope["_args"][0] == mari_post, esc_scr.scope["_args"]
 
     # Cached zero-backflow ADVCharacter.__call__ simulation (do_display -> display_say -> Text)
     call_rpc("translation.pollCaptured", {"limit": 500})
@@ -1814,5 +1822,295 @@ try:
     assert renpy_agent._TRANS["recent_escaped_pre_sub"] == {}
 finally:
     renpy_mod.game.context = orig_ctx_esc
+
+# ---------------------------------------------------------------------------
+# 10) Crash-prevention regressions: Headmaster, Being a DIK, My Daughter Forever,
+#     hooked_translate_string triple guard, 21 internal screens, markup/printf safety
+# ---------------------------------------------------------------------------
+call_rpc("translation.setEntries", {
+    "replace": True,
+    "silent": True,
+    "entries": {
+        "Staff": "教职工",
+        "Are you sure?": "你确定吗？",
+        "Save Game": "保存游戏",
+        "Hello": "你好世界，欢迎光临！",
+        "Hello {w}world": "你好，{w}世界",
+        "Hello {nw}": "你好{nw}",
+        "Hello {p=1.0}world": "你好{p=1.0}世界",
+        "Raw bracket [[test]": "原始括号 [[测试]",
+        "Say line": "台词译文很长很长",
+        "Internal error text": "不该被翻译的错误文本",
+        "Accessibility label": "辅助功能标签",
+    },
+})
+
+# 10a) Headmaster: profile_screen/confirm/file_slots scopes & items captions are never mutated
+class _ItemObj(object):
+    def __init__(self, caption):
+        self.caption = caption
+
+class _GameScreen(object):
+    def __init__(self, screen_name, scope, children=None):
+        self.screen = object()
+        self.screen_name = screen_name
+        self.scope = scope
+        self.children = children or []
+
+staff_label_t = renpy_text_mod.Text("Staff")
+profile_scr = _GameScreen(
+    "profile_screen",
+    {
+        "screen_name": "profile_screen",
+        "cat": "Staff",
+        "_kwargs": {"cat": "Staff"},
+        "_args": ("Staff",),
+        "items": [_ItemObj("Staff")],
+    },
+    children=[staff_label_t],
+)
+confirm_t = renpy_text_mod.Text("Are you sure?")
+confirm_scr = _GameScreen(
+    "confirm",
+    {"screen_name": "confirm", "message": "Are you sure?"},
+    children=[confirm_t],
+)
+slots_t = renpy_text_mod.Text("Save Game")
+slots_scr = _GameScreen(
+    "file_slots",
+    {"screen_name": "file_slots", "title": "Save Game"},
+    children=[slots_t],
+)
+orig_ctx_10 = renpy_mod.game.context
+class _Ctx10(object):
+    def __init__(self, screens):
+        self.scene_lists = type("_SL10", (), {
+            "layers": {"screens": [MockSLE(s) for s in screens]},
+            "get_all_displayables": lambda self: [],
+        })()
+renpy_mod.game.context = lambda: _Ctx10([profile_scr, confirm_scr, slots_scr])
+try:
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert profile_scr.scope["cat"] == "Staff"
+    assert profile_scr.scope["_kwargs"]["cat"] == "Staff"
+    assert profile_scr.scope["_args"] == ("Staff",)
+    assert profile_scr.scope["items"][0].caption == "Staff"
+    assert confirm_scr.scope["message"] == "Are you sure?"
+    assert slots_scr.scope["title"] == "Save Game"
+    assert staff_label_t.text == "教职工"
+    assert confirm_t.text == "你确定吗？"
+    assert slots_t.text == "保存游戏"
+
+    # 10b) Being a DIK: say.scope["what"] skipped mid-{w}/{p}/{nw} pause or when widget is sliced
+    pause_say_scr = _GameScreen(
+        "say",
+        {"screen_name": "say", "what": "Hello {w}world", "who": "Alice"},
+    )
+    pause_say_scr.widgets = {}
+    nw_say_scr = _GameScreen(
+        "say",
+        {"screen_name": "say", "what": "Hello {nw}", "who": "Alice"},
+    )
+    p_say_scr = _GameScreen(
+        "say",
+        {"screen_name": "say", "what": "Hello {p=1.0}world", "who": "Alice"},
+    )
+    sliced_w = object.__new__(MockText)
+    sliced_w.style = MockStyle()
+    sliced_w.text = "Hello"
+    sliced_w.start = 0
+    sliced_w.end = 3
+    sliced_w.set_calls = 0
+    sliced_w.updated = 0
+    sliced_w._okm_orig_text = "Hello"
+    sliced_say_scr = _GameScreen(
+        "say",
+        {"screen_name": "say", "what": "Hello", "who": "Alice"},
+        children=[sliced_w],
+    )
+    sliced_say_scr.widgets = {"what": sliced_w}
+    full_end_w = object.__new__(MockText)
+    full_end_w.style = MockStyle()
+    full_end_w.text = "Hello"
+    full_end_w.start = 0
+    full_end_w.end = 5
+    full_end_w.set_calls = 0
+    full_end_w.updated = 0
+    full_end_w._okm_orig_text = "Hello"
+    full_end_scr = _GameScreen("hud", {"screen_name": "hud"}, children=[full_end_w])
+
+    # substitute=False with pre-sub [[ in desired when orig had post-sub single [
+    sub_false_w = object.__new__(MockText)
+    sub_false_w.style = MockStyle()
+    sub_false_w.substitute = False
+    sub_false_w.text = "Raw bracket [test]"
+    sub_false_w._okm_orig_text = "Raw bracket [test]"
+    sub_false_w._okm_has_interp = True
+    sub_false_w.set_calls = 0
+    sub_false_w.updated = 0
+    sub_false_scr = _GameScreen("hud2", {"screen_name": "hud2"}, children=[sub_false_w])
+
+    renpy_mod.game.context = lambda: _Ctx10([pause_say_scr, nw_say_scr, p_say_scr, sliced_say_scr, full_end_scr, sub_false_scr])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert pause_say_scr.scope["what"] == "Hello {w}world"
+    assert nw_say_scr.scope["what"] == "Hello {nw}"
+    assert p_say_scr.scope["what"] == "Hello {p=1.0}world"
+    assert sliced_say_scr.scope["what"] == "Hello"
+    assert sliced_w.text == "Hello"
+    assert sliced_w.set_calls == 0
+    # Full-length end=5 must be cleared so longer translation isn't truncated
+    assert full_end_w.text == "你好世界，欢迎光临！"
+    assert full_end_w.end is None
+    assert getattr(full_end_w, "_okm_orig_end", None) == 5
+    assert sub_false_w.text == "原始括号 [测试]"
+    # Disabling restores _okm_orig_end
+    renpy_agent._TRANS["enabled"] = False
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert full_end_w.text == "Hello"
+    assert full_end_w.end == 5
+    assert not hasattr(full_end_w, "_okm_orig_end")
+    renpy_agent._TRANS["enabled"] = True
+
+    # Test direct _prepare_text_for_set_text unescapes [[ only when orig didn't have [[, never touches {{
+    assert renpy_agent._prepare_text_for_set_text(sub_false_w, "Single [x]", "[[甲] {{乙}") == "[甲] {{乙}"
+    assert renpy_agent._prepare_text_for_set_text(sub_false_w, "Double [[x]", "[[甲] {{乙}") == "[[甲] {{乙}"
+
+    # 10c) hooked_display_say & hooked_do_display rebuild or clear kwargs["dtt"]
+    class _MockDTT(object):
+        def __init__(self, s):
+            self.s = s
+    class _BadDTT(object):
+        def __init__(self, s):
+            if s != "Say line":
+                raise ValueError("cannot rebuild")
+            self.s = s
+    old_dtt = _MockDTT("Say line")
+    seen_ds_kwargs = {}
+    orig_inner_ds = renpy_char_mod.display_say
+    # Wrap _rebuild_dtt_kwarg test directly and via hooked_display_say
+    kw_ok = {"dtt": old_dtt}
+    renpy_agent._rebuild_dtt_kwarg(kw_ok, "台词译文很长很长", renpy_char_mod)
+    assert isinstance(kw_ok["dtt"], _MockDTT) and kw_ok["dtt"].s == "台词译文很长很长"
+    kw_bad = {"dtt": _BadDTT("Say line")}
+    renpy_agent._rebuild_dtt_kwarg(kw_bad, "台词译文很长很长", renpy_char_mod)
+    assert "dtt" not in kw_bad
+    ds_res = renpy_char_mod.display_say("Alice", "Say line", dtt=old_dtt)
+    assert ds_res.text == "台词译文很长很长"
+    adv_dtt_res = renpy_char_mod.ADVCharacter().do_display("Alice", "Say line", dtt=old_dtt)
+    assert adv_dtt_res.text == "台词译文很长很长"
+
+    # 10d) My Daughter Forever: hooked_text_init & hooked_set_text run orig with in_hook=True for id="what"
+    inner_ts_results = []
+    saved_orig_t_init = renpy_text_mod.Text.__init__
+    saved_orig_set_text = renpy_text_mod.Text.set_text
+    # Temporarily test via a fresh MockText subclass? Instead verify _TRANS["in_hook"] behavior directly
+    # by checking translate_string called inside orig_t_init / orig_set_text returns untranslated!
+    seen_what_in_hook = []
+    orig_inner_init = MockText.__init__
+    orig_inner_set = MockText.set_text
+    def _spy_translate_in_init(self, text, *args, **kwargs):
+        seen_what_in_hook.append(("init", kwargs.get("id"), renpy_agent._TRANS["in_hook"], renpy_tr_mod.translate_string("Staff")))
+        return orig_inner_init(self, text, *args, **kwargs)
+    # Re-verify using the installed hooked_text_init via closure? Check indirectly by translating inside style/mock
+    class _SpyText(object):
+        def __init__(self, text, *args, **kwargs):
+            seen_what_in_hook.append(("init", kwargs.get("id"), renpy_agent._TRANS["in_hook"], renpy_tr_mod.translate_string("Staff")))
+            self.text = text
+            self.style = MockStyle()
+        def set_text(self, text, *args, **kwargs):
+            seen_what_in_hook.append(("set", getattr(self, "_okm_is_what", False), renpy_agent._TRANS["in_hook"], renpy_tr_mod.translate_string("Staff")))
+            self.text = text
+    # Verify via module re-hook on _SpyText
+    saved_text_cls = renpy_text_mod.Text
+    saved_hooked_flag = renpy_agent._TRANS["hooked"]
+    renpy_text_mod.Text = _SpyText
+    renpy_agent._TRANS["hooked"] = False
+    try:
+        renpy_agent._install_translation_hooks()
+        wt = _SpyText("Staff", id="what")
+        wt.set_text("Staff")
+        assert seen_what_in_hook[0] == ("init", "what", True, "Staff"), seen_what_in_hook
+        assert seen_what_in_hook[1] == ("set", True, True, "Staff"), seen_what_in_hook
+    finally:
+        renpy_text_mod.Text = saved_text_cls
+        renpy_agent._TRANS["hooked"] = saved_hooked_flag
+
+    # 10e) hooked_translate_string triple guard & 21 internal screens
+    assert len(renpy_agent._INTERNAL_SKIP_SCREENS) == 21
+    for allow_name in ("_accessibility", "_accessibility_preferences", "_gamepad", "_progress", "_ctc"):
+        assert allow_name not in renpy_agent._INTERNAL_SKIP_SCREENS
+    for skip_name in (
+        "_console", "_trace_screen", "_exception", "_exception_actions", "_parse_errors",
+        "_developer", "_inspector", "_style_inspector", "_variable_viewer", "_image_attributes",
+        "_missing_images", "_image_location_picker", "_image_location_picker_image",
+        "_image_load_log", "_translation_identifier", "_filename_and_line", "_performance",
+        "_bubble_editor", "_bubble_window_area_editor", "_translation_info", "_auto_voice",
+    ):
+        assert skip_name in renpy_agent._INTERNAL_SKIP_SCREENS
+
+    # (i) explicit language=None (kwarg and positional)
+    assert renpy_tr_mod.translate_string("Staff", language=None) == "Staff"
+    assert renpy_tr_mod.translate_string("Staff", None) == "Staff"
+    assert renpy_tr_mod.translate_string("Staff") == "教职工"
+
+    # (ii) predicting=True guard
+    import types as _types
+    pred_mod = _types.ModuleType("renpy.display.predict")
+    pred_mod.predicting = True
+    sys.modules["renpy.display.predict"] = pred_mod
+    renpy_mod.display.predict = pred_mod
+    try:
+        assert renpy_tr_mod.translate_string("Staff") == "Staff"
+        pred_mod.predicting = False
+        assert renpy_tr_mod.translate_string("Staff") == "教职工"
+    finally:
+        sys.modules.pop("renpy.display.predict", None)
+        if hasattr(renpy_mod.display, "predict"):
+            delattr(renpy_mod.display, "predict")
+
+    # (iii) internal screen guard (_exception skipped, _accessibility allowed)
+    scr_mod = _types.ModuleType("renpy.display.screen")
+    active_scr_ref = [None]
+    scr_mod.current_screen = lambda: active_scr_ref[0]
+    sys.modules["renpy.display.screen"] = scr_mod
+    renpy_mod.display.screen = scr_mod
+    try:
+        active_scr_ref[0] = _GameScreen("_exception", {"screen_name": "_exception"})
+        assert renpy_tr_mod.translate_string("Staff") == "Staff"
+        active_scr_ref[0] = _GameScreen("_developer", {"screen_name": "_developer"})
+        assert renpy_tr_mod.translate_string("Staff") == "Staff"
+        active_scr_ref[0] = _GameScreen("_accessibility", {"screen_name": "_accessibility"})
+        assert renpy_tr_mod.translate_string("Accessibility label") == "辅助功能标签"
+    finally:
+        sys.modules.pop("renpy.display.screen", None)
+        if hasattr(renpy_mod.display, "screen"):
+            delattr(renpy_mod.display, "screen")
+
+    # 10f) Python _parse_renpy_markup & _is_safe_renpy_translation hardening
+    brs, tgs, ubr, utg, scb = renpy_agent._parse_renpy_markup(r"\[player] \{b}hi\{/b}")
+    assert brs == ["[player]"]
+    assert tgs == ["{b}", "{/b}"]
+    assert not ubr and not utg and not scb
+    # Multiset counts
+    assert renpy_agent._is_safe_renpy_translation("[a] [a]", "[a]") is False
+    assert renpy_agent._is_safe_renpy_translation("[a] [a]", "[a] [a]") is True
+    assert renpy_agent._is_safe_renpy_translation("{b}x{/b}", "{b}x{/b}{b}y{/b}") is False
+    # Stray } and empty {}
+    assert renpy_agent._is_safe_renpy_translation("Hello", "你好}") is False
+    assert renpy_agent._is_safe_renpy_translation("{{ok}", "{{好}") is True
+    assert renpy_agent._is_safe_renpy_translation("Hello", "你好 {}") is False
+    # Python % specs, %% consumption, and English % prose tolerance
+    assert renpy_agent._is_safe_renpy_translation("Score: %s", "分数：") is False
+    assert renpy_agent._is_safe_renpy_translation("Score: %s", "分数：%d") is False
+    assert renpy_agent._is_safe_renpy_translation("Show %%s", "显示 %s") is False
+    assert renpy_agent._is_safe_renpy_translation("Show %%s", "显示 %%s") is True
+    assert renpy_agent._is_safe_renpy_translation("%(name)s %.2f %02d %i %u %x %X %r", "%(name)s %.2f %02d %i %u %x %X %r") is True
+    assert renpy_agent._is_safe_renpy_translation("%(name)s", "%(姓名)s") is False
+    assert renpy_agent._is_safe_renpy_translation("+10% score", "+10% 分数") is True
+    assert renpy_agent._is_safe_renpy_translation("100% honest", "100% 诚实") is True
+    assert renpy_agent._is_safe_renpy_translation("50%s", "百分之五十") is True
+    assert renpy_agent._is_safe_renpy_translation("%score", "分数") is True
+finally:
+    renpy_mod.game.context = orig_ctx_10
 
 print("renpy_agent.test.py: ALL TESTS PASSED")

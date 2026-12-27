@@ -277,6 +277,7 @@ def _parse_renpy_markup(txt):
     tags = []
     unclosed_br = False
     unclosed_tg = False
+    stray_close_braces = False
     n = len(txt)
     i = 0
     br_depth = 0
@@ -285,9 +286,6 @@ def _parse_renpy_markup(txt):
     tg_start = 0
     while i < n:
         ch = txt[i]
-        if ch == "\\" and i + 1 < n and txt[i + 1] in ("[", "]", "{", "}", "\\"):
-            i += 2
-            continue
         if br_depth == 0 and tg_depth == 0 and i + 1 < n:
             if (ch == "[" and txt[i + 1] == "[") or (ch == "{" and txt[i + 1] == "{"):
                 i += 2
@@ -318,6 +316,8 @@ def _parse_renpy_markup(txt):
                     tg_depth -= 1
                     if tg_depth == 0:
                         tags.append(txt[tg_start:i + 1])
+                else:
+                    stray_close_braces = True
                 i += 1
                 continue
         i += 1
@@ -325,7 +325,98 @@ def _parse_renpy_markup(txt):
         unclosed_br = True
     if tg_depth > 0:
         unclosed_tg = True
-    return brackets, tags, unclosed_br, unclosed_tg
+    return brackets, tags, unclosed_br, unclosed_tg, stray_close_braces
+
+
+_PY_FMT_FLAGS = set(["#", "0", "-", "+"])
+_PY_FMT_LENGTHS = set(["h", "l", "L"])
+_PY_FMT_CONVS = set(["d", "i", "o", "u", "x", "X", "e", "E", "f", "F", "g", "G", "c", "r", "s"])
+
+
+def _extract_python_format_specs(txt):
+    specs = []
+    n = len(txt)
+    i = 0
+    while i < n:
+        if txt[i] != "%":
+            i += 1
+            continue
+        if i + 1 >= n:
+            break
+        if txt[i + 1] == "%":
+            i += 2
+            continue
+        if txt[i + 1] == "(":
+            close_idx = txt.find(")", i + 2)
+            if close_idx > i + 2:
+                key_part = txt[i + 2:close_idx]
+                if "\n" not in key_part and "\r" not in key_part:
+                    j = close_idx + 1
+                    while j < n and txt[j] in _PY_FMT_FLAGS:
+                        j += 1
+                    while j < n and "0" <= txt[j] <= "9":
+                        j += 1
+                    if j < n and txt[j] == ".":
+                        j += 1
+                        while j < n and "0" <= txt[j] <= "9":
+                            j += 1
+                    if j < n and txt[j] in _PY_FMT_LENGTHS:
+                        j += 1
+                    if j < n and txt[j] in _PY_FMT_CONVS:
+                        specs.append(txt[i:j + 1])
+                        i = j + 1
+                        continue
+            i += 1
+            continue
+        prev_is_digit = (i > 0 and "0" <= txt[i - 1] <= "9")
+        j = i + 1
+        while j < n and txt[j] in _PY_FMT_FLAGS:
+            j += 1
+        while j < n and "0" <= txt[j] <= "9":
+            j += 1
+        if j < n and txt[j] == ".":
+            j += 1
+            while j < n and "0" <= txt[j] <= "9":
+                j += 1
+        if j < n and txt[j] in _PY_FMT_LENGTHS:
+            j += 1
+        if j < n and txt[j] in _PY_FMT_CONVS:
+            nxt_c = txt[j + 1] if j + 1 < n else ""
+            next_is_alpha = bool(nxt_c and (("a" <= nxt_c <= "z") or ("A" <= nxt_c <= "Z")))
+            if not prev_is_digit and not next_is_alpha:
+                specs.append(txt[i:j + 1])
+                i = j + 1
+                continue
+        i += 1
+    return specs
+
+
+def _count_tokens(items):
+    counts = {}
+    for tok in items:
+        counts[tok] = counts.get(tok, 0) + 1
+    return counts
+
+
+def _has_renpy_pause_tag(val):
+    if isinstance(val, (list, tuple)):
+        for it in val:
+            if _has_renpy_pause_tag(it):
+                return True
+        return False
+    if not isinstance(val, (_TEXT_TYPE, bytes)):
+        return False
+    txt = _safe_text(val)
+    if "{" not in txt:
+        return False
+    _, tags, _, _, _ = _parse_renpy_markup(txt)
+    for tok in tags:
+        parsed = _parse_renpy_tag_name(tok)
+        if parsed is not None:
+            is_close, name = parsed
+            if not is_close and name in ("w", "p", "nw"):
+                return True
+    return False
 
 
 def _parse_renpy_tag_name(tok):
@@ -410,18 +501,18 @@ def _is_safe_renpy_translation(orig, tr):
     t_n, t_r, t_t = _count_renpy_literal_escapes(t_txt)
     if t_n > o_n or t_r > o_r or t_t > o_t:
         return False
-    o_br, o_tg, o_ubr, o_utg = _parse_renpy_markup(o_txt)
-    t_br, t_tg, t_ubr, t_utg = _parse_renpy_markup(t_txt)
-    if (t_ubr and not o_ubr) or (t_utg and not o_utg):
+    o_br, o_tg, o_ubr, o_utg, o_scb = _parse_renpy_markup(o_txt)
+    t_br, t_tg, t_ubr, t_utg, t_scb = _parse_renpy_markup(t_txt)
+    if (t_ubr and not o_ubr) or (t_utg and not o_utg) or (t_scb and not o_scb):
         return False
-    o_br_set = set(o_br)
-    for tok in t_br:
-        if tok not in o_br_set:
-            return False
-    o_tg_set = set(o_tg)
-    for tok in t_tg:
-        if tok not in o_tg_set:
-            return False
+    if _count_tokens(t_br) != _count_tokens(o_br):
+        return False
+    if _count_tokens(t_tg) != _count_tokens(o_tg):
+        return False
+    o_pct = _extract_python_format_specs(o_txt)
+    t_pct = _extract_python_format_specs(t_txt)
+    if _count_tokens(t_pct) != _count_tokens(o_pct):
+        return False
     paired = _paired_renpy_tag_names(o_tg)
     if paired:
         stack = []
@@ -1527,7 +1618,30 @@ def _extract_strings_from_text_val(val):
     return []
 
 
-_CONSOLE_SCREEN_NAMES = set(["_console"])
+_INTERNAL_SKIP_SCREENS = set([
+    "_console",
+    "_trace_screen",
+    "_exception",
+    "_exception_actions",
+    "_parse_errors",
+    "_developer",
+    "_inspector",
+    "_style_inspector",
+    "_variable_viewer",
+    "_image_attributes",
+    "_missing_images",
+    "_image_location_picker",
+    "_image_location_picker_image",
+    "_image_load_log",
+    "_translation_identifier",
+    "_filename_and_line",
+    "_performance",
+    "_bubble_editor",
+    "_bubble_window_area_editor",
+    "_translation_info",
+    "_auto_voice",
+])
+_CONSOLE_SCREEN_NAMES = _INTERNAL_SKIP_SCREENS
 
 
 def _get_renpy_input_cls(r=None):
@@ -1633,7 +1747,7 @@ def _is_in_console_screen(r):
         return False
     try:
         disp_pkg = getattr(r, "display", None)
-        scr_mod = getattr(disp_pkg, "screen", None) if disp_pkg is not None else None
+        scr_mod = (getattr(disp_pkg, "screen", None) if disp_pkg is not None else None) or sys.modules.get("renpy.display.screen")
         cur_scr = getattr(scr_mod, "current_screen", None) if scr_mod is not None else None
         if callable(cur_scr):
             cur_scr = cur_scr()
@@ -2085,8 +2199,75 @@ def _collect_live_tree(r):
     return live_screens, tree_texts
 
 
-_STD_SCOPE_KEYS = ("what", "who", "message", "title", "prompt", "text", "caption")
-_SKIP_SCOPE_KEYS = set(["screen_name", "layer", "tag", "style_prefix", "variant", "id", "name", "action"])
+def _is_text_widget_sliced(t_obj, cur_t):
+    t_start = getattr(t_obj, "start", None)
+    t_end = getattr(t_obj, "end", None)
+    if t_start is not None and t_start != 0:
+        return True
+    if t_end is not None:
+        cur_strs = _extract_strings_from_text_val(cur_t)
+        if not cur_strs:
+            return True
+        if len(cur_strs) == 1:
+            if t_end < len(cur_strs[0]):
+                return True
+        else:
+            if t_end < sum(len(s) for s in cur_strs):
+                return True
+    return False
+
+
+def _prepare_text_for_set_text(t_obj, orig_t, desired):
+    # Ren'Py's Text.set_text defaults substitute=False, so passing pre-sub '[['
+    # into a widget holding post-sub single '[' would render literal '[['.
+    # Never unescape '{{' here because Text.tokenize() parses single '{' as a tag
+    # even when substitute=False.
+    if isinstance(desired, (_TEXT_TYPE, bytes)):
+        ds = _safe_text(desired)
+        if "[[" in ds:
+            orig_strs = _extract_strings_from_text_val(orig_t)
+            orig_has_dbl = any("[[" in s for s in orig_strs)
+            if not orig_has_dbl:
+                return _unescape_renpy_double_brackets(ds)
+    elif isinstance(desired, (list, tuple)):
+        orig_strs = _extract_strings_from_text_val(orig_t)
+        orig_has_dbl = any("[[" in s for s in orig_strs)
+        if not orig_has_dbl:
+            changed = False
+            out_items = []
+            for item in desired:
+                if isinstance(item, (_TEXT_TYPE, bytes)) and "[[" in _safe_text(item):
+                    out_items.append(_unescape_renpy_double_brackets(item))
+                    changed = True
+                else:
+                    out_items.append(item)
+            if changed:
+                return tuple(out_items) if isinstance(desired, tuple) else out_items
+    return desired
+
+
+def _rebuild_dtt_kwarg(kwargs, new_what, char_mod=None):
+    if "dtt" not in kwargs:
+        return
+    old_dtt = kwargs.get("dtt")
+    if old_dtt is None:
+        return
+    if not isinstance(new_what, (_TEXT_TYPE, bytes)):
+        kwargs.pop("dtt", None)
+        return
+    try:
+        kwargs["dtt"] = type(old_dtt)(new_what)
+        return
+    except Exception:
+        pass
+    dtt_cls = getattr(char_mod, "DialogueTextTags", None) if char_mod is not None else None
+    if dtt_cls is not None:
+        try:
+            kwargs["dtt"] = dtt_cls(new_what)
+            return
+        except Exception:
+            pass
+    kwargs.pop("dtt", None)
 
 
 def _do_live_refresh(r, force_restart=False, allow_capture=False):
@@ -2111,64 +2292,8 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
         if not _TRANS["refresh_last_err"]:
             _TRANS["refresh_last_err"] = _safe_text(exc)
 
-    def _update_scope_dict(scope_dict, orig_map, skip_keys=None):
-        changed_local = False
-        for k, cur_v in list(scope_dict.items()):
-            if not isinstance(cur_v, (_TEXT_TYPE, bytes)):
-                continue
-            ks = _safe_text(k)
-            if ks.startswith("_") or ks in _SKIP_SCOPE_KEYS:
-                continue
-            if skip_keys and ks in skip_keys:
-                orig_map.pop(ks, None)
-                continue
-            is_std = ks in _STD_SCOPE_KEYS
-            if not is_std:
-                if _TRANS["enabled"]:
-                    if ks not in orig_map and _lookup_renpy_text_arg(cur_v, allow_post_sub=True) == cur_v:
-                        continue
-                elif ks not in orig_map:
-                    continue
-            if ks not in orig_map and not _is_known_translated_output(cur_v):
-                orig_map[ks] = cur_v
-            base_v = orig_map.get(ks, cur_v)
-            if _TRANS["enabled"]:
-                tr_v = _lookup_renpy_text_arg(base_v, allow_post_sub=True)
-                if tr_v != cur_v:
-                    scope_dict[k] = tr_v
-                    changed_local = True
-            elif ks in orig_map and cur_v != base_v:
-                scope_dict[k] = base_v
-                changed_local = True
-        items_val = scope_dict.get("items")
-        if isinstance(items_val, (list, tuple)):
-            for item in items_val:
-                cap = getattr(item, "caption", None)
-                if not isinstance(cap, (_TEXT_TYPE, bytes)):
-                    continue
-                if not hasattr(item, "_okm_orig_caption") and not _is_known_translated_output(cap):
-                    try:
-                        item._okm_orig_caption = cap
-                    except Exception:
-                        pass
-                base_cap = getattr(item, "_okm_orig_caption", cap)
-                if _TRANS["enabled"]:
-                    tr_cap = _lookup_renpy_text_arg(base_cap, allow_post_sub=True)
-                    if tr_cap != cap:
-                        try:
-                            item.caption = tr_cap
-                            changed_local = True
-                        except Exception:
-                            pass
-                elif hasattr(item, "_okm_orig_caption") and cap != base_cap:
-                    try:
-                        item.caption = base_cap
-                        changed_local = True
-                    except Exception:
-                        pass
-        return changed_local
-
-    # 1. Update active screen scopes (say / choice / confirm / menu screens)
+    # 1. Minimal safe transient whitelist: ONLY say.scope["what"] when not mid-{w}/{p}/{nw} pause.
+    # Never mutate non-say screen scopes, _kwargs, _args, items[i].caption, or local state vars.
     screen_names = []
     for d in live_screens:
         try:
@@ -2181,10 +2306,15 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
             if not isinstance(scope, dict):
                 continue
             sn = scope.get("screen_name") or getattr(scr, "screen_name", None)
-            if sn and len(screen_names) < 12:
-                sn_txt = _normalize_screen_name(sn)
-                if sn_txt and sn_txt not in screen_names:
-                    screen_names.append(sn_txt)
+            sn_txt = _normalize_screen_name(sn)
+            scr_bp_name = _normalize_screen_name(getattr(getattr(d, "screen", None), "name", None))
+            if sn_txt and len(screen_names) < 12 and sn_txt not in screen_names:
+                screen_names.append(sn_txt)
+            elif scr_bp_name and len(screen_names) < 12 and scr_bp_name not in screen_names:
+                screen_names.append(scr_bp_name)
+            is_say_screen = (sn_txt == "say" or (not sn_txt and scr_bp_name == "say"))
+            if not is_say_screen:
+                continue
             orig_scope = getattr(scr, "_okm_orig_scope", None)
             if orig_scope is None:
                 orig_scope = {}
@@ -2193,41 +2323,31 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                 except Exception:
                     pass
             bound_vars = screen_bound_vars.get(id(scr))
-            scr_changed = _update_scope_dict(scope, orig_scope, skip_keys=bound_vars)
-            kw_dict = scope.get("_kwargs")
-            if isinstance(kw_dict, dict):
-                orig_kw = orig_scope.get("_kwargs")
-                if not isinstance(orig_kw, dict):
-                    orig_kw = {}
-                    orig_scope["_kwargs"] = orig_kw
-                if _update_scope_dict(kw_dict, orig_kw, skip_keys=bound_vars):
+            if bound_vars and "what" in bound_vars:
+                orig_scope.pop("what", None)
+                continue
+            cur_what = scope.get("what")
+            if not isinstance(cur_what, (_TEXT_TYPE, bytes)):
+                continue
+            if _has_renpy_pause_tag(cur_what) or _has_renpy_pause_tag(orig_scope.get("what")):
+                continue
+            widgets_map = getattr(scr, "widgets", None) or getattr(d, "widgets", None)
+            if isinstance(widgets_map, dict):
+                what_widget = widgets_map.get("what")
+                if what_widget is not None and _is_text_widget_sliced(what_widget, getattr(what_widget, "text", None)):
+                    continue
+            if "what" not in orig_scope and not _is_known_translated_output(cur_what):
+                orig_scope["what"] = cur_what
+            base_what = orig_scope.get("what", cur_what)
+            scr_changed = False
+            if _TRANS["enabled"]:
+                tr_what = _lookup_renpy_text_arg(base_what, allow_post_sub=True)
+                if tr_what != cur_what:
+                    scope["what"] = tr_what
                     scr_changed = True
-            args_val = scope.get("_args")
-            if isinstance(args_val, (list, tuple)):
-                if "_args" not in orig_scope:
-                    orig_scope["_args"] = list(args_val)
-                base_args = orig_scope["_args"]
-                new_args = []
-                args_changed = False
-                for idx, av in enumerate(args_val):
-                    bv = base_args[idx] if idx < len(base_args) else av
-                    if isinstance(av, (_TEXT_TYPE, bytes)):
-                        if isinstance(bv, (_TEXT_TYPE, bytes)) and _is_known_translated_output(bv):
-                            bv = av
-                        if _TRANS["enabled"]:
-                            tv = _lookup_renpy_text_arg(bv, allow_post_sub=True)
-                            new_args.append(tv)
-                            if tv != av:
-                                args_changed = True
-                        else:
-                            new_args.append(bv)
-                            if bv != av:
-                                args_changed = True
-                    else:
-                        new_args.append(av)
-                if args_changed:
-                    scope["_args"] = tuple(new_args) if isinstance(args_val, tuple) else new_args
-                    scr_changed = True
+            elif "what" in orig_scope and cur_what != base_what:
+                scope["what"] = base_what
+                scr_changed = True
             if scr_changed:
                 scopes_hit += 1
                 any_changed = True
@@ -2299,32 +2419,47 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                         has_ps_hit = True
             if orig_t is None or (not has_ps_hit and (getattr(t_obj, "_okm_has_interp", False) or _has_renpy_interp(orig_t))):
                 continue
+            if _is_text_widget_sliced(t_obj, cur_t) or _has_renpy_pause_tag(orig_t):
+                continue
             if _TRANS["enabled"]:
                 desired = _lookup_renpy_text_arg(orig_t, allow_post_sub=True)
-                if desired != orig_t and not _text_equals(cur_t, desired):
-                    try:
-                        t_obj._okm_applied_tr = desired
-                    except Exception:
-                        pass
-                    _apply_cjk_font_to_text(t_obj, desired, r)
-                    any_changed = True
-                    widgets_hit += 1
-                    if hasattr(t_obj, "set_text"):
+                if desired != orig_t:
+                    render_desired = _prepare_text_for_set_text(t_obj, orig_t, desired)
+                    if not _text_equals(cur_t, render_desired):
+                        try:
+                            t_obj._okm_applied_tr = render_desired
+                        except Exception:
+                            pass
+                        _apply_cjk_font_to_text(t_obj, render_desired, r)
+                        any_changed = True
+                        widgets_hit += 1
+                        t_end = getattr(t_obj, "end", None)
+                        if t_end is not None:
+                            if not hasattr(t_obj, "_okm_orig_end"):
+                                try:
+                                    t_obj._okm_orig_end = t_end
+                                except Exception:
+                                    pass
+                            try:
+                                t_obj.end = None
+                            except Exception:
+                                pass
                         prev_hook = _TRANS["in_hook"]
                         _TRANS["in_hook"] = True
                         try:
-                            t_obj.set_text(desired)
+                            if hasattr(t_obj, "set_text"):
+                                t_obj.set_text(render_desired)
+                            if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
+                                t_obj.kill_layout()
+                            if hasattr(t_obj, "update") and callable(t_obj.update):
+                                t_obj.update()
                         finally:
                             _TRANS["in_hook"] = prev_hook
-                    if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
-                        t_obj.kill_layout()
-                    if hasattr(t_obj, "update") and callable(t_obj.update):
-                        t_obj.update()
-                    if callable(invalidate_fn):
-                        invalidate_fn(t_obj)
-                    if callable(redraw_fn):
-                        redraw_fn(t_obj, 0)
-                elif desired == orig_t and allow_capture and from_tree:
+                        if callable(invalidate_fn):
+                            invalidate_fn(t_obj)
+                        if callable(redraw_fn):
+                            redraw_fn(t_obj, 0)
+                elif allow_capture and from_tree:
                     for s in _extract_strings_from_text_val(cur_t):
                         if _screen_text_needs_capture(s) and len(_TRANS["captured"]) < _TRANS["max_captured"]:
                             _TRANS["captured_set"].add(s)
@@ -2339,17 +2474,23 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                     pass
                 any_changed = True
                 widgets_hit += 1
-                if hasattr(t_obj, "set_text"):
-                    prev_hook = _TRANS["in_hook"]
-                    _TRANS["in_hook"] = True
+                if hasattr(t_obj, "_okm_orig_end"):
                     try:
+                        t_obj.end = t_obj._okm_orig_end
+                        delattr(t_obj, "_okm_orig_end")
+                    except Exception:
+                        pass
+                prev_hook = _TRANS["in_hook"]
+                _TRANS["in_hook"] = True
+                try:
+                    if hasattr(t_obj, "set_text"):
                         t_obj.set_text(desired)
-                    finally:
-                        _TRANS["in_hook"] = prev_hook
-                if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
-                    t_obj.kill_layout()
-                if hasattr(t_obj, "update") and callable(t_obj.update):
-                    t_obj.update()
+                    if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
+                        t_obj.kill_layout()
+                    if hasattr(t_obj, "update") and callable(t_obj.update):
+                        t_obj.update()
+                finally:
+                    _TRANS["in_hook"] = prev_hook
                 if callable(invalidate_fn):
                     invalidate_fn(t_obj)
                 if callable(redraw_fn):
@@ -2548,7 +2689,17 @@ def _install_translation_hooks():
         _TRANS["orig_translate_string"] = orig_ts
         def hooked_translate_string(s, *args, **kwargs):
             res = orig_ts(s, *args, **kwargs)
-            if _TRANS["enabled"] and not _TRANS["in_hook"]:
+            explicit_none_lang = (
+                ("language" in kwargs and kwargs.get("language") is None)
+                or (len(args) >= 1 and args[0] is None)
+            )
+            if (
+                _TRANS["enabled"]
+                and not _TRANS["in_hook"]
+                and not explicit_none_lang
+                and not _is_renpy_predicting(r)
+                and not _is_in_console_screen(r)
+            ):
                 _TRANS["in_hook"] = True
                 try:
                     _record_recent_escaped_pre_sub(res)
@@ -2593,6 +2744,7 @@ def _install_translation_hooks():
         def hooked_display_say(who, what, *args, **kwargs):
             prev_who = _TRANS["active_say_who"]
             prev_what = _TRANS["active_say_what"]
+            orig_what = what
             resolved_who = None
             if who is not None and isinstance(who, (_TEXT_TYPE, bytes)):
                 resolved_who = _safe_text(who).strip()
@@ -2609,6 +2761,8 @@ def _install_translation_hooks():
                         what = _translate_renpy_text_arg(what, "renpy.say", True, True)
                 finally:
                     _TRANS["in_hook"] = False
+                if what != orig_what:
+                    _rebuild_dtt_kwarg(kwargs, what, char_mod)
                 if _TRANS["in_do_display"] <= 0:
                     _capture_renpy_lookahead(start_at_current=False)
                     _maybe_preload_current_scene(force=False)
@@ -2626,6 +2780,7 @@ def _install_translation_hooks():
         def hooked_do_display(self, who, what, *args, **kwargs):
             prev_who = _TRANS["active_say_who"]
             prev_what = _TRANS["active_say_what"]
+            orig_what = what
             resolved_who = None
             if who is not None and isinstance(who, (_TEXT_TYPE, bytes)):
                 resolved_who = _safe_text(who).strip()
@@ -2642,6 +2797,8 @@ def _install_translation_hooks():
                         what = _translate_renpy_text_arg(what, "renpy.say", True, True)
                 finally:
                     _TRANS["in_hook"] = False
+                if what != orig_what:
+                    _rebuild_dtt_kwarg(kwargs, what, char_mod)
                 _capture_renpy_lookahead(start_at_current=False)
                 _maybe_preload_current_scene(force=False)
             _TRANS["active_say_who"] = resolved_who
@@ -2728,7 +2885,15 @@ def _install_translation_hooks():
                     cjk_tok = _ensure_cjk_font(r)
                     if cjk_tok and not _is_icon_font_name(kwargs.get("font")):
                         kwargs["font"] = cjk_tok
-                res = orig_t_init(self, text, *args, **kwargs)
+                if is_what_widget:
+                    prev_hook = _TRANS["in_hook"]
+                    _TRANS["in_hook"] = True
+                    try:
+                        res = orig_t_init(self, text, *args, **kwargs)
+                    finally:
+                        _TRANS["in_hook"] = prev_hook
+                else:
+                    res = orig_t_init(self, text, *args, **kwargs)
                 if not has_interp:
                     _track_live_text(self)
                 return res
@@ -2780,7 +2945,15 @@ def _install_translation_hooks():
                         self._okm_applied_tr = text if text != raw_text else None
                     except Exception:
                         pass
-                res = orig_set_text(self, text, *args, **kwargs)
+                if getattr(self, "_okm_is_what", False):
+                    prev_hook = _TRANS["in_hook"]
+                    _TRANS["in_hook"] = True
+                    try:
+                        res = orig_set_text(self, text, *args, **kwargs)
+                    finally:
+                        _TRANS["in_hook"] = prev_hook
+                else:
+                    res = orig_set_text(self, text, *args, **kwargs)
                 if not has_interp:
                     _track_live_text(self)
                 return res
