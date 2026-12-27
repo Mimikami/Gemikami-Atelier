@@ -828,6 +828,196 @@ fn multiset_missing_and_extra(
     (missing, extra)
 }
 
+fn filter_renpy_brackets_for_mode(items: &[String], strict_no_extra: bool) -> Vec<String> {
+    if strict_no_extra {
+        items.to_vec()
+    } else {
+        items
+            .iter()
+            .filter(|b| {
+                b.strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .is_some_and(is_non_renpy_control_bracket_inner)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+fn filter_renpy_tags_for_mode(items: &[String], strict_no_extra: bool) -> Vec<String> {
+    if strict_no_extra {
+        items.to_vec()
+    } else {
+        items
+            .iter()
+            .filter(|tg| {
+                tg.strip_prefix('{')
+                    .and_then(|s| s.strip_suffix('}'))
+                    .is_some_and(is_control_brace_inner)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+fn check_paired_tag_nesting(o_tags: &[String], t_tags: &[String]) -> bool {
+    let paired = paired_tag_names(o_tags);
+    if paired.is_empty() {
+        return true;
+    }
+    let mut stack: Vec<String> = Vec::new();
+    for tok in t_tags {
+        if let Some((is_close, name)) = parse_tag_name(tok) {
+            if !paired.contains(&name) {
+                continue;
+            }
+            if is_close {
+                if stack.last().is_some_and(|top| top == &name) {
+                    stack.pop();
+                } else {
+                    return false;
+                }
+            } else {
+                stack.push(name);
+            }
+        }
+    }
+    stack.is_empty()
+}
+
+fn format_token_count_diffs(expected: &[String], actual: &[String]) -> Vec<String> {
+    let mut exp_counts: HashMap<&str, usize> = HashMap::new();
+    let mut act_counts: HashMap<&str, usize> = HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for tok in expected {
+        *exp_counts.entry(tok.as_str()).or_insert(0) += 1;
+        if seen.insert(tok.as_str()) {
+            order.push(tok.as_str());
+        }
+    }
+    for tok in actual {
+        *act_counts.entry(tok.as_str()).or_insert(0) += 1;
+        if seen.insert(tok.as_str()) {
+            order.push(tok.as_str());
+        }
+    }
+    let mut diffs = Vec::new();
+    for tok in order {
+        let e = exp_counts.get(tok).copied().unwrap_or(0);
+        let a = act_counts.get(tok).copied().unwrap_or(0);
+        if e != a {
+            diffs.push(format!("{tok} 应为 {e} 个、实际 {a} 个"));
+        }
+    }
+    diffs
+}
+
+pub fn describe_renpy_markup_mismatch(
+    original: &str,
+    translated: &str,
+    strict_no_extra: bool,
+) -> Option<String> {
+    let skip_bs = !strict_no_extra;
+    let o = parse_renpy_markup(original, skip_bs);
+    let t = parse_renpy_markup(translated, skip_bs);
+    let mut reasons = Vec::new();
+
+    let o_brackets = filter_renpy_brackets_for_mode(&o.brackets, strict_no_extra);
+    let t_brackets = filter_renpy_brackets_for_mode(&t.brackets, strict_no_extra);
+    if strict_no_extra || !o_brackets.is_empty() {
+        if t.unclosed_open_brackets && !o.unclosed_open_brackets {
+            reasons.push("方括号未闭合".to_string());
+        } else if strict_no_extra {
+            let diffs = format_token_count_diffs(&o_brackets, &t_brackets);
+            if !diffs.is_empty() {
+                reasons.push(format!("变量数量不匹配: {}", diffs.join("; ")));
+            }
+        } else {
+            let (missing_br, extra_br) = dedup_missing_and_extra(&o_brackets, &t_brackets);
+            if !extra_br.is_empty() {
+                reasons.push(format!("非法变量插值: {}", extra_br.join(", ")));
+            }
+            if !missing_br.is_empty() {
+                reasons.push(format!("缺少变量插值: {}", missing_br.join(", ")));
+            }
+        }
+    }
+
+    let o_tags = filter_renpy_tags_for_mode(&o.tags, strict_no_extra);
+    let t_tags = filter_renpy_tags_for_mode(&t.tags, strict_no_extra);
+    if strict_no_extra || !o_tags.is_empty() {
+        if t.unclosed_open_braces && !o.unclosed_open_braces {
+            reasons.push("花括号标签未闭合".to_string());
+        } else {
+            let mut tag_count_mismatch = false;
+            if strict_no_extra {
+                let diffs = format_token_count_diffs(&o_tags, &t_tags);
+                if !diffs.is_empty() {
+                    tag_count_mismatch = true;
+                    reasons.push(format!("标签数量不匹配: {}", diffs.join("; ")));
+                }
+            } else {
+                let (missing_tg, extra_tg) = dedup_missing_and_extra(&o_tags, &t_tags);
+                if !extra_tg.is_empty() {
+                    tag_count_mismatch = true;
+                    reasons.push(format!("非法文本标签: {}", extra_tg.join(", ")));
+                }
+                if !missing_tg.is_empty() {
+                    tag_count_mismatch = true;
+                    reasons.push(format!("缺少文本标签: {}", missing_tg.join(", ")));
+                }
+            }
+            if !tag_count_mismatch && !check_paired_tag_nesting(&o_tags, &t_tags) {
+                reasons.push("文本标签嵌套或闭合顺序错误".to_string());
+            }
+        }
+    }
+
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join("；"))
+    }
+}
+
+fn collect_repeated_paired_tag_hint(items: &[BatchTranslateItem]) -> Option<String> {
+    let mut item_notes: Vec<String> = Vec::new();
+    for item in items {
+        let info = parse_renpy_markup(&item.original, !is_renpy_context(&item.context));
+        let paired = paired_tag_names(&info.tags);
+        if paired.is_empty() {
+            continue;
+        }
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for tok in &info.tags {
+            if let Some((false, name)) = parse_tag_name(tok) {
+                if paired.contains(&name) {
+                    *counts.entry(name).or_insert(0) += 1;
+                }
+            }
+        }
+        let repeated: Vec<String> = counts
+            .into_iter()
+            .filter(|(_, cnt)| *cnt >= 2)
+            .map(|(name, cnt)| format!("{{{name}}}...{{/{name}}}×{cnt}"))
+            .collect();
+        if !repeated.is_empty() {
+            item_notes.push(format!("键 {} 含 {}", item.index, repeated.join("、")));
+            if item_notes.len() >= 12 {
+                break;
+            }
+        }
+    }
+    if item_notes.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "\n\n重复成对格式标签精确计数提示：{}。本批包含重复出现的成对格式标签（如 {{i}}...{{/i}}、{{b}}...{{/b}}、{{u}}...{{/u}}、{{s}}...{{/s}} 等），译文必须严格按原文**精确对数**一对一保留并正确闭合，严禁合并成一对、增减次数、遗漏闭合标签或改写标签名；即使中文调整语序，也请把每对标签贴合对应强调词并保持总对数完全一致。",
+        item_notes.join("；")
+    ))
+}
+
 pub fn check_renpy_markup_safety(
     original: &str,
     translated: &str,
@@ -837,39 +1027,8 @@ pub fn check_renpy_markup_safety(
     let o = parse_renpy_markup(original, skip_bs);
     let t = parse_renpy_markup(translated, skip_bs);
 
-    let filter_non_renpy_brackets = |items: &[String]| -> Vec<String> {
-        if strict_no_extra {
-            items.to_vec()
-        } else {
-            items
-                .iter()
-                .filter(|b| {
-                    b.strip_prefix('[')
-                        .and_then(|s| s.strip_suffix(']'))
-                        .is_some_and(is_non_renpy_control_bracket_inner)
-                })
-                .cloned()
-                .collect()
-        }
-    };
-    let filter_non_renpy_tags = |items: &[String]| -> Vec<String> {
-        if strict_no_extra {
-            items.to_vec()
-        } else {
-            items
-                .iter()
-                .filter(|tg| {
-                    tg.strip_prefix('{')
-                        .and_then(|s| s.strip_suffix('}'))
-                        .is_some_and(is_control_brace_inner)
-                })
-                .cloned()
-                .collect()
-        }
-    };
-
-    let o_brackets = filter_non_renpy_brackets(&o.brackets);
-    let t_brackets = filter_non_renpy_brackets(&t.brackets);
+    let o_brackets = filter_renpy_brackets_for_mode(&o.brackets, strict_no_extra);
+    let t_brackets = filter_renpy_brackets_for_mode(&t.brackets, strict_no_extra);
 
     if strict_no_extra || !o_brackets.is_empty() {
         if t.unclosed_open_brackets && !o.unclosed_open_brackets {
@@ -888,8 +1047,8 @@ pub fn check_renpy_markup_safety(
         }
     }
 
-    let o_tags = filter_non_renpy_tags(&o.tags);
-    let t_tags = filter_non_renpy_tags(&t.tags);
+    let o_tags = filter_renpy_tags_for_mode(&o.tags, strict_no_extra);
+    let t_tags = filter_renpy_tags_for_mode(&t.tags, strict_no_extra);
 
     if strict_no_extra || !o_tags.is_empty() {
         if t.unclosed_open_braces && !o.unclosed_open_braces {
@@ -906,28 +1065,8 @@ pub fn check_renpy_markup_safety(
         if !missing_tg.is_empty() {
             return Some(format!("缺少文本标签: {}", missing_tg.join(", ")));
         }
-        let paired = paired_tag_names(&o_tags);
-        if !paired.is_empty() {
-            let mut stack: Vec<String> = Vec::new();
-            for tok in &t_tags {
-                if let Some((is_close, name)) = parse_tag_name(tok) {
-                    if !paired.contains(&name) {
-                        continue;
-                    }
-                    if is_close {
-                        if stack.last().is_some_and(|top| top == &name) {
-                            stack.pop();
-                        } else {
-                            return Some("文本标签未正确闭合".into());
-                        }
-                    } else {
-                        stack.push(name);
-                    }
-                }
-            }
-            if !stack.is_empty() {
-                return Some("文本标签未正确闭合".into());
-            }
+        if !check_paired_tag_nesting(&o_tags, &t_tags) {
+            return Some("文本标签未正确闭合".into());
         }
     }
 
@@ -3110,6 +3249,62 @@ pub fn check_translation_quality_issue_with_glossary(
     None
 }
 
+fn describe_quality_retry_issue(
+    original: &str,
+    translated: &str,
+    target_lang: &str,
+    context: &str,
+    preserve_names: bool,
+    character_roster: &[String],
+    term_glossary: Option<&HashMap<String, String>>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    let is_renpy = is_renpy_context(context);
+    if let Some(q_issue) = check_translation_quality_issue_with_glossary(
+        original,
+        translated,
+        target_lang,
+        context,
+        preserve_names,
+        term_glossary,
+    ) {
+        let detail = match q_issue {
+            "markup_corruption" => describe_renpy_markup_mismatch(original, translated, is_renpy)
+                .or_else(|| check_renpy_markup_safety(original, translated, is_renpy))
+                .unwrap_or_else(|| "变量占位符或文本标签损坏".to_string()),
+            "critical_control_code_corruption" => {
+                check_critical_control_code_corruption(original, translated)
+                    .unwrap_or_else(|| "关键控制符损坏".to_string())
+            }
+            "empty_translated_body" => "译文正文为空（仅剩标签或空白）".to_string(),
+            "japanese_kana_leak" => "包含原文没有的日文假名".to_string(),
+            "japanese_romanized_name" | "japanese_romanized_name_mixed" => {
+                "将日文角色名改写为罗马音/英文".to_string()
+            }
+            "untranslated_echo" => "原文未翻译（原样照抄）".to_string(),
+            other => other.to_string(),
+        };
+        parts.push(detail);
+    }
+    let name_viol = check_preserved_name_violation(
+        original,
+        translated,
+        target_lang,
+        context,
+        preserve_names,
+        character_roster,
+        term_glossary,
+    );
+    if !name_viol.is_empty() {
+        parts.push(format!("误译或遗漏应原样保留的角色专名: {}", name_viol.join("、")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("；"))
+    }
+}
+
 pub fn build_quality_retry_instruction(target_lang: &str) -> String {
     build_quality_retry_instruction_for_batch(target_lang, true, true, true, true, &[])
 }
@@ -3122,6 +3317,27 @@ pub fn build_quality_retry_instruction_for_batch(
     any_name_tag_backslash: bool,
     violated_names: &[String],
 ) -> String {
+    build_quality_retry_instruction_for_batch_with_diagnostics(
+        target_lang,
+        preserve_names,
+        any_kana,
+        any_backslash,
+        any_name_tag_backslash,
+        violated_names,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_quality_retry_instruction_for_batch_with_diagnostics(
+    target_lang: &str,
+    preserve_names: bool,
+    any_kana: bool,
+    any_backslash: bool,
+    any_name_tag_backslash: bool,
+    violated_names: &[String],
+    item_diagnostics: &[(usize, String)],
+) -> String {
     let base = if !any_backslash {
         "【质量纠错重试】上一轮输出存在变量占位符、文本标签或换行损坏（如丢失或破坏 %1/%s/[var]/{i}...{/i}、把 [mom] 译成 [妈]、擅自新增 []/{} 或反斜杠转义符、或把真实换行双转义为反斜杠加字母）或质量异常。请严格保留原文全部变量占位符、文本标签与原有换行位置一字不改，严禁翻译方括号/花括号内的变量名或标签名。"
     } else if any_name_tag_backslash {
@@ -3129,14 +3345,14 @@ pub fn build_quality_retry_instruction_for_batch(
     } else {
         "【质量纠错重试】上一轮输出存在控制符/变量插值损坏（如丢失 \\V[1]/\\C[2]/\\FF[...]/%1/%s、把 [mom] 译成 [妈]、丢失或破坏 {i}...{/i}、或擅自新增 []/{} 或多余反斜杠转义符）或质量异常。请严格保留原文全部控制符、参数占位符、标签与原有换行位置一字不改，严禁翻译方括号/花括号内的变量名或标签名。"
     };
-    if target_lang.trim().to_ascii_lowercase().starts_with("zh") {
-        let mut msg = String::from(base);
+    let mut msg = if target_lang.trim().to_ascii_lowercase().starts_with("zh") {
+        let mut s = String::from(base);
         if any_kana {
-            msg.push_str("同时请将全部条目完整翻译为自然流畅的简体中文：日文假名/汉字角色名（如 プラネッタ、サテラ 等）必须自然音译或意译为中文，严禁改写为英文/罗马音名字（如 Planetta、Satella），严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子、界面词或亲属/职业/身份称谓词（如 Daddy、Father、Uncle、Mom、Doctor、Guard 等必须翻译为中文）。");
+            s.push_str("同时请将全部条目完整翻译为自然流畅的简体中文：日文假名/汉字角色名（如 プラネッタ、サテラ 等）必须自然音译或意译为中文，严禁改写为英文/罗马音名字（如 Planetta、Satella），严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子、界面词或亲属/职业/身份称谓词（如 Daddy、Father、Uncle、Mom、Doctor、Guard 等必须翻译为中文）。");
         } else {
-            msg.push_str("同时请将全部条目完整翻译为自然流畅的简体中文，严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子、界面词或亲属/职业/身份称谓词（如 Daddy、Father、Uncle、Mom、Doctor、Guard 等必须翻译为中文）。");
+            s.push_str("同时请将全部条目完整翻译为自然流畅的简体中文，严禁输出任何日文假名（ぁ-ん、ァ-ヶ），严禁直接照抄英文或俄文句子、界面词或亲属/职业/身份称谓词（如 Daddy、Father、Uncle、Mom、Doctor、Guard 等必须翻译为中文）。");
             if preserve_names {
-                msg.push_str("对于外文（拉丁/西里尔字母）人物专有姓名（包括源自东亚/日文的罗马音人名，如 Mimikami、Yui、Aya、Camila 等），必须原样保留原文，严禁音译或意译为中文。");
+                s.push_str("对于外文（拉丁/西里尔字母）人物专有姓名（包括源自东亚/日文的罗马音人名，如 Mimikami、Yui、Aya、Camila 等），必须原样保留原文，严禁音译或意译为中文。");
             }
         }
         if !violated_names.is_empty() {
@@ -3148,16 +3364,23 @@ pub fn build_quality_retry_instruction_for_batch(
                 }
             }
             if !uniq.is_empty() {
-                msg.push_str(&format!(
+                s.push_str(&format!(
                     "特别注意：上一轮误译或遗漏了以下必须原样保留的角色专名，本次必须逐字原样保留：{}。",
                     uniq.join("、")
                 ));
             }
         }
-        msg
+        s
     } else {
         format!("{base}请将全部条目完整且忠实地翻译为目标语言（{target_lang}），严禁原样照抄未翻译语句。")
+    };
+    if !item_diagnostics.is_empty() {
+        msg.push_str("\n上一轮逐条失败原因（请逐条修正，严格按原文精确数量保留每个标签与变量）：");
+        for (idx, reason) in item_diagnostics.iter().take(20) {
+            msg.push_str(&format!("\n- 键 {idx}：{reason}"));
+        }
     }
+    msg
 }
 
 pub fn build_batch_prompts(
@@ -3336,6 +3559,10 @@ pub fn build_batch_prompts_with_context_and_roster(
         sys.push_str(
             "\n\n转义方括号/花括号提示：本批原文中的 `[[` 或 `{{` 是 Ren'Py 的字面量转义括号（游戏中显示为单个 `[` 或 `{`），不是变量或标签。请务必翻译其中的普通文本，同时保持开头为双写的 `[[` 或 `{{`（切勿折叠成单个 `[` 或 `{`），其中的 `{b}`/`{/b}` 等内嵌标签按原样保留。",
         );
+    }
+
+    if let Some(tag_hint) = collect_repeated_paired_tag_hint(items) {
+        sys.push_str(&tag_hint);
     }
 
     if preserve_names && is_zh_target && !character_roster.is_empty() {
@@ -4359,6 +4586,7 @@ pub async fn translate_batch_with_roster(
         .collect();
 
     let mut all_violated_names: Vec<String> = Vec::new();
+    let mut retry_diagnostics: Vec<(usize, String)> = Vec::new();
     let retry_items: Vec<BatchTranslateItem> = items
         .iter()
         .filter(|item| {
@@ -4380,11 +4608,24 @@ pub async fn translate_batch_with_roster(
                     character_roster,
                     Some(term_glossary),
                 );
-                if !name_viol.is_empty() {
-                    all_violated_names.extend(name_viol);
+                if q_issue.is_some() || !name_viol.is_empty() {
+                    if !name_viol.is_empty() {
+                        all_violated_names.extend(name_viol);
+                    }
+                    if let Some(diag) = describe_quality_retry_issue(
+                        &item.original,
+                        tr,
+                        target_lang,
+                        &item.context,
+                        preserve_character_names,
+                        character_roster,
+                        Some(term_glossary),
+                    ) {
+                        retry_diagnostics.push((item.index, diag));
+                    }
                     return true;
                 }
-                q_issue.is_some()
+                false
             })
         })
         .cloned()
@@ -4410,13 +4651,14 @@ pub async fn translate_batch_with_roster(
             .any(|it| has_name_tag_backslash(&it.original));
         let retry_sys = format!(
             "{system_template}\n\n{}",
-            build_quality_retry_instruction_for_batch(
+            build_quality_retry_instruction_for_batch_with_diagnostics(
                 target_lang,
                 preserve_character_names,
                 any_kana_retry,
                 any_backslash_retry,
                 any_name_tag_backslash_retry,
                 &all_violated_names,
+                &retry_diagnostics,
             )
         );
         let retry_temp = (provider.temperature + 0.15).clamp(0.25, 0.6);
@@ -4441,22 +4683,86 @@ pub async fn translate_batch_with_roster(
         for (k, v) in retry_partial {
             recovered.entry(k).or_insert(v);
         }
+        let try_repair_and_validate_markup =
+            |item: &BatchTranslateItem, candidate: &str, issue: &str| -> Option<String> {
+                if issue != "markup_corruption" {
+                    return None;
+                }
+                let repaired = try_repair_renpy_markup_for_mode(
+                    &item.original,
+                    candidate,
+                    is_renpy_context(&item.context),
+                )?;
+                if check_translation_quality_issue_with_glossary(
+                    &item.original,
+                    &repaired,
+                    target_lang,
+                    &item.context,
+                    preserve_character_names,
+                    Some(term_glossary),
+                )
+                .is_none()
+                {
+                    Some(repaired)
+                } else {
+                    None
+                }
+            };
+        #[cfg(not(test))]
+        let log_quality_drop = |item: &BatchTranslateItem, issue: &str, dropped_tr: &str, round2_tr: Option<&str>| {
+            let reason = describe_quality_retry_issue(
+                &item.original,
+                dropped_tr,
+                target_lang,
+                &item.context,
+                preserve_character_names,
+                character_roster,
+                Some(term_glossary),
+            )
+            .unwrap_or_else(|| issue.to_string());
+            let orig_s = truncate_context_snippet(&item.original, 100);
+            let tr_s = truncate_context_snippet(dropped_tr, 100);
+            let round2_note = round2_tr
+                .map(|r2| {
+                    let r2_reason = describe_quality_retry_issue(
+                        &item.original,
+                        r2,
+                        target_lang,
+                        &item.context,
+                        preserve_character_names,
+                        character_roster,
+                        Some(term_glossary),
+                    )
+                    .unwrap_or_else(|| "rejected".to_string());
+                    format!(" round2_reason={r2_reason}")
+                })
+                .unwrap_or_default();
+            crate::logging::append_default_log(
+                "warn",
+                "ai-trans",
+                &format!(
+                    "Quality drop idx={} ctx={} issue={} reason={}{} orig=\"{}\" dropped=\"{}\"",
+                    item.index, item.context, issue, reason, round2_note, orig_s, tr_s
+                ),
+            );
+        };
         for item in &retry_items {
+            let mut repaired_new_fallback: Option<(String, Vec<String>)> = None;
+            let mut round2_tr_for_log: Option<String> = None;
             if let Some(new_tr_raw) = recovered.get(&item.index) {
                 let new_tr = protection_plans
                     .get(&item.index)
                     .map(|plan| restore_protected_control_codes(plan, new_tr_raw))
                     .unwrap_or_else(|| new_tr_raw.clone());
-                let new_q_ok = check_translation_quality_issue_with_glossary(
+                let new_q_issue = check_translation_quality_issue_with_glossary(
                     &item.original,
                     &new_tr,
                     target_lang,
                     &item.context,
                     preserve_character_names,
                     Some(term_glossary),
-                )
-                .is_none();
-                let new_name_ok = check_preserved_name_violation(
+                );
+                let new_name_viol = check_preserved_name_violation(
                     &item.original,
                     &new_tr,
                     target_lang,
@@ -4464,11 +4770,30 @@ pub async fn translate_batch_with_roster(
                     preserve_character_names,
                     character_roster,
                     Some(term_glossary),
-                )
-                .is_empty();
-                if new_q_ok && new_name_ok {
+                );
+                if new_q_issue.is_none() && new_name_viol.is_empty() {
                     translations.insert(item.index, new_tr);
                     continue;
+                }
+                if let Some(issue) = new_q_issue {
+                    if let Some(repaired) = try_repair_and_validate_markup(item, &new_tr, issue) {
+                        let rep_viol = check_preserved_name_violation(
+                            &item.original,
+                            &repaired,
+                            target_lang,
+                            &item.context,
+                            preserve_character_names,
+                            character_roster,
+                            Some(term_glossary),
+                        );
+                        if rep_viol.is_empty() {
+                            translations.insert(item.index, repaired);
+                            continue;
+                        }
+                        repaired_new_fallback = Some((repaired, rep_viol));
+                    } else {
+                        round2_tr_for_log = Some(new_tr);
+                    }
                 }
             }
             if let Some(existing_tr) = translations.get(&item.index).cloned() {
@@ -4480,27 +4805,40 @@ pub async fn translate_batch_with_roster(
                     preserve_character_names,
                     Some(term_glossary),
                 ) {
-                    if issue == "markup_corruption" {
-                        if let Some(repaired) = try_repair_renpy_markup_for_mode(
+                    if let Some(repaired) =
+                        try_repair_and_validate_markup(item, &existing_tr, issue)
+                    {
+                        let rep_viol = check_preserved_name_violation(
                             &item.original,
-                            &existing_tr,
-                            is_renpy_context(&item.context),
-                        ) {
-                            if check_critical_control_code_corruption(&item.original, &repaired)
-                                .is_none()
-                            {
-                                translations.insert(item.index, repaired);
-                            } else {
-                                translations.remove(&item.index);
-                            }
-                        } else {
-                            translations.remove(&item.index);
+                            &repaired,
+                            target_lang,
+                            &item.context,
+                            preserve_character_names,
+                            character_roster,
+                            Some(term_glossary),
+                        );
+                        if !rep_viol.is_empty() {
+                            warnings.insert(
+                                item.index,
+                                format!("character_name_translated: {}", rep_viol.join(", ")),
+                            );
                         }
-                    } else if issue == "critical_control_code_corruption"
+                        translations.insert(item.index, repaired);
+                    } else if let Some((repaired_new, rep_viol)) = repaired_new_fallback {
+                        warnings.insert(
+                            item.index,
+                            format!("character_name_translated: {}", rep_viol.join(", ")),
+                        );
+                        translations.insert(item.index, repaired_new);
+                    } else if issue == "markup_corruption"
+                        || issue == "critical_control_code_corruption"
                         || issue == "empty_translated_body"
                         || issue == "japanese_romanized_name"
                         || issue == "japanese_romanized_name_mixed"
                     {
+                        #[cfg(not(test))]
+                        log_quality_drop(item, issue, &existing_tr, round2_tr_for_log.as_deref());
+                        let _ = &round2_tr_for_log;
                         translations.remove(&item.index);
                     } else {
                         let drop_echo = issue == "japanese_kana_leak"
@@ -4510,6 +4848,9 @@ pub async fn translate_batch_with_roster(
                             || is_common_english_ui_word(&item.original)
                             || has_translatable_kinship_or_role(&item.original);
                         if drop_echo {
+                            #[cfg(not(test))]
+                            log_quality_drop(item, issue, &existing_tr, round2_tr_for_log.as_deref());
+                            let _ = &round2_tr_for_log;
                             translations.remove(&item.index);
                         }
                     }
@@ -6661,5 +7002,178 @@ mod tests {
         .is_none());
         assert!(check_critical_control_code_corruption("a", "甲\\\\n").is_none());
         assert!(check_critical_control_code_corruption("まだ...\\.だ...\\^", "还没...呢...").is_none());
+    }
+
+    #[test]
+    fn repeated_paired_tag_prompt_hint_is_content_gated() {
+        let waifu_line = "(How the hell am I going to do this? I could give him a boob job, blow job, {i}and{/i} hand job at the {i}same time{/i} and he would {i}still{/i} have room to spare…)";
+        let repeated_items = vec![BatchTranslateItem {
+            index: 0,
+            original: waifu_line.into(),
+            context: "renpy.say".into(),
+        }];
+        let (sys_rep, _) =
+            build_batch_prompts("p", "en", "zh-CN", &repeated_items, &HashMap::new());
+        assert!(sys_rep.contains("重复成对格式标签精确计数提示"));
+        assert!(sys_rep.contains("键 0 含 {i}...{/i}×3"));
+
+        // Strict validation MUST still reject missing {i}...{/i} pair
+        assert!(check_renpy_markup_safety(
+            waifu_line,
+            "（我到底该怎么办？我可以{i}同时{/i}用胸、嘴和手，他{i}还是{/i}游刃有余…）",
+            true
+        )
+        .is_some());
+
+        // Single paired tag or plain text must NOT emit the repeated-tag hint
+        let single_items = vec![BatchTranslateItem {
+            index: 0,
+            original: "That was {i}really{/i} close.".into(),
+            context: "renpy.say".into(),
+        }];
+        let (sys_single, _) =
+            build_batch_prompts("p", "en", "zh-CN", &single_items, &HashMap::new());
+        assert!(!sys_single.contains("重复成对格式标签精确计数提示"));
+
+        let multi_items = vec![BatchTranslateItem {
+            index: 2,
+            original: "{b}One{/b} {u}two{/u} {b}three{/b} {u}four{/u}".into(),
+            context: "renpy.say".into(),
+        }];
+        let (sys_multi, _) =
+            build_batch_prompts("p", "en", "zh-CN", &multi_items, &HashMap::new());
+        assert!(sys_multi.contains("键 2 含 {b}...{/b}×2、{u}...{/u}×2"));
+    }
+
+    #[test]
+    fn describe_renpy_markup_mismatch_and_retry_diagnostics_report_exact_counts() {
+        let waifu_line = "(How the hell am I going to do this? I could give him a boob job, blow job, {i}and{/i} hand job at the {i}same time{/i} and he would {i}still{/i} have room to spare…)";
+        let two_pairs = "（我到底该怎么办？我可以{i}同时{/i}做，但他{i}还是{/i}有余地…）";
+        let diff = describe_renpy_markup_mismatch(waifu_line, two_pairs, true).unwrap();
+        assert!(diff.contains("{i} 应为 3 个、实际 2 个"), "got: {diff}");
+        assert!(diff.contains("{/i} 应为 3 个、实际 2 个"), "got: {diff}");
+
+        let br_diff = describe_renpy_markup_mismatch("Hi [mom]!", "嗨，[妈]！", true).unwrap();
+        assert!(br_diff.contains("[mom] 应为 1 个、实际 0 个"), "got: {br_diff}");
+        assert!(br_diff.contains("[妈] 应为 0 个、实际 1 个"), "got: {br_diff}");
+
+        let nest_diff =
+            describe_renpy_markup_mismatch("{i}{b}hi{/b}{/i}", "{i}{b}嗨{/i}{/b}", true).unwrap();
+        assert!(nest_diff.contains("嵌套"), "got: {nest_diff}");
+
+        let retry_msg = build_quality_retry_instruction_for_batch_with_diagnostics(
+            "zh-CN",
+            true,
+            false,
+            false,
+            false,
+            &[],
+            &[(0, diff.clone())],
+        );
+        assert!(retry_msg.contains("键 0："));
+        assert!(retry_msg.contains("{i} 应为 3 个、实际 2 个"));
+
+        let legacy_msg = build_quality_retry_instruction_for_batch(
+            "zh-CN",
+            true,
+            false,
+            false,
+            false,
+            &[],
+        );
+        assert!(!legacy_msg.contains("上一轮逐条失败原因"));
+    }
+
+    #[tokio::test]
+    async fn translate_batch_with_roster_sends_per_item_retry_diagnostics_and_repairs_round2_markup() {
+        let saw_diag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_diag_srv = std::sync::Arc::clone(&saw_diag);
+        let (base_url, calls) = spawn_mock_ai_server(move |idx, body| {
+            if idx == 0 {
+                // Round 1: missing 1 {i}...{/i} pair (unrepairable)
+                (
+                    200,
+                    r#"{"choices":[{"message":{"content":"{\"0\":\"（我{i}同时{/i}做，但他{i}还是{/i}有空余…）\"}"}}]}"#.to_string(),
+                )
+            } else {
+                if body.contains("键 0") && body.contains("应为 3 个、实际 2 个") {
+                    saw_diag_srv.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                // Round 2: 2x {i}...{/i} + 1x {b}...{/b} typo (repairable to 3x {i}...{/i})
+                (
+                    200,
+                    r#"{"choices":[{"message":{"content":"{\"0\":\"（{b}而且{/b}我可以{i}同时{/i}做，但他{i}还是{/i}有空余…）\"}"}}]}"#.to_string(),
+                )
+            }
+        })
+        .await;
+        let provider = sample_provider(AiProtocol::OpenAiCompatible, &base_url, "mock-model");
+        let waifu_line = "(How the hell am I going to do this? I could give him a boob job, blow job, {i}and{/i} hand job at the {i}same time{/i} and he would {i}still{/i} have room to spare…)";
+        let items = vec![BatchTranslateItem {
+            index: 0,
+            original: waifu_line.into(),
+            context: "renpy.say".into(),
+        }];
+        let out = translate_batch_with_roster(
+            &provider,
+            "sk-test",
+            "sys",
+            "en",
+            "zh-CN",
+            &items,
+            &HashMap::new(),
+            &[],
+            "rpg",
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            saw_diag.load(std::sync::atomic::Ordering::SeqCst),
+            "retry request must carry per-item exact tag count diagnostic"
+        );
+        let tr = out.translations.get(&0).expect("round-2 repair should rescue item");
+        assert_eq!(tr, "（{i}而且{/i}我可以{i}同时{/i}做，但他{i}还是{/i}有空余…）");
+        assert!(check_renpy_markup_safety(waifu_line, tr, true).is_none());
+    }
+
+    #[tokio::test]
+    async fn translate_batch_with_roster_rejects_repaired_markup_failing_full_quality_check() {
+        let (base_url, calls) = spawn_mock_ai_server(move |_idx, _body| {
+            // Repairable {b}...{/b} -> {i}...{/i}, BUT contains leaked Japanese kana `テスト`
+            (
+                200,
+                r#"{"choices":[{"message":{"content":"{\"0\":\"{b}测试テスト{/b}\"}"}}]}"#.to_string(),
+            )
+        })
+        .await;
+        let provider = sample_provider(AiProtocol::OpenAiCompatible, &base_url, "mock-model");
+        let items = vec![BatchTranslateItem {
+            index: 0,
+            original: "{i}Test line{/i}".into(),
+            context: "renpy.say".into(),
+        }];
+        let out = translate_batch_with_roster(
+            &provider,
+            "sk-test",
+            "sys",
+            "en",
+            "zh-CN",
+            &items,
+            &HashMap::new(),
+            &[],
+            "rpg",
+            true,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            !out.translations.contains_key(&0),
+            "repaired markup that still leaks kana must be dropped by full quality check"
+        );
     }
 }
