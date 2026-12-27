@@ -1416,3 +1416,18 @@ use super::mvmz_extract::extract_json_value_recursive;
         assert_eq!(proj.entries[4].translated, r"菜单 \{foo\}");
         assert_eq!(proj.entries[5].translated, "");
     }
+
+    #[test]
+    fn tag_stripped_url_and_anchor_placeholder_filtering() {
+        assert!(!is_translatable_text("{a=[archive_url]}[archive_url]{/a}"));
+        assert!(!is_translatable_text(
+            "{a=https://example.com/path?a=1&b=2}https://example.com/path?a=1&b=2{/a}"
+        ));
+        assert!(!is_translatable_text("{a=http://example.com}http://example.com{/a}"));
+        assert!(!is_translatable_text(
+            "{color=#fff}{a=mailto:support@example.com}mailto:support@example.com{/a}{/color}"
+        ));
+        assert!(!is_translatable_text("{a=file:///tmp/test}file:///tmp/test{/a}"));
+        assert!(is_translatable_text("{a=https://example.com}Visit our website{/a}"));
+        assert!(is_translatable_text("{{ok}"));
+    }

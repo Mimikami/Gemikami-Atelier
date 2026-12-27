@@ -228,6 +228,57 @@ fn strip_common_placeholders(s: &str) -> (String, bool) {
     (out, had_placeholder)
 }
 
+fn strip_renpy_tags_for_filter(s: &str) -> String {
+    if !s.contains('{') {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '{' | '}' | '\\') {
+            out.push(c);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '{' && i + 1 < chars.len() && chars[i + 1] == '{' {
+            out.push('{');
+            out.push('{');
+            i += 2;
+            continue;
+        }
+        if c == '{' {
+            let mut depth = 1usize;
+            let mut j = i + 1;
+            while j < chars.len() && depth > 0 {
+                if chars[j] == '{' {
+                    depth += 1;
+                } else if chars[j] == '}' {
+                    depth -= 1;
+                }
+                j += 1;
+            }
+            if depth == 0 {
+                i = j;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn is_url_prefix(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("file://")
+        || low.starts_with("mailto:")
+}
+
 pub fn is_translatable_text(raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -251,15 +302,15 @@ pub fn is_translatable_text(raw: &str) -> bool {
     {
         return false;
     }
-    let low = trimmed.to_ascii_lowercase();
-    if low.starts_with("http://")
-        || low.starts_with("https://")
-        || low.starts_with("file://")
-        || low.starts_with("mailto:")
-    {
+    let tag_stripped = strip_renpy_tags_for_filter(trimmed);
+    let tag_trimmed = tag_stripped.trim();
+    if is_url_prefix(trimmed) || is_url_prefix(tag_trimmed) {
         return false;
     }
-    let (stripped, had_ph) = strip_common_placeholders(trimmed);
+    if tag_trimmed.is_empty() || !has_any_letter_or_cjk(tag_trimmed) {
+        return false;
+    }
+    let (stripped, had_ph) = strip_common_placeholders(tag_trimmed);
     if had_ph && !has_any_letter_or_cjk(&stripped) {
         return false;
     }
