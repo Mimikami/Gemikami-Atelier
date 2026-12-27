@@ -9621,7 +9621,7 @@ mod tests {
 
     #[test]
     fn heal_project_if_needed_clears_literal_newline_hallucinations_on_v6() {
-        assert_eq!(HEAL_VALIDATOR_VERSION, 6);
+        assert_eq!(HEAL_VALIDATOR_VERSION, 7);
         let base = std::env::temp_dir().join(format!(
             "okm_heal_lit_nl_{}_{}",
             std::process::id(),
@@ -9723,7 +9723,7 @@ mod tests {
                 .unwrap()
                 .get(pid)
                 .map(|fp| fp.validator_version),
-            Some(6)
+            Some(7)
         );
 
         let _ = std::fs::remove_dir_all(&base);

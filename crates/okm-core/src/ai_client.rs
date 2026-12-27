@@ -257,6 +257,102 @@ pub(crate) fn is_control_brace_inner(inner: &str) -> bool {
         })
 }
 
+fn is_py_format_flag(c: char) -> bool {
+    // Deliberately exclude ' ' (space flag) so English dialogue like "+10% score"
+    // or "100% honest" is not misparsed as a printf specifier.
+    matches!(c, '#' | '0' | '-' | '+')
+}
+
+fn is_py_format_conv(c: char) -> bool {
+    matches!(
+        c,
+        'd' | 'i' | 'o' | 'u' | 'x' | 'X' | 'e' | 'E' | 'f' | 'F' | 'g' | 'G' | 'c' | 'r' | 's'
+    )
+}
+
+fn match_py_format_spec_at(chars: &[char], i: usize) -> Option<(String, usize)> {
+    if i >= chars.len() || chars[i] != '%' || i + 1 >= chars.len() || chars[i + 1] == '%' {
+        return None;
+    }
+    // Named format specifier: %(name)[flags][width][.precision][length]type
+    if chars[i + 1] == '(' {
+        if let Some(rel_close) = chars[i + 2..].iter().position(|&c| c == ')') {
+            let close_idx = i + 2 + rel_close;
+            let key_slice = &chars[i + 2..close_idx];
+            if !key_slice.is_empty() && !key_slice.iter().any(|c| *c == '\n' || *c == '\r') {
+                let mut j = close_idx + 1;
+                while j < chars.len() && is_py_format_flag(chars[j]) {
+                    j += 1;
+                }
+                while j < chars.len() && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '.' {
+                    j += 1;
+                    while j < chars.len() && chars[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                }
+                if j < chars.len() && matches!(chars[j], 'h' | 'l' | 'L') {
+                    j += 1;
+                }
+                if j < chars.len() && is_py_format_conv(chars[j]) {
+                    let tok: String = chars[i..=j].iter().collect();
+                    return Some((tok, j + 1));
+                }
+            }
+        }
+        return None;
+    }
+    // Non-named format specifier: %[flags][width][.precision][length]type
+    let prev_is_digit = i > 0 && chars[i - 1].is_ascii_digit();
+    let mut j = i + 1;
+    while j < chars.len() && is_py_format_flag(chars[j]) {
+        j += 1;
+    }
+    while j < chars.len() && chars[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j < chars.len() && chars[j] == '.' {
+        j += 1;
+        while j < chars.len() && chars[j].is_ascii_digit() {
+            j += 1;
+        }
+    }
+    if j < chars.len() && matches!(chars[j], 'h' | 'l' | 'L') {
+        j += 1;
+    }
+    if j < chars.len() && is_py_format_conv(chars[j]) {
+        let next_is_alpha = j + 1 < chars.len() && chars[j + 1].is_ascii_alphabetic();
+        if !prev_is_digit && !next_is_alpha {
+            let tok: String = chars[i..=j].iter().collect();
+            return Some((tok, j + 1));
+        }
+    }
+    None
+}
+
+fn extract_python_format_specs(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut specs = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '%' && i + 1 < chars.len() {
+            if chars[i + 1] == '%' {
+                i += 2;
+                continue;
+            }
+            if let Some((tok, next_i)) = match_py_format_spec_at(&chars, i) {
+                specs.push(tok);
+                i = next_i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    specs
+}
+
 fn parse_control_tokens_into(text: &str, out: &mut Vec<ParsedControlToken>, depth: usize) {
     if depth > 4 {
         return;
@@ -341,7 +437,16 @@ fn parse_control_tokens_into(text: &str, out: &mut Vec<ParsedControlToken>, dept
             }
         } else if ch == '%' && i + 1 < chars.len() {
             let next = chars[i + 1];
-            if next.is_ascii_digit() || matches!(next, 's' | 'd' | 'f') {
+            if next == '%' {
+                i += 2;
+                continue;
+            }
+            if let Some((tok, next_i)) = match_py_format_spec_at(&chars, i) {
+                out.push(ParsedControlToken::CriticalExact(tok));
+                i = next_i;
+                continue;
+            }
+            if next.is_ascii_digit() {
                 out.push(ParsedControlToken::CriticalExact(format!("%{next}")));
                 i += 2;
                 continue;
@@ -517,7 +622,17 @@ pub fn strip_control_tokens_keep_wrapper_text_for_mode(
             }
         } else if ch == '%' && i + 1 < chars.len() {
             let next = chars[i + 1];
-            if next.is_ascii_digit() || matches!(next, 's' | 'd' | 'f') {
+            if next == '%' {
+                out.push('%');
+                i += 2;
+                continue;
+            }
+            if let Some((_, next_i)) = match_py_format_spec_at(&chars, i) {
+                out.push(' ');
+                i = next_i;
+                continue;
+            }
+            if next.is_ascii_digit() {
                 out.push(' ');
                 i += 2;
                 continue;
@@ -588,7 +703,6 @@ struct RenpyMarkupInfo {
     unclosed_open_braces: bool,
     #[allow(dead_code)]
     stray_close_brackets: bool,
-    #[allow(dead_code)]
     stray_close_braces: bool,
     escaped_double_brackets: usize,
     escaped_double_braces: usize,
@@ -607,7 +721,7 @@ fn parse_renpy_markup(text: &str, skip_backslash_codes: bool) -> RenpyMarkupInfo
         let ch = chars[i];
         if ch == '\\' && i + 1 < chars.len() {
             let next = chars[i + 1];
-            if matches!(next, '[' | ']' | '{' | '}' | '\\') {
+            if skip_backslash_codes && matches!(next, '[' | ']' | '{' | '}' | '\\') {
                 i += 2;
                 continue;
             }
@@ -974,6 +1088,18 @@ pub fn describe_renpy_markup_mismatch(
         }
     }
 
+    if strict_no_extra {
+        if t.stray_close_braces && !o.stray_close_braces {
+            reasons.push("存在多余的右花括号 }".to_string());
+        }
+        let o_pct = extract_python_format_specs(original);
+        let t_pct = extract_python_format_specs(translated);
+        let pct_diffs = format_token_count_diffs(&o_pct, &t_pct);
+        if !pct_diffs.is_empty() {
+            reasons.push(format!("格式化占位符不匹配: {}", pct_diffs.join("; ")));
+        }
+    }
+
     if reasons.is_empty() {
         None
     } else {
@@ -1072,6 +1198,21 @@ pub fn check_renpy_markup_safety(
         }
     }
 
+    if strict_no_extra {
+        if t.stray_close_braces && !o.stray_close_braces {
+            return Some("存在多余的右花括号 }".into());
+        }
+        let o_pct = extract_python_format_specs(original);
+        let t_pct = extract_python_format_specs(translated);
+        let (missing_pct, extra_pct) = multiset_missing_and_extra(&o_pct, &t_pct);
+        if !extra_pct.is_empty() {
+            return Some(format!("非法格式化占位符: {}", extra_pct.join(", ")));
+        }
+        if !missing_pct.is_empty() {
+            return Some(format!("缺少格式化占位符: {}", missing_pct.join(", ")));
+        }
+    }
+
     None
 }
 
@@ -1089,6 +1230,7 @@ pub fn try_repair_renpy_markup_for_mode(
     let mut t = parse_renpy_markup(translated, skip_bs);
     if (t.unclosed_open_brackets && !o.unclosed_open_brackets)
         || (t.unclosed_open_braces && !o.unclosed_open_braces)
+        || (strict && t.stray_close_braces && !o.stray_close_braces)
     {
         return None;
     }
@@ -7252,5 +7394,62 @@ mod tests {
             .expect("expected character_name_translated warning");
         assert!(warn.contains("character_name_translated"), "got: {warn}");
         assert!(warn.contains("Alice"), "got: {warn}");
+    }
+
+    #[test]
+    fn renpy_backslash_stray_brace_empty_tag_and_printf_safety() {
+        // 1. Ren'Py mode (skip_backslash_codes=false) does NOT skip \[ or \{
+        let rp = parse_renpy_markup(r"\[player] \{b}hi\{/b}", false);
+        assert_eq!(rp.brackets, vec!["[player]"]);
+        assert_eq!(rp.tags, vec!["{b}", "{/b}"]);
+        assert!(check_renpy_markup_safety(r"\[player]", "玩家", true).is_some());
+        assert!(check_renpy_markup_safety(r"\{b}hi\{/b}", "嗨", true).is_some());
+
+        // Non-Ren'Py RPG Maker mode (skip_backslash_codes=true) STILL skips \{ and \}
+        let rpg = parse_renpy_markup(r"Menu \{foo\}", true);
+        assert!(rpg.tags.is_empty());
+        assert!(!rpg.stray_close_braces);
+        assert_eq!(
+            check_renpy_markup_safety(r"Menu \{foo\}", r"菜单 \{foo\}", false),
+            None
+        );
+
+        // 2. stray_close_braces rejected in strict mode (unless original also has it)
+        assert!(check_renpy_markup_safety("Hello", "你好}", true).is_some());
+        assert!(describe_renpy_markup_mismatch("Hello", "你好}", true)
+            .unwrap_or_default()
+            .contains("多余的右花括号"));
+        assert_eq!(try_repair_renpy_markup_for_mode("Hello", "你好}", true), None);
+        assert_eq!(check_renpy_markup_safety("{{ok}", "{{好}", true), None);
+
+        // 3. Empty {} rejected in strict mode
+        assert!(check_renpy_markup_safety("Hello", "你好 {}", true).is_some());
+
+        // 4. Python % placeholders: %% consumed first, extended specs detected, English prose allowed
+        assert_eq!(extract_python_format_specs("%%s %%d %%(name)s"), Vec::<String>::new());
+        assert_eq!(
+            extract_python_format_specs("%(name)s %.2f %02d %i %u %x %X %r %s"),
+            vec!["%(name)s", "%.2f", "%02d", "%i", "%u", "%x", "%X", "%r", "%s"]
+        );
+        assert_eq!(extract_python_format_specs("+10% score"), Vec::<String>::new());
+        assert_eq!(extract_python_format_specs("100% honest"), Vec::<String>::new());
+        assert_eq!(extract_python_format_specs("50%s"), Vec::<String>::new());
+        assert_eq!(extract_python_format_specs("%score"), Vec::<String>::new());
+
+        assert!(check_renpy_markup_safety("Show %%s", "显示 %s", true).is_some());
+        assert_eq!(check_renpy_markup_safety("Show %%s", "显示 %%s", true), None);
+        assert!(check_renpy_markup_safety("Score: %s", "分数：", true).is_some());
+        assert!(check_renpy_markup_safety("Score: %(name)s", "分数：%(姓名)s", true).is_some());
+        assert_eq!(
+            check_renpy_markup_safety("HP: %02d / %.2f", "HP：%02d / %.2f", true),
+            None
+        );
+        assert_eq!(check_renpy_markup_safety("+10% score", "+10% 分数", true), None);
+        assert_eq!(check_renpy_markup_safety("100% honest", "100% 诚实", true), None);
+        // parse_control_tokens_into also consumes %% first and handles extended specs
+        assert!(extract_control_tokens("%%s").is_empty());
+        assert!(extract_control_tokens("+10% score").is_empty());
+        assert!(extract_control_tokens("100% honest").is_empty());
+        assert_eq!(extract_control_tokens("%(name)s %.2f %02d"), vec!["%(name)s", "%.2f", "%02d"]);
     }
 }

@@ -1007,7 +1007,7 @@ use super::mvmz_extract::extract_json_value_recursive;
     #[test]
     fn commit3_context_upgrade_roster_hard_preserve_and_self_heal() {
         use std::collections::HashSet;
-        assert_eq!(HEAL_VALIDATOR_VERSION, 6);
+        assert_eq!(HEAL_VALIDATOR_VERSION, 7);
 
         let mut proj = TranslationProject::new("commit3-test", "Commit3");
         proj.entries.push(TranslationEntry {
@@ -1346,4 +1346,63 @@ use super::mvmz_extract::extract_json_value_recursive;
         assert!(!matcher.matches("电视：[DIFFERENT UNTRANSLATED AD]"));
         assert!(!matcher.matches("[[Anything else]"));
         assert!(matcher.matches("第一行\n第二行 [好的]"));
+    }
+
+    #[test]
+    fn heal_v7_clears_stray_brace_empty_tag_backslash_and_printf_errors() {
+        assert_eq!(HEAL_VALIDATOR_VERSION, 7);
+        let mut proj = TranslationProject::new("heal-v7", "HealV7");
+        proj.entries.push(TranslationEntry {
+            original: "Hello".into(),
+            translated: "你好}".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Hello".into(),
+            translated: "你好 {}".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Show %%s".into(),
+            translated: "显示 %s".into(),
+            context: "renpy.string".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: "Score: +10% score and 100% honest".into(),
+            translated: "分数：+10% 分数，100% 诚实".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        proj.entries.push(TranslationEntry {
+            original: r"Menu \{foo\}".into(),
+            translated: r"菜单 \{foo\}".into(),
+            context: "Map001.json".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
+        let (repaired, cleared) = heal_corrupted_renpy_markup_entries(&mut proj);
+        assert_eq!(repaired, 0);
+        assert_eq!(cleared, 3);
+        assert_eq!(proj.entries[0].translated, "");
+        assert_eq!(proj.entries[1].translated, "");
+        assert_eq!(proj.entries[2].translated, "");
+        assert_eq!(proj.entries[3].translated, "分数：+10% 分数，100% 诚实");
+        assert_eq!(proj.entries[4].translated, r"菜单 \{foo\}");
     }

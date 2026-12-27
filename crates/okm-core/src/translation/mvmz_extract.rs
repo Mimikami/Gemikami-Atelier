@@ -1034,6 +1034,9 @@ pub(crate) fn extract_rpy_quoted_strings(line: &str) -> Vec<String> {
                         '"' => s.push('"'),
                         '\'' => s.push('\''),
                         '\\' => s.push('\\'),
+                        '[' => s.push_str("[["),
+                        '{' => s.push_str("{{"),
+                        '%' => s.push_str("%%"),
                         other => {
                             s.push('\\');
                             s.push(other);
@@ -1081,4 +1084,27 @@ pub fn extract_static_game_text(
         _ => Vec::new(),
     };
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_rpy_quoted_strings;
+
+    #[test]
+    fn extract_rpy_quoted_strings_normalizes_renpy_escapes() {
+        assert_eq!(
+            extract_rpy_quoted_strings(r#"e "Literal \[bracket\] and \{brace\} and 100\%""#),
+            vec![r"Literal [[bracket\] and {{brace\} and 100%%".to_string()]
+        );
+        // Double backslash before [ stays literal backslash + [
+        assert_eq!(
+            extract_rpy_quoted_strings(r#"e "Path \\[name]""#),
+            vec![r"Path \[name]".to_string()]
+        );
+        // Standard escapes remain preserved
+        assert_eq!(
+            extract_rpy_quoted_strings(r#"e "Line1\nLine2\t\"Q\"""#),
+            vec!["Line1\nLine2\t\"Q\"".to_string()]
+        );
+    }
 }
