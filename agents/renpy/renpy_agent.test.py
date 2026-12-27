@@ -1971,11 +1971,39 @@ try:
     assert not hasattr(full_end_w, "_okm_orig_end")
     renpy_agent._TRANS["enabled"] = True
 
-    # Test direct _prepare_text_for_set_text unescapes [[ only when orig didn't have [[, never touches {{
+    # Test direct _prepare_text_for_set_text unescapes [[ for post-sub / substitute=True widgets, keeps [[ for literal substitute=False, never touches {{
     assert renpy_agent._prepare_text_for_set_text(sub_false_w, "Single [x]", "[[甲] {{乙}") == "[甲] {{乙}"
     assert renpy_agent._prepare_text_for_set_text(sub_false_w, "Double [[x]", "[[甲] {{乙}") == "[[甲] {{乙}"
+    sub_true_w = object.__new__(MockText)
+    sub_true_w.style = MockStyle()
+    sub_true_w.substitute = True
+    sub_true_w.text = ["Raw bracket [test]"]
+    sub_true_w._okm_orig_text = "Raw bracket [[test]"
+    sub_true_w.set_calls = 0
+    sub_true_w.updated = 0
+    sub_true_scr = _GameScreen("hud3", {"screen_name": "hud3"}, children=[sub_true_w])
+    renpy_mod.game.context = lambda: _Ctx10([sub_true_scr])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert sub_true_w.text == "原始括号 [测试]", sub_true_w.text
+    renpy_agent._TRANS["enabled"] = False
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert sub_true_w.text == "Raw bracket [test]", sub_true_w.text
+    renpy_agent._TRANS["enabled"] = True
 
-    # 10c) hooked_display_say & hooked_do_display rebuild or clear kwargs["dtt"]
+    # Reused say screen updates orig_scope["what"] when a new untranslated line replaces the previous line (even after a {w} pause line)
+    reused_say_scr = _GameScreen("say", {"screen_name": "say", "what": "Hello {w}world", "who": "Alice"})
+    reused_say_scr.widgets = {}
+    renpy_mod.game.context = lambda: _Ctx10([reused_say_scr])
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert reused_say_scr.scope["what"] == "Hello {w}world"
+    reused_say_scr.scope["what"] = "Hello"
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert reused_say_scr.scope["what"] == "你好世界，欢迎光临！", reused_say_scr.scope["what"]
+    reused_say_scr.scope["what"] = "Say line"
+    renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+    assert reused_say_scr.scope["what"] == "台词译文很长很长", reused_say_scr.scope["what"]
+
+    # 10c) hooked_display_say & hooked_do_display rebuild or clear kwargs["dtt"] (verified via spying originals)
     class _MockDTT(object):
         def __init__(self, s):
             self.s = s
@@ -1985,19 +2013,44 @@ try:
                 raise ValueError("cannot rebuild")
             self.s = s
     old_dtt = _MockDTT("Say line")
-    seen_ds_kwargs = {}
-    orig_inner_ds = renpy_char_mod.display_say
-    # Wrap _rebuild_dtt_kwarg test directly and via hooked_display_say
     kw_ok = {"dtt": old_dtt}
     renpy_agent._rebuild_dtt_kwarg(kw_ok, "台词译文很长很长", renpy_char_mod)
     assert isinstance(kw_ok["dtt"], _MockDTT) and kw_ok["dtt"].s == "台词译文很长很长"
     kw_bad = {"dtt": _BadDTT("Say line")}
     renpy_agent._rebuild_dtt_kwarg(kw_bad, "台词译文很长很长", renpy_char_mod)
     assert "dtt" not in kw_bad
-    ds_res = renpy_char_mod.display_say("Alice", "Say line", dtt=old_dtt)
-    assert ds_res.text == "台词译文很长很长"
-    adv_dtt_res = renpy_char_mod.ADVCharacter().do_display("Alice", "Say line", dtt=old_dtt)
-    assert adv_dtt_res.text == "台词译文很长很长"
+
+    spy_events = []
+    saved_ds_fn = renpy_char_mod.display_say
+    saved_dd_fn = renpy_char_mod.ADVCharacter.do_display
+    saved_hooked_10c = renpy_agent._TRANS["hooked"]
+    def _spy_ds(who, what, *args, **kwargs):
+        spy_events.append(("ds", what, kwargs.get("dtt"), "dtt" in kwargs))
+        return renpy_text_mod.Text(what)
+    def _spy_dd(self, who, what, *args, **kwargs):
+        spy_events.append(("dd", what, kwargs.get("dtt"), "dtt" in kwargs))
+        return renpy_text_mod.Text(what)
+    renpy_char_mod.display_say = _spy_ds
+    renpy_char_mod.ADVCharacter.do_display = _spy_dd
+    renpy_agent._TRANS["hooked"] = False
+    try:
+        renpy_agent._install_translation_hooks()
+        ds_res = renpy_char_mod.display_say("Alice", "Say line", dtt=old_dtt)
+        assert ds_res.text == "台词译文很长很长"
+        assert spy_events[-1][0] == "ds" and spy_events[-1][1] == "台词译文很长很长"
+        assert isinstance(spy_events[-1][2], _MockDTT) and spy_events[-1][2].s == "台词译文很长很长"
+        renpy_char_mod.display_say("Alice", "Say line", dtt=_BadDTT("Say line"))
+        assert spy_events[-1][0] == "ds" and spy_events[-1][3] is False
+        adv_dtt_res = renpy_char_mod.ADVCharacter().do_display("Alice", "Say line", dtt=old_dtt)
+        assert adv_dtt_res.text == "台词译文很长很长"
+        assert spy_events[-1][0] == "dd" and spy_events[-1][1] == "台词译文很长很长"
+        assert isinstance(spy_events[-1][2], _MockDTT) and spy_events[-1][2].s == "台词译文很长很长"
+        renpy_char_mod.ADVCharacter().do_display("Alice", "Say line", dtt=_BadDTT("Say line"))
+        assert spy_events[-1][0] == "dd" and spy_events[-1][3] is False
+    finally:
+        renpy_char_mod.display_say = saved_ds_fn
+        renpy_char_mod.ADVCharacter.do_display = saved_dd_fn
+        renpy_agent._TRANS["hooked"] = saved_hooked_10c
 
     # 10d) My Daughter Forever: hooked_text_init & hooked_set_text run orig with in_hook=True for id="what"
     inner_ts_results = []
@@ -2031,6 +2084,13 @@ try:
         wt.set_text("Staff")
         assert seen_what_in_hook[0] == ("init", "what", True, "Staff"), seen_what_in_hook
         assert seen_what_in_hook[1] == ("set", True, True, "Staff"), seen_what_in_hook
+        # Pre-hooked widget with self.id == "what" (no _okm_is_what stamped yet) and stale _okm_orig_end
+        pre_wt = object.__new__(_SpyText)
+        pre_wt.id = "what"
+        pre_wt._okm_orig_end = 5
+        pre_wt.set_text("Staff")
+        assert seen_what_in_hook[2] == ("set", True, True, "Staff"), seen_what_in_hook
+        assert not hasattr(pre_wt, "_okm_orig_end")
     finally:
         renpy_text_mod.Text = saved_text_cls
         renpy_agent._TRANS["hooked"] = saved_hooked_flag
@@ -2095,9 +2155,11 @@ try:
     assert renpy_agent._is_safe_renpy_translation("[a] [a]", "[a]") is False
     assert renpy_agent._is_safe_renpy_translation("[a] [a]", "[a] [a]") is True
     assert renpy_agent._is_safe_renpy_translation("{b}x{/b}", "{b}x{/b}{b}y{/b}") is False
-    # Stray } and empty {}
+    # Stray } exact count and empty {}
+    assert renpy_agent._parse_renpy_markup("{{ok}")[4] == 1
     assert renpy_agent._is_safe_renpy_translation("Hello", "你好}") is False
     assert renpy_agent._is_safe_renpy_translation("{{ok}", "{{好}") is True
+    assert renpy_agent._is_safe_renpy_translation("{{ok}", "{{好}}") is False
     assert renpy_agent._is_safe_renpy_translation("Hello", "你好 {}") is False
     # Python % specs, %% consumption, and English % prose tolerance
     assert renpy_agent._is_safe_renpy_translation("Score: %s", "分数：") is False

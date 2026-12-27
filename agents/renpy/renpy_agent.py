@@ -277,7 +277,7 @@ def _parse_renpy_markup(txt):
     tags = []
     unclosed_br = False
     unclosed_tg = False
-    stray_close_braces = False
+    stray_close_braces = 0
     n = len(txt)
     i = 0
     br_depth = 0
@@ -317,7 +317,7 @@ def _parse_renpy_markup(txt):
                     if tg_depth == 0:
                         tags.append(txt[tg_start:i + 1])
                 else:
-                    stray_close_braces = True
+                    stray_close_braces += 1
                 i += 1
                 continue
         i += 1
@@ -503,7 +503,7 @@ def _is_safe_renpy_translation(orig, tr):
         return False
     o_br, o_tg, o_ubr, o_utg, o_scb = _parse_renpy_markup(o_txt)
     t_br, t_tg, t_ubr, t_utg, t_scb = _parse_renpy_markup(t_txt)
-    if (t_ubr and not o_ubr) or (t_utg and not o_utg) or (t_scb and not o_scb):
+    if (t_ubr and not o_ubr) or (t_utg and not o_utg) or (t_scb > o_scb):
         return False
     if _count_tokens(t_br) != _count_tokens(o_br):
         return False
@@ -1995,7 +1995,7 @@ def _collect_live_tree_state(r):
                 pass
 
     disp_pkg = getattr(r, "display", None)
-    scr_mod = getattr(disp_pkg, "screen", None) if disp_pkg is not None else None
+    scr_mod = (getattr(disp_pkg, "screen", None) if disp_pkg is not None else None) or sys.modules.get("renpy.display.screen")
     cur_scr = getattr(scr_mod, "current_screen", None) if scr_mod is not None else None
     if callable(cur_scr):
         try:
@@ -2222,27 +2222,29 @@ def _prepare_text_for_set_text(t_obj, orig_t, desired):
     # into a widget holding post-sub single '[' would render literal '[['.
     # Never unescape '{{' here because Text.tokenize() parses single '{' as a tag
     # even when substitute=False.
+    orig_strs = _extract_strings_from_text_val(orig_t)
+    orig_has_dbl = any("[[" in s for s in orig_strs)
+    cur_strs = _extract_strings_from_text_val(getattr(t_obj, "text", None))
+    cur_has_dbl = any("[[" in s for s in cur_strs)
+    sub_attr = getattr(t_obj, "substitute", True)
+    keep_dbl = orig_has_dbl and (sub_attr is False or cur_has_dbl)
+    if keep_dbl:
+        return desired
     if isinstance(desired, (_TEXT_TYPE, bytes)):
         ds = _safe_text(desired)
         if "[[" in ds:
-            orig_strs = _extract_strings_from_text_val(orig_t)
-            orig_has_dbl = any("[[" in s for s in orig_strs)
-            if not orig_has_dbl:
-                return _unescape_renpy_double_brackets(ds)
+            return _unescape_renpy_double_brackets(ds)
     elif isinstance(desired, (list, tuple)):
-        orig_strs = _extract_strings_from_text_val(orig_t)
-        orig_has_dbl = any("[[" in s for s in orig_strs)
-        if not orig_has_dbl:
-            changed = False
-            out_items = []
-            for item in desired:
-                if isinstance(item, (_TEXT_TYPE, bytes)) and "[[" in _safe_text(item):
-                    out_items.append(_unescape_renpy_double_brackets(item))
-                    changed = True
-                else:
-                    out_items.append(item)
-            if changed:
-                return tuple(out_items) if isinstance(desired, tuple) else out_items
+        changed = False
+        out_items = []
+        for item in desired:
+            if isinstance(item, (_TEXT_TYPE, bytes)) and "[[" in _safe_text(item):
+                out_items.append(_unescape_renpy_double_brackets(item))
+                changed = True
+            else:
+                out_items.append(item)
+        if changed:
+            return tuple(out_items) if isinstance(desired, tuple) else out_items
     return desired
 
 
@@ -2329,16 +2331,17 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
             cur_what = scope.get("what")
             if not isinstance(cur_what, (_TEXT_TYPE, bytes)):
                 continue
-            if _has_renpy_pause_tag(cur_what) or _has_renpy_pause_tag(orig_scope.get("what")):
+            if not _is_known_translated_output(cur_what):
+                if orig_scope.get("what") != cur_what:
+                    orig_scope["what"] = cur_what
+            base_what = orig_scope.get("what", cur_what)
+            if _has_renpy_pause_tag(cur_what) or _has_renpy_pause_tag(base_what):
                 continue
             widgets_map = getattr(scr, "widgets", None) or getattr(d, "widgets", None)
             if isinstance(widgets_map, dict):
                 what_widget = widgets_map.get("what")
                 if what_widget is not None and _is_text_widget_sliced(what_widget, getattr(what_widget, "text", None)):
                     continue
-            if "what" not in orig_scope and not _is_known_translated_output(cur_what):
-                orig_scope["what"] = cur_what
-            base_what = orig_scope.get("what", cur_what)
             scr_changed = False
             if _TRANS["enabled"]:
                 tr_what = _lookup_renpy_text_arg(base_what, allow_post_sub=True)
@@ -2467,7 +2470,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
             else:
                 if getattr(t_obj, "_okm_applied_tr", None) is None:
                     continue
-                desired = orig_t
+                desired = _prepare_text_for_set_text(t_obj, orig_t, orig_t)
                 try:
                     t_obj._okm_applied_tr = None
                 except Exception:
@@ -2839,7 +2842,7 @@ def _install_translation_hooks():
                     return orig_t_init(self, text, *args, **kwargs)
                 raw_text = text
                 has_interp = False
-                is_what_widget = (kwargs.get("id") == "what")
+                is_what_widget = (kwargs.get("id") == "what" or getattr(self, "id", None) == "what")
                 try:
                     self._okm_is_what = is_what_widget
                 except Exception:
@@ -2916,18 +2919,33 @@ def _install_translation_hooks():
                     return orig_set_text(self, text, *args, **kwargs)
                 raw_text = text
                 has_interp = False
+                is_what_widget = bool(
+                    getattr(self, "_okm_is_what", False)
+                    or getattr(self, "id", None) == "what"
+                    or kwargs.get("id") == "what"
+                )
+                if is_what_widget and not getattr(self, "_okm_is_what", False):
+                    try:
+                        self._okm_is_what = True
+                    except Exception:
+                        pass
                 if not _TRANS["in_hook"]:
-                    if _TRANS["enabled"] and not getattr(self, "_okm_is_what", False) and kwargs.get("substitute", True) is not False:
+                    if hasattr(self, "_okm_orig_end"):
+                        try:
+                            delattr(self, "_okm_orig_end")
+                        except Exception:
+                            pass
+                    if _TRANS["enabled"] and not is_what_widget and kwargs.get("substitute", True) is not False:
                         raw_text = _resolve_renpy_active_lang(raw_text)
                         text = raw_text
                     has_interp = _has_renpy_interp(raw_text)
                     try:
                         self._okm_has_interp = has_interp
-                        if not isinstance(text, _TEXT_TYPE) or not _is_known_translated_output(text):
-                            self._okm_orig_text = text
+                        if not isinstance(raw_text, _TEXT_TYPE) or not _is_known_translated_output(raw_text):
+                            self._okm_orig_text = raw_text
                     except Exception:
                         pass
-                    if _TRANS["enabled"] and not getattr(self, "_okm_is_what", False):
+                    if _TRANS["enabled"] and not is_what_widget:
                         _TRANS["in_hook"] = True
                         try:
                             raw_stripped = _safe_text(raw_text).strip() if isinstance(raw_text, (_TEXT_TYPE, bytes)) else ""
@@ -2945,7 +2963,7 @@ def _install_translation_hooks():
                         self._okm_applied_tr = text if text != raw_text else None
                     except Exception:
                         pass
-                if getattr(self, "_okm_is_what", False):
+                if is_what_widget:
                     prev_hook = _TRANS["in_hook"]
                     _TRANS["in_hook"] = True
                     try:
