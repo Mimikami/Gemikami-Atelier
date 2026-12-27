@@ -1541,13 +1541,26 @@ def _parse_cmap_format4(data, so, intervals):
 def _parse_sfnt_cmap_stream(fh, font_index=0, exclude_pua=False):
     if fh is None:
         return None
-    if not (hasattr(fh, "seek") and hasattr(fh, "read")):
+    can_seek = hasattr(fh, "seek") and hasattr(fh, "read")
+    if can_seek and hasattr(fh, "seekable") and callable(fh.seekable):
+        try:
+            can_seek = bool(fh.seekable())
+        except Exception:
+            can_seek = False
+    if not can_seek:
         raw = fh.read()
         if not raw:
             return None
         fh = io.BytesIO(raw)
     try:
-        fh.seek(0)
+        try:
+            fh.seek(0)
+        except Exception:
+            raw = fh.read()
+            if not raw:
+                return None
+            fh = io.BytesIO(raw)
+            fh.seek(0)
         hdr = fh.read(12)
         if not hdr or len(hdr) < 12:
             return None
@@ -1734,7 +1747,12 @@ def _iter_clusters(s):
                 continue
             break
         cl_str = s[start:i]
-        is_ws = (len(render_cps) == 1 and base_cp <= 0xFFFF and _UNICH(base_cp).isspace())
+        is_ws = (
+            len(cl_str) == 1
+            and len(render_cps) == 1
+            and base_cp <= 0xFFFF
+            and _UNICH(base_cp).isspace()
+        )
         yield cl_str, base_cp, render_cps, is_ws
 
 
@@ -1853,24 +1871,33 @@ def _resolve_font_spec(fn, seg, r):
     cfg = getattr(r, "config", None) if r is not None else None
     fnm = getattr(cfg, "font_name_map", None) if cfg is not None else None
     if isinstance(fnm, dict):
-        for _hop in range(4):
+        seen = set([txt])
+        for _hop in range(8):
             if txt in fnm and isinstance(fnm[txt], (_TEXT_TYPE, bytes)):
                 nxt = _safe_text(fnm[txt])
-                if nxt == txt:
+                if nxt in seen:
                     break
+                seen.add(nxt)
                 txt = nxt
             else:
                 break
     font_mod = _get_renpy_font_mod(r)
-    frm = getattr(font_mod, "font_replacement_map", None) if font_mod is not None else None
-    if isinstance(frm, dict):
-        repl = frm.get((txt.lower(), bold, italic))
+    frm_sources = (
+        getattr(cfg, "font_replacement_map", None) if cfg is not None else None,
+        getattr(font_mod, "font_replacement_map", None) if font_mod is not None else None,
+    )
+    for frm in frm_sources:
+        if not isinstance(frm, dict):
+            continue
+        repl = frm.get((txt, bold, italic))
         if repl is None:
-            repl = frm.get((txt, bold, italic))
+            repl = frm.get((txt.lower(), bold, italic))
         if isinstance(repl, (tuple, list)) and len(repl) >= 1 and isinstance(repl[0], (_TEXT_TYPE, bytes)):
             txt = _safe_text(repl[0])
+            break
         elif isinstance(repl, (_TEXT_TYPE, bytes)) and repl:
             txt = _safe_text(repl)
+            break
     return _split_font_index(txt)
 
 
@@ -2007,9 +2034,15 @@ def _lookup_registered_image_font(fn, seg, r):
 def _image_font_supports_char(img_font_obj, cl_str, base_cp):
     if img_font_obj is None:
         return None
-    for attr in ("glyphs", "widths", "chars", "characters"):
+    for attr in ("width", "offsets", "advance", "chars", "glyphs", "widths", "characters"):
         table = getattr(img_font_obj, attr, None)
         if isinstance(table, (dict, set, frozenset)):
+            if cl_str in table or base_cp in table:
+                return True
+            if base_cp <= 0xFFFF and _UNICH(base_cp) in table:
+                return True
+            return False
+        if attr in ("chars", "characters") and isinstance(table, (_TEXT_TYPE, list, tuple)):
             if cl_str in table or base_cp in table:
                 return True
             if base_cp <= 0xFFFF and _UNICH(base_cp) in table:
@@ -2018,26 +2051,89 @@ def _image_font_supports_char(img_font_obj, cl_str, base_cp):
     return None
 
 
-def _lookup_font_group_font(fg, cp):
+def _is_font_group_obj(obj):
+    return obj is not None and type(obj).__name__ == "FontGroup"
+
+
+def _resolve_effective_font(orig_font, r):
+    tf = orig_font
+    cfg = getattr(r, "config", None) if r is not None else None
+    fnm = getattr(cfg, "font_name_map", None) if cfg is not None else None
+    if isinstance(tf, (_TEXT_TYPE, bytes)) and isinstance(fnm, dict):
+        cur = _safe_text(tf)
+        seen = set([cur])
+        for _hop in range(8):
+            if cur not in fnm:
+                break
+            nxt = fnm[cur]
+            if _is_font_group_obj(nxt):
+                tf = nxt
+                break
+            if isinstance(nxt, (_TEXT_TYPE, bytes)):
+                nxt_txt = _safe_text(nxt)
+                if nxt_txt in seen:
+                    break
+                seen.add(nxt_txt)
+                cur = nxt_txt
+            else:
+                break
+    if r is not None:
+        game = getattr(r, "game", None)
+        prefs = getattr(game, "preferences", None) if game is not None else None
+        ft_name = getattr(prefs, "font_transform", None) if prefs is not None else None
+        ft_map = getattr(cfg, "font_transforms", None) if cfg is not None else None
+        if ft_name is not None and isinstance(ft_map, dict):
+            ft_func = ft_map.get(ft_name)
+            if callable(ft_func):
+                try:
+                    new_tf = ft_func(tf)
+                    if new_tf is not None:
+                        tf = new_tf
+                except Exception:
+                    pass
+    return tf
+
+
+def _resolve_font_group_leaf(fg, cp, depth=0):
+    if fg is None or depth >= 4:
+        return None, cp
+    fg_char_map = getattr(fg, "char_map", None)
+    if isinstance(fg_char_map, dict) and cp in fg_char_map:
+        try:
+            cp = int(fg_char_map[cp])
+        except Exception:
+            pass
+    subfn = None
     fg_map = getattr(fg, "map", None)
-    if isinstance(fg_map, (list, tuple)):
+    if isinstance(fg_map, dict):
+        if cp in fg_map:
+            subfn = fg_map[cp]
+        elif None in fg_map:
+            subfn = fg_map[None]
+    elif isinstance(fg_map, (list, tuple)):
         for entry in fg_map:
             if not isinstance(entry, (list, tuple)) or len(entry) < 3:
                 continue
-            st, en, subfn = entry[0], entry[1], entry[2]
+            st, en, cand_fn = entry[0], entry[1], entry[2]
             if st is None:
                 st = 0
             if en is None:
                 en = 0x10FFFF
             if st <= cp <= en:
-                return subfn
-    elif isinstance(fg_map, dict):
-        if cp in fg_map:
-            return fg_map[cp]
-    fg_default = getattr(fg, "default", None)
-    if fg_default is not None:
-        return fg_default
-    return None
+                subfn = cand_fn
+                break
+    if subfn is None:
+        fg_default = getattr(fg, "default", None)
+        if fg_default is not None:
+            subfn = fg_default
+    if _is_font_group_obj(subfn):
+        return _resolve_font_group_leaf(subfn, cp, depth + 1)
+    return subfn, cp
+
+
+def _lookup_font_group_font(fg, cp):
+    subfn, _mapped_cp = _resolve_font_group_leaf(fg, cp, 0)
+    return subfn
 
 
 def _make_cjk_segment_clone(seg, cjk_tok):
@@ -2073,9 +2169,7 @@ def _choose_run_target(profile, cl_str, base_cp, render_cps, cjk_cmap, has_cjk_r
         if sup is True:
             return "orig"
         if sup is False:
-            if cjk_cmap is None or _cmap_has_cluster(cjk_cmap, base_cp, render_cps):
-                return "cjk"
-            return "orig"
+            return "cjk"
         if _is_cjk_cp(base_cp) and (cjk_cmap is None or _cmap_has_cluster(cjk_cmap, base_cp, render_cps)):
             return "cjk"
         return "orig"
@@ -2132,8 +2226,8 @@ def _plan_font_group_subsegments(seg, s, fg, orig_subsegment, cjk_tok, cjk_cmap,
     mapped_list = []
     sub_has_cjk = {}
     for cl_str, base_cp, render_cps, is_ws in clusters:
-        subfn = _lookup_font_group_font(fg, base_cp)
-        mapped_list.append(subfn)
+        subfn, mapped_cp = _resolve_font_group_leaf(fg, base_cp, 0)
+        mapped_list.append((subfn, mapped_cp))
         if subfn is None:
             continue
         if not isinstance(subfn, (_TEXT_TYPE, bytes)):
@@ -2143,11 +2237,11 @@ def _plan_font_group_subsegments(seg, s, fg, orig_subsegment, cjk_tok, cjk_cmap,
             prof = _classify_font_profile(subfn, seg, r)
             sub_profiles[subfn] = prof
         if not prof["is_img"] and not prof["is_emoji"] and not prof["is_icon"] and not prof["is_sc"]:
-            if _is_cjk_cp(base_cp) and (cjk_cmap is None or _cmap_has_cluster(cjk_cmap, base_cp, render_cps)):
+            if _is_cjk_cp(mapped_cp) and (cjk_cmap is None or _cmap_has_cluster(cjk_cmap, mapped_cp, [mapped_cp] if mapped_cp != base_cp else render_cps)):
                 sub_has_cjk[subfn] = True
     runs = []
     for idx, (cl_str, base_cp, render_cps, is_ws) in enumerate(clusters):
-        subfn = mapped_list[idx]
+        subfn, mapped_cp = mapped_list[idx]
         if subfn is None:
             target = "cjk"
         elif _is_okm_font_name(subfn):
@@ -2160,8 +2254,10 @@ def _plan_font_group_subsegments(seg, s, fg, orig_subsegment, cjk_tok, cjk_cmap,
                 prev_target = runs[-1][0]
                 target = prev_target
             else:
+                eff_cl = _UNICH(mapped_cp) if (mapped_cp != base_cp and mapped_cp <= 0xFFFF) else cl_str
+                eff_render = [mapped_cp] if mapped_cp != base_cp else render_cps
                 target = _choose_run_target(
-                    prof, cl_str, base_cp, render_cps, cjk_cmap, bool(sub_has_cjk.get(subfn))
+                    prof, eff_cl, mapped_cp, eff_render, cjk_cmap, bool(sub_has_cjk.get(subfn))
                 )
         if runs and runs[-1][0] == target:
             runs[-1] = (target, runs[-1][1] + cl_str)
@@ -2191,14 +2287,17 @@ def _smart_subsegment(seg, s, orig_subsegment, r):
     if not orig_font or _is_okm_font_name(orig_font):
         return orig_subsegment(seg, s)
     cjk_cmap = _get_cjk_cmap()
-    if type(orig_font).__name__ == "FontGroup":
-        return _plan_font_group_subsegments(seg, s_u, orig_font, orig_subsegment, cjk_tok, cjk_cmap, r)
-    if not isinstance(orig_font, (_TEXT_TYPE, bytes)):
+    effective_font = _resolve_effective_font(orig_font, r)
+    if _is_font_group_obj(effective_font):
+        return _plan_font_group_subsegments(seg, s_u, effective_font, orig_subsegment, cjk_tok, cjk_cmap, r)
+    if not isinstance(effective_font, (_TEXT_TYPE, bytes)):
+        return orig_subsegment(seg, s)
+    if _is_okm_font_name(effective_font):
         return orig_subsegment(seg, s)
     clusters = list(_iter_clusters(s_u))
     if not clusters:
         return orig_subsegment(seg, s)
-    profile = _classify_font_profile(orig_font, seg, r)
+    profile = _classify_font_profile(effective_font, seg, r)
     has_cjk_run = False
     if not profile["is_img"] and not profile["is_emoji"] and not profile["is_icon"] and not profile["is_sc"]:
         for _cl_str, base_cp, render_cps, _is_ws in clusters:

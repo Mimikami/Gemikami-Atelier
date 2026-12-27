@@ -2712,6 +2712,150 @@ try:
                 delattr(renpy_mod.game, "interface")
         else:
             renpy_mod.game.interface = _orig_iface
+
+    # 12d) Regressions matching real Ren'Py 7/8 internals:
+    # Real FontGroup uses dict `map` with `None` as default (no `.default` attr) and optional `char_map`
+    class _RealRenpyFontGroup(object):
+        def __init__(self, mapping, char_map=None):
+            self.map = dict(mapping)
+            self.char_map = dict(char_map) if char_map else {}
+        def segment(self, s):
+            out = []
+            for ch in s:
+                cp = self.char_map.get(ord(ch), ord(ch))
+                found = self.map.get(cp)
+                if found is None:
+                    found = self.map.get(None)
+                if found is None:
+                    raise Exception("Character U+%04x not found in FontGroup" % cp)
+                if out and out[-1][0] == found:
+                    out[-1] = (found, out[-1][1] + ch)
+                else:
+                    out.append((found, ch))
+            return out
+    _RealRenpyFontGroup.__name__ = "FontGroup"
+
+    # Open real FontGroup (None -> Lato.ttf): ASCII/icon stay in FontGroup, CJK falls back
+    real_open_fg = _RealRenpyFontGroup({0x27F2: "KoGa3.ttf", None: "Lato.ttf"})
+    res_rofg = _MockTextSegment(font=real_open_fg).subsegment(u"\u27f2 A \u64a4\u9500")
+    assert res_rofg[0][0].font is real_open_fg and res_rofg[0][1] == u"\u27f2 "
+    assert res_rofg[1][0].font == cjk_tok and res_rofg[1][1] == u"A \u64a4\u9500", res_rofg
+    # Closed real FontGroup (no None key) must NOT crash
+    real_closed_fg = _RealRenpyFontGroup({0x27F2: "KoGa3.ttf"})
+    res_rcfg = _MockTextSegment(font=real_closed_fg).subsegment(u"\u27f2 \u64a4\u9500")
+    assert res_rcfg[0][0].font is real_closed_fg and res_rcfg[0][1] == u"\u27f2"
+    assert res_rcfg[1][0].font == cjk_tok and res_rcfg[1][1] == u" \u64a4\u9500", res_rcfg
+    # Real FontGroup with char_map remapping and nested FontGroup
+    inner_closed_fg = _RealRenpyFontGroup({0x27F2: "KoGa3.ttf"})
+    nested_fg = _RealRenpyFontGroup({0x0041: inner_closed_fg, None: "Lato.ttf"}, char_map={0x0041: 0x27F2})
+    res_nfg = _MockTextSegment(font=nested_fg).subsegment(u"A \u64a4\u9500")
+    assert res_nfg[0][0].font is nested_fg and res_nfg[0][1] == u"A "
+    assert res_nfg[1][0].font == cjk_tok and res_nfg[1][1] == u"\u64a4\u9500", res_nfg
+    # Pure ASCII on real open FontGroup with None -> Lato.ttf MUST stay in FontGroup (previously broken!)
+    res_rofg_ascii = _MockTextSegment(font=real_open_fg).subsegment(u"\u27f2 OK")
+    assert len(res_rofg_ascii) == 1 and res_rofg_ascii[0][0].font is real_open_fg, res_rofg_ascii
+
+    # Accessibility preferences.font_transform returning a closed FontGroup from a plain string font
+    saved_prefs = getattr(renpy_mod.game, "preferences", None)
+    saved_ft = getattr(config_mod, "font_transforms", None)
+    try:
+        renpy_mod.game.preferences = types.SimpleNamespace(font_transform="mock_closed")
+        config_mod.font_transforms = {"mock_closed": lambda _f: real_closed_fg}
+        seg_ft = _MockTextSegment(font="Lato.ttf")
+        res_ft = seg_ft.subsegment(u"\u27f2 \u64a4\u9500")
+        assert res_ft[0][0].font == "Lato.ttf" and res_ft[0][1] == u"\u27f2"
+        assert res_ft[1][0].font == cjk_tok and res_ft[1][1] == u" \u64a4\u9500", res_ft
+    finally:
+        if saved_prefs is None:
+            if hasattr(renpy_mod.game, "preferences"):
+                delattr(renpy_mod.game, "preferences")
+        else:
+            renpy_mod.game.preferences = saved_prefs
+        if saved_ft is None:
+            if hasattr(config_mod, "font_transforms"):
+                delattr(config_mod, "font_transforms")
+        else:
+            config_mod.font_transforms = saved_ft
+
+    # config.font_name_map pointing to a FontGroup & cycle protection (a -> b -> a)
+    config_mod.font_name_map["fg_alias"] = real_open_fg
+    config_mod.font_name_map["cyc_a"] = "cyc_b"
+    config_mod.font_name_map["cyc_b"] = "cyc_a"
+    assert renpy_agent._resolve_effective_font("fg_alias", renpy_mod) is real_open_fg
+    assert renpy_agent._resolve_font_spec("cyc_a", None, renpy_mod) in ((0, "cyc_a"), (0, "cyc_b"))
+    config_mod.font_name_map.pop("fg_alias", None)
+    config_mod.font_name_map.pop("cyc_a", None)
+    config_mod.font_name_map.pop("cyc_b", None)
+
+    # Real Ren'Py config.font_replacement_map (not just renpy.text.font.font_replacement_map)
+    saved_cfg_frm = getattr(config_mod, "font_replacement_map", None)
+    try:
+        config_mod.font_replacement_map = {("CfgAliasedSC.ttf", True, False): ("1@DualFace.ttc", False, False)}
+        seg_cfg_sc = _MockTextSegment(font="CfgAliasedSC.ttf", bold=True)
+        res_cfg_sc = seg_cfg_sc.subsegment(u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")
+        assert [(ts.font, tx) for ts, tx in res_cfg_sc] == [("CfgAliasedSC.ttf", u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")], res_cfg_sc
+    finally:
+        if saved_cfg_frm is None:
+            if hasattr(config_mod, "font_replacement_map"):
+                delattr(config_mod, "font_replacement_map")
+        else:
+            config_mod.font_replacement_map = saved_cfg_frm
+
+    # Real Ren'Py ImageFont uses singular `width` (not `widths`) and must redirect unmapped non-CJK chars too (e.g. ' ' or '♥')
+    class _RealRenpyImageFont(object):
+        def __init__(self, chars):
+            self.width = dict((c, 10) for c in chars)
+            self.offsets = dict((c, (0, 0)) for c in chars)
+    renpy_font_mod.image_fonts[("RealBitmap.png", 24, False, False)] = _RealRenpyImageFont("0123456789:")
+    def _real_imf_sub(self, s):
+        if type(self.font).__name__ == "FontGroup":
+            self.font.segment(s)
+        imf = getattr(renpy_font_mod, "image_fonts", {}).get((self.font, self.size, self.bold, self.italic))
+        if imf is not None:
+            tbl = getattr(imf, "width", None) or getattr(imf, "widths", {})
+            for ch in s:
+                if ch not in tbl:
+                    raise Exception("Character %r not found in image-based font." % ch)
+        return [(self, s)]
+    seg_rimf = _MockTextSegment(font="RealBitmap.png", size=24)
+    res_rimf = renpy_agent._smart_subsegment(seg_rimf, u"12 \u2665 \u597d", _real_imf_sub, renpy_mod)
+    assert res_rimf[0][0].font == "RealBitmap.png" and res_rimf[0][1] == "12"
+    assert res_rimf[1][0].font == cjk_tok and res_rimf[1][1] == u" \u2665 \u597d", res_rimf
+
+    # Non-seekable stream that defines .seek() (like Python 3 ZipExtFile)
+    class _NonSeekableStream(object):
+        def __init__(self, data):
+            self._data = data
+        def seekable(self):
+            return False
+        def seek(self, *_args):
+            raise IOError("not seekable")
+        def read(self, n=-1):
+            return self._data
+    cm_ns = renpy_agent._parse_sfnt_cmap_stream(_NonSeekableStream(_lato_sfnt), font_index=0)
+    assert cm_ns is not None and cm_ns.has(0x0041)
+
+    # Space + VS16 must NOT be classified as plain whitespace
+    sp_vs_clusters = list(renpy_agent._iter_clusters(u" \ufe0fA"))
+    assert len(sp_vs_clusters) == 2 and sp_vs_clusters[0][3] is False
+
+    # orig_cmap_cache 64-entry FIFO eviction
+    renpy_agent._TRANS["orig_cmap_cache"].clear()
+    renpy_agent._TRANS["orig_cmap_order"][:] = []
+    for _ci in range(70):
+        _fn_ev = "MissingFont_%02d.ttf" % _ci
+        renpy_agent._get_orig_font_cmap(_fn_ev, None, renpy_mod)
+    assert len(renpy_agent._TRANS["orig_cmap_cache"]) == renpy_agent._ORIG_CMAP_CACHE_MAX
+    assert ("MissingFont_00.ttf", 0) not in renpy_agent._TRANS["orig_cmap_cache"]
+    assert ("MissingFont_69.ttf", 0) in renpy_agent._TRANS["orig_cmap_cache"]
+
+    # Local fallback Windows SC fonts probe (if installed)
+    for _wf in ("Deng.ttf", "simhei.ttf", "simsun.ttc"):
+        _wp = "C:/Windows/Fonts/" + _wf
+        if _os.path.isfile(_wp):
+            _wcm = renpy_agent._parse_sfnt_cmap_path(_wp, font_index=0, exclude_pua=True)
+            assert _wcm is not None and renpy_agent._font_is_sc_capable(_wcm) is True, _wf
+            assert _wcm.has(0xE000) is False, _wf
 finally:
     if _os.path.isfile(_tmp_cjk_path):
         _os.remove(_tmp_cjk_path)
