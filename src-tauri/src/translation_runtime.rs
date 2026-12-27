@@ -3775,7 +3775,7 @@ impl RealtimeTranslationQueues {
             self.quality_failures.remove(original);
             return false;
         }
-        state.bg_failed
+        state.bg_failed || state.live_paused || state.live_failures > 0
     }
 
     fn record_bg_quality_failure(&mut self, original: &str, rev_key: (u64, u64)) {
@@ -3909,6 +3909,9 @@ impl RealtimeTranslationQueues {
                 if self.queued_revs.get(orig).copied() == Some(rev_key) {
                     Self::remove_from_vec(&mut self.pending_dialogue, orig);
                     Self::remove_from_vec(&mut self.pending_ui, orig);
+                    Self::remove_from_vec(&mut self.pending_lookahead_near, orig);
+                    Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
+                    Self::remove_from_vec(&mut self.pending_preload, orig);
                     self.queued_revs.remove(orig);
                 }
                 if paused {
@@ -9604,7 +9607,7 @@ mod tests {
             }]
         );
 
-        // Suppressed during 3s cooldown
+        // Suppressed during 3s cooldown (including background lookahead/preload bypasses)
         let _ = queues.enqueue_live_captured_at(
             &proj,
             &[(orig.into(), "renpy.say".into())],
@@ -9614,7 +9617,29 @@ mod tests {
             |_| 0,
             t0 + Duration::from_secs(2),
         );
+        queues.enqueue_lookahead_items(
+            &proj,
+            &[(orig.into(), "renpy.say".into(), 1)],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+        );
+        queues.enqueue_preload_items(
+            &proj,
+            &[(orig.into(), "renpy.say".into())],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+        );
         assert!(queues.pending_dialogue.is_empty());
+        assert!(queues.pending_lookahead_near.is_empty());
+        assert!(queues.pending_preload.is_empty());
 
         // Allowed at +3s (rescue #1)
         let t1 = t0 + Duration::from_secs(3);
@@ -9703,7 +9728,7 @@ mod tests {
             }]
         );
 
-        // Still paused long after cooldown
+        // Still paused long after cooldown (lookahead/preload must not bypass live pause)
         let _ = queues.enqueue_live_captured_at(
             &proj,
             &[(orig.into(), "renpy.say".into())],
@@ -9713,7 +9738,29 @@ mod tests {
             |_| 0,
             t2 + Duration::from_secs(120),
         );
+        queues.enqueue_lookahead_items(
+            &proj,
+            &[(orig.into(), "renpy.say".into(), 1)],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+        );
+        queues.enqueue_preload_items(
+            &proj,
+            &[(orig.into(), "renpy.say".into())],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+        );
         assert!(queues.pending_dialogue.is_empty());
+        assert!(queues.pending_lookahead_near.is_empty());
+        assert!(queues.pending_preload.is_empty());
 
         // Manual edit / re-translate bumps entry revision -> retry unlocks immediately
         let _ = queues.enqueue_live_captured_at(
@@ -9735,7 +9782,9 @@ mod tests {
         let _ = queues.record_live_quality_failure(orig, (0, 1), t2);
         let _ = queues.record_live_quality_failure(orig, (0, 1), t2);
         assert!(queues.is_live_retry_suppressed(orig, (0, 1), t2 + Duration::from_secs(300)));
+        assert!(queues.is_bg_retry_suppressed(orig, (0, 1)));
         assert!(!queues.is_live_retry_suppressed(orig, (1, 1), t2));
+        assert!(!queues.is_bg_retry_suppressed(orig, (1, 1)));
 
         // Successful save clears failure state
         let mut saved = Map::new();
