@@ -1834,18 +1834,125 @@ def _get_renpy_text_mod(r):
     return (getattr(text_pkg, "text", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.text")
 
 
-def _get_style_emoji_font(r):
+def _safe_getattr(obj, name, default=None):
+    if obj is None:
+        return default
+    try:
+        return getattr(obj, name)
+    except Exception:
+        return default
+
+
+def _safe_hasattr(obj, name):
+    if obj is None:
+        return False
+    if type(obj).__name__ == "Persistent":
+        try:
+            d = _safe_getattr(obj, "__dict__", None)
+            if isinstance(d, dict):
+                return name in d
+        except Exception:
+            return False
+    try:
+        cls_hasattr = _safe_getattr(type(obj), "_hasattr", None)
+        if callable(cls_hasattr):
+            return bool(cls_hasattr(obj, name))
+    except Exception:
+        pass
+    try:
+        getattr(obj, name)
+        return True
+    except Exception:
+        return False
+
+
+def _get_renpy_export(r, name, default=None):
     if r is None:
-        return None
-    for holder in (getattr(r, "store", None), r):
-        if holder is None:
-            continue
-        style_obj = getattr(holder, "style", None)
-        if style_obj is not None:
-            ef = getattr(style_obj, "emoji_font", None)
-            if isinstance(ef, (_TEXT_TYPE, bytes)) and ef:
-                return _safe_text(ef)
-    return None
+        return default
+    exp_mod = _safe_getattr(r, "exports", None) or sys.modules.get("renpy.exports")
+    if exp_mod is not None:
+        val = _safe_getattr(exp_mod, name, None)
+        if val is not None:
+            return val
+    val = _safe_getattr(r, name, None)
+    if val is not None:
+        return val
+    return default
+
+
+def _get_renpy_version_str(r):
+    if r is None:
+        return "Unavailable"
+    v = _get_renpy_export(r, "version_string", None)
+    if v is None:
+        v = _get_renpy_export(r, "version", None)
+    if v is None:
+        return "Ren'Py"
+    try:
+        return _safe_text(v() if callable(v) else v)
+    except Exception:
+        return "Ren'Py"
+
+
+def _cp_to_text(cp):
+    if cp <= 0xFFFF:
+        return _UNICH(cp)
+    cp -= 0x10000
+    return _UNICH(0xD800 + (cp >> 10)) + _UNICH(0xDC00 + (cp & 0x3FF))
+
+
+def _get_style_emoji_fonts(r):
+    fonts = []
+    if r is None:
+        return fonts
+    try:
+        style_mod = _safe_getattr(r, "style", None) or sys.modules.get("renpy.style")
+        styles_dict = _safe_getattr(style_mod, "styles", None) if style_mod is not None else None
+        if isinstance(styles_dict, dict):
+            ordered_styles = []
+            if "default" in styles_dict:
+                ordered_styles.append(styles_dict["default"])
+            for s_name, s_obj in list(styles_dict.items()):
+                if s_name != "default":
+                    ordered_styles.append(s_obj)
+            for s_obj in ordered_styles:
+                props = _safe_getattr(s_obj, "properties", None)
+                if not isinstance(props, (list, tuple)):
+                    continue
+                for p in props:
+                    if not isinstance(p, dict):
+                        continue
+                    for k, v in p.items():
+                        if isinstance(k, (_TEXT_TYPE, bytes)) and _safe_text(k).endswith("emoji_font"):
+                            if isinstance(v, (_TEXT_TYPE, bytes)) and v:
+                                vt = _safe_text(v)
+                                if vt not in fonts:
+                                    fonts.append(vt)
+    except Exception:
+        pass
+    if not fonts:
+        for holder in (_safe_getattr(r, "store", None), r):
+            if holder is None:
+                continue
+            style_obj = _safe_getattr(holder, "style", None)
+            if style_obj is None or type(style_obj).__name__ == "StyleManager":
+                continue
+            try:
+                st_dict = _safe_getattr(style_obj, "__dict__", None)
+                if isinstance(st_dict, dict) and "emoji_font" in st_dict:
+                    ef = st_dict["emoji_font"]
+                    if isinstance(ef, (_TEXT_TYPE, bytes)) and ef:
+                        ef_t = _safe_text(ef)
+                        if ef_t not in fonts:
+                            fonts.append(ef_t)
+            except Exception:
+                pass
+    return fonts
+
+
+def _get_style_emoji_font(r):
+    fonts = _get_style_emoji_fonts(r)
+    return fonts[0] if fonts else None
 
 
 def _is_emoji_font_name(fn, r=None):
@@ -1856,8 +1963,7 @@ def _is_emoji_font_name(fn, r=None):
     for pat in _EMOJI_FONT_PATTERNS:
         if pat in low:
             return True
-    style_ef = _get_style_emoji_font(r)
-    if style_ef:
+    for style_ef in _get_style_emoji_fonts(r):
         ef_norm = style_ef.replace("\\", "/").lower()
         if low == ef_norm or os.path.basename(low) == os.path.basename(ef_norm):
             return True
@@ -1945,19 +2051,25 @@ def _open_font_unhooked(font_name, r):
             return open(font_name, "rb")
         except Exception:
             pass
-    cfg = getattr(r, "config", None) if r is not None else None
-    searchpath = getattr(cfg, "searchpath", None) if cfg is not None else None
+    cfg = _safe_getattr(r, "config", None) if r is not None else None
+    searchpath = _safe_getattr(cfg, "searchpath", None) if cfg is not None else None
+    basedir = _safe_getattr(cfg, "basedir", None) if cfg is not None else None
+    basedir_txt = _safe_text(basedir) if isinstance(basedir, (_TEXT_TYPE, bytes)) and basedir else ""
     if isinstance(searchpath, (list, tuple)):
         for base in searchpath:
             if not isinstance(base, (_TEXT_TYPE, bytes)):
                 continue
             b_txt = _safe_text(base)
-            for cand in (os.path.join(b_txt, font_name), os.path.join(b_txt, "fonts", font_name)):
-                if os.path.isfile(cand):
-                    try:
-                        return open(cand, "rb")
-                    except Exception:
-                        pass
+            bases = [b_txt]
+            if basedir_txt and b_txt and not os.path.isabs(b_txt):
+                bases.insert(0, os.path.join(basedir_txt, b_txt))
+            for b_eff in bases:
+                for cand in (os.path.join(b_eff, font_name), os.path.join(b_eff, "fonts", font_name)):
+                    if os.path.isfile(cand):
+                        try:
+                            return open(cand, "rb")
+                        except Exception:
+                            pass
     win_cand = os.path.join("C:/Windows/Fonts", font_name)
     if os.path.isfile(win_cand):
         try:
@@ -1995,6 +2107,8 @@ def _get_orig_font_cmap(fn, seg, r):
                 fh.close()
             except Exception:
                 pass
+    if cmap is None and _is_renpy_predicting(r):
+        return None
     order = _TRANS["orig_cmap_order"]
     if len(cache) >= _ORIG_CMAP_CACHE_MAX and order:
         evict_key = order.pop(0)
@@ -2031,24 +2145,36 @@ def _lookup_registered_image_font(fn, seg, r):
     return False, None
 
 
+_IMAGE_FONT_ZERO_WIDTH_CPS = set([0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF])
+
+
 def _image_font_supports_char(img_font_obj, cl_str, base_cp):
+    if base_cp in _IMAGE_FONT_ZERO_WIDTH_CPS:
+        return True
     if img_font_obj is None:
         return None
+    saw_non_empty = False
     for attr in ("width", "offsets", "advance", "chars", "glyphs", "widths", "characters"):
-        table = getattr(img_font_obj, attr, None)
+        table = _safe_getattr(img_font_obj, attr, None)
         if isinstance(table, (dict, set, frozenset)):
+            if not table:
+                continue
+            saw_non_empty = True
             if cl_str in table or base_cp in table:
                 return True
             if base_cp <= 0xFFFF and _UNICH(base_cp) in table:
                 return True
             return False
         if attr in ("chars", "characters") and isinstance(table, (_TEXT_TYPE, list, tuple)):
+            if not table:
+                continue
+            saw_non_empty = True
             if cl_str in table or base_cp in table:
                 return True
             if base_cp <= 0xFFFF and _UNICH(base_cp) in table:
                 return True
             return False
-    return None
+    return None if not saw_non_empty else False
 
 
 def _is_font_group_obj(obj):
@@ -2077,6 +2203,8 @@ def _resolve_effective_font(orig_font, r):
                 cur = nxt_txt
             else:
                 break
+        if not _is_font_group_obj(tf):
+            tf = cur
     if r is not None:
         game = getattr(r, "game", None)
         prefs = getattr(game, "preferences", None) if game is not None else None
@@ -2254,15 +2382,16 @@ def _plan_font_group_subsegments(seg, s, fg, orig_subsegment, cjk_tok, cjk_cmap,
                 prev_target = runs[-1][0]
                 target = prev_target
             else:
-                eff_cl = _UNICH(mapped_cp) if (mapped_cp != base_cp and mapped_cp <= 0xFFFF) else cl_str
+                eff_cl = _cp_to_text(mapped_cp) if mapped_cp != base_cp else cl_str
                 eff_render = [mapped_cp] if mapped_cp != base_cp else render_cps
                 target = _choose_run_target(
                     prof, eff_cl, mapped_cp, eff_render, cjk_cmap, bool(sub_has_cjk.get(subfn))
                 )
+        emit_str = _cp_to_text(mapped_cp) if (target == "cjk" and mapped_cp != base_cp) else cl_str
         if runs and runs[-1][0] == target:
-            runs[-1] = (target, runs[-1][1] + cl_str)
+            runs[-1] = (target, runs[-1][1] + emit_str)
         else:
-            runs.append((target, cl_str))
+            runs.append((target, emit_str))
     if len(runs) == 1 and runs[0][0] == "orig":
         return orig_subsegment(seg, s)
     return _emit_subsegment_runs(seg, orig_subsegment, cjk_tok, runs)
@@ -2347,7 +2476,12 @@ def _install_text_segment_hook(r):
         return False
     orig_subsegment = ts_cls.subsegment
     def hooked_subsegment(self, s):
-        return _smart_subsegment(self, s, orig_subsegment, r)
+        try:
+            items = list(_smart_subsegment(self, s, orig_subsegment, r))
+        except Exception:
+            items = orig_subsegment(self, s)
+        for item in items:
+            yield item
     ts_cls.subsegment = hooked_subsegment
     _TRANS["subsegment_hooked"] = True
     _uninstall_legacy_font_get_hooks(r)
@@ -2513,7 +2647,7 @@ def _run_main_thread_only(fn, *args, **kwargs):
         fn(*args, **kwargs)
         return True
     renpy = _get_renpy()
-    invoker = getattr(renpy, "invoke_in_main_thread", None) if renpy is not None else None
+    invoker = _get_renpy_export(renpy, "invoke_in_main_thread", None) if renpy is not None else None
     iface = _get_renpy_interface(renpy)
     if callable(invoker) and iface is not None:
         invoker(fn, *args, **kwargs)
@@ -2550,7 +2684,7 @@ def _call_on_renpy_main_thread(fn, timeout=3.0):
     r = _get_renpy()
     pump_ok = _install_periodic_pump(r)
     iface = _get_renpy_interface(r)
-    invoker = getattr(r, "invoke_in_main_thread", None) if r is not None else None
+    invoker = _get_renpy_export(r, "invoke_in_main_thread", None) if r is not None else None
     if not (pump_ok or (callable(invoker) and iface is not None)):
         return fn()
 
@@ -2987,7 +3121,7 @@ def _collect_live_tree_state(r):
         seen_ids.add(oid)
         queue.append((obj, depth, owner_screen_id))
 
-    get_screen_fn = getattr(r, "get_screen", None)
+    get_screen_fn = _get_renpy_export(r, "get_screen", None)
     if callable(get_screen_fn):
         for cname in _CONSOLE_SCREEN_NAMES:
             try:
@@ -3394,6 +3528,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
         try:
             if (
                 getattr(t_obj, "_okm_skip_translate", False)
+                or getattr(t_obj, "locked", False)
                 or id(t_obj) in console_excluded_ids
                 or _is_renpy_input_widget(t_obj, r)
                 or _is_console_screen_obj(t_obj)
@@ -3434,6 +3569,16 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                 if desired != orig_t:
                     render_desired = _prepare_text_for_set_text(t_obj, orig_t, desired)
                     if not _text_equals(cur_t, render_desired):
+                        prev_hook = _TRANS["in_hook"]
+                        _TRANS["in_hook"] = True
+                        st_ret = None
+                        try:
+                            if hasattr(t_obj, "set_text"):
+                                st_ret = t_obj.set_text(render_desired)
+                        finally:
+                            _TRANS["in_hook"] = prev_hook
+                        if st_ret is False:
+                            continue
                         try:
                             t_obj._okm_applied_tr = render_desired
                         except Exception:
@@ -3455,8 +3600,6 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                         prev_hook = _TRANS["in_hook"]
                         _TRANS["in_hook"] = True
                         try:
-                            if hasattr(t_obj, "set_text"):
-                                t_obj.set_text(render_desired)
                             if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
                                 t_obj.kill_layout()
                             if hasattr(t_obj, "update") and callable(t_obj.update):
@@ -3477,6 +3620,16 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                 if getattr(t_obj, "_okm_applied_tr", None) is None:
                     continue
                 desired = _prepare_text_for_set_text(t_obj, orig_t, orig_t)
+                prev_hook = _TRANS["in_hook"]
+                _TRANS["in_hook"] = True
+                st_ret = None
+                try:
+                    if hasattr(t_obj, "set_text"):
+                        st_ret = t_obj.set_text(desired)
+                finally:
+                    _TRANS["in_hook"] = prev_hook
+                if st_ret is False:
+                    continue
                 try:
                     t_obj._okm_applied_tr = None
                 except Exception:
@@ -3492,8 +3645,6 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                 prev_hook = _TRANS["in_hook"]
                 _TRANS["in_hook"] = True
                 try:
-                    if hasattr(t_obj, "set_text"):
-                        t_obj.set_text(desired)
                     if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
                         t_obj.kill_layout()
                     if hasattr(t_obj, "update") and callable(t_obj.update):
@@ -3578,7 +3729,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
             _TRANS["deferred_restart_for_input"] = True
         else:
             _TRANS["deferred_restart_for_input"] = False
-            restart_fn = getattr(r, "restart_interaction", None)
+            restart_fn = _get_renpy_export(r, "restart_interaction", None)
             if callable(restart_fn):
                 try:
                     restart_fn()
@@ -3588,18 +3739,53 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
 
 def _apply_title_on_main_thread(r, desired):
     applied = False
+    cfg = _safe_getattr(r, "config", None) if r is not None else None
+    orig = _TRANS.get("orig_window_title")
+    raw_wt = _safe_getattr(cfg, "window_title", None) if cfg is not None else None
+    should_persist_wt = (cfg is not None) and (desired != orig or raw_wt is not None)
+    if should_persist_wt:
+        try:
+            cfg.window_title = desired
+        except Exception:
+            pass
     try:
         iface = _get_renpy_interface(r)
-        if iface is not None and hasattr(iface, "set_title"):
+        if iface is not None and callable(_safe_getattr(iface, "set_window_caption", None)):
+            if cfg is not None and not should_persist_wt:
+                try:
+                    cfg.window_title = desired
+                    iface.set_window_caption(force=True)
+                finally:
+                    try:
+                        cfg.window_title = raw_wt
+                    except Exception:
+                        pass
+            else:
+                iface.set_window_caption(force=True)
+            applied = True
+        elif iface is not None and callable(_safe_getattr(iface, "set_title", None)):
             iface.set_title(desired)
             applied = True
     except Exception:
         pass
     if not applied:
         try:
+            pg_mod = _safe_getattr(r, "pygame", None) or sys.modules.get("renpy.pygame")
+            pg_disp = _safe_getattr(pg_mod, "display", None) if pg_mod is not None else None
+            set_cap = _safe_getattr(pg_disp, "set_caption", None) if pg_disp is not None else None
+            if callable(set_cap):
+                set_cap(_safe_text(desired).encode("utf-8"))
+                applied = True
+        except Exception:
+            pass
+    if not applied:
+        try:
             import pygame_sdl2
             if hasattr(pygame_sdl2, "display") and hasattr(pygame_sdl2.display, "set_caption"):
-                pygame_sdl2.display.set_caption(desired)
+                try:
+                    pygame_sdl2.display.set_caption(desired)
+                except TypeError:
+                    pygame_sdl2.display.set_caption(_safe_text(desired).encode("utf-8"))
                 applied = True
         except Exception:
             pass
@@ -3737,12 +3923,11 @@ def _install_translation_hooks():
         return
     _ensure_cjk_font(r)
     _install_periodic_pump(r)
-    tr_mod = getattr(r, "translation", None) or sys.modules.get("renpy.translation")
-    if tr_mod is not None and hasattr(tr_mod, "translate_string"):
-        orig_ts = tr_mod.translate_string
-        _TRANS["orig_translate_string"] = orig_ts
+    exp_mod = _safe_getattr(r, "exports", None) or sys.modules.get("renpy.exports")
+    tr_mod = _safe_getattr(r, "translation", None) or sys.modules.get("renpy.translation")
+    def _make_hooked_translate_string(orig_fn):
         def hooked_translate_string(s, *args, **kwargs):
-            res = orig_ts(s, *args, **kwargs)
+            res = orig_fn(s, *args, **kwargs)
             explicit_none_lang = (
                 ("language" in kwargs and kwargs.get("language") is None)
                 or (len(args) >= 1 and args[0] is None)
@@ -3761,8 +3946,26 @@ def _install_translation_hooks():
                 finally:
                     _TRANS["in_hook"] = False
             return res
-        tr_mod.translate_string = hooked_translate_string
-    exp_mod = getattr(r, "exports", None) or sys.modules.get("renpy.exports")
+        try:
+            hooked_translate_string._okm_ts_hooked = True
+        except Exception:
+            pass
+        return hooked_translate_string
+    ts_wrappers = {}
+    for ts_host in (tr_mod, exp_mod):
+        if ts_host is None or not _safe_hasattr(ts_host, "translate_string"):
+            continue
+        cur_ts = _safe_getattr(ts_host, "translate_string", None)
+        if cur_ts is None or getattr(cur_ts, "_okm_ts_hooked", False):
+            continue
+        if _TRANS["orig_translate_string"] is None:
+            _TRANS["orig_translate_string"] = cur_ts
+        ts_key = id(cur_ts)
+        wrapped_ts = ts_wrappers.get(ts_key)
+        if wrapped_ts is None:
+            wrapped_ts = _make_hooked_translate_string(cur_ts)
+            ts_wrappers[ts_key] = wrapped_ts
+        ts_host.translate_string = wrapped_ts
     # Hook renpy.input / renpy.exports.input to persist player-entered custom names on commit.
     input_targets = []
     if exp_mod is not None and hasattr(exp_mod, "input"):
@@ -3792,9 +3995,8 @@ def _install_translation_hooks():
                         h2.input = wrapped_inp
                 except Exception:
                     pass
-    char_mod = getattr(r, "character", None) or sys.modules.get("renpy.character")
-    if char_mod is not None and hasattr(char_mod, "display_say"):
-        orig_display_say = char_mod.display_say
+    char_mod = _safe_getattr(r, "character", None) or sys.modules.get("renpy.character")
+    def _make_hooked_display_say(orig_fn):
         def hooked_display_say(who, what, *args, **kwargs):
             prev_who = _TRANS["active_say_who"]
             prev_what = _TRANS["active_say_what"]
@@ -3823,14 +4025,29 @@ def _install_translation_hooks():
             _TRANS["active_say_who"] = resolved_who
             _TRANS["active_say_what"] = _safe_text(what).strip() if isinstance(what, (_TEXT_TYPE, bytes)) else None
             try:
-                return orig_display_say(who, what, *args, **kwargs)
+                return orig_fn(who, what, *args, **kwargs)
             finally:
                 _TRANS["active_say_who"] = prev_who
                 _TRANS["active_say_what"] = prev_what
-        char_mod.display_say = hooked_display_say
-    adv_cls = getattr(char_mod, "ADVCharacter", None) if char_mod is not None else None
-    if adv_cls is not None and hasattr(adv_cls, "do_display"):
-        orig_disp = adv_cls.do_display
+        try:
+            hooked_display_say._okm_ds_hooked = True
+        except Exception:
+            pass
+        return hooked_display_say
+    ds_wrappers = {}
+    for ds_host in (char_mod, exp_mod):
+        if ds_host is None or not _safe_hasattr(ds_host, "display_say"):
+            continue
+        cur_ds = _safe_getattr(ds_host, "display_say", None)
+        if cur_ds is None or getattr(cur_ds, "_okm_ds_hooked", False):
+            continue
+        ds_key = id(cur_ds)
+        wrapped_ds = ds_wrappers.get(ds_key)
+        if wrapped_ds is None:
+            wrapped_ds = _make_hooked_display_say(cur_ds)
+            ds_wrappers[ds_key] = wrapped_ds
+        ds_host.display_say = wrapped_ds
+    def _make_hooked_do_display(orig_fn, flag_attr=None):
         def hooked_do_display(self, who, what, *args, **kwargs):
             prev_who = _TRANS["active_say_who"]
             prev_what = _TRANS["active_say_what"]
@@ -3859,12 +4076,28 @@ def _install_translation_hooks():
             _TRANS["active_say_what"] = _safe_text(what).strip() if isinstance(what, (_TEXT_TYPE, bytes)) else None
             _TRANS["in_do_display"] += 1
             try:
-                return orig_disp(self, who, what, *args, **kwargs)
+                return orig_fn(self, who, what, *args, **kwargs)
             finally:
                 _TRANS["in_do_display"] -= 1
                 _TRANS["active_say_who"] = prev_who
                 _TRANS["active_say_what"] = prev_what
-        adv_cls.do_display = hooked_do_display
+        if flag_attr:
+            try:
+                setattr(hooked_do_display, flag_attr, True)
+            except Exception:
+                pass
+        return hooked_do_display
+    adv_cls = _safe_getattr(char_mod, "ADVCharacter", None) if char_mod is not None else None
+    if adv_cls is not None and _safe_hasattr(adv_cls, "do_display"):
+        orig_disp = adv_cls.do_display
+        if not getattr(orig_disp, "_okm_adv_hooked", False):
+            adv_cls.do_display = _make_hooked_do_display(orig_disp, "_okm_adv_hooked")
+    store_mod = _safe_getattr(r, "store", None)
+    nvl_cls = _safe_getattr(store_mod, "NVLCharacter", None) if store_mod is not None else None
+    if nvl_cls is not None and _safe_hasattr(nvl_cls, "do_display"):
+        orig_nvl_disp = nvl_cls.do_display
+        if not getattr(orig_nvl_disp, "_okm_nvl_hooked", False) and not getattr(orig_nvl_disp, "_okm_adv_hooked", False):
+            nvl_cls.do_display = _make_hooked_do_display(orig_nvl_disp, "_okm_nvl_hooked")
     text_pkg = getattr(r, "text", None)
     text_mod = (getattr(text_pkg, "text", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.text")
     text_cls = getattr(text_mod, "Text", None) if text_mod is not None else None
@@ -3893,28 +4126,40 @@ def _install_translation_hooks():
                     return orig_t_init(self, text, *args, **kwargs)
                 raw_text = text
                 has_interp = False
-                is_what_widget = (kwargs.get("id") == "what" or getattr(self, "id", None) == "what")
-                try:
-                    self._okm_is_what = is_what_widget
-                except Exception:
-                    pass
                 style_kw = kwargs.get("style")
                 style_obj_name = getattr(getattr(self, "style", None), "name", "") or ""
                 is_say_label = _is_say_label_style(style_kw) or _is_say_label_style(style_obj_name)
-                raw_stripped = _safe_text(raw_text).strip() if isinstance(raw_text, (_TEXT_TYPE, bytes)) else ""
+                if isinstance(raw_text, (_TEXT_TYPE, bytes)):
+                    raw_stripped = _safe_text(raw_text).strip()
+                elif isinstance(raw_text, (list, tuple)) and len(raw_text) == 1 and isinstance(raw_text[0], (_TEXT_TYPE, bytes)):
+                    raw_stripped = _safe_text(raw_text[0]).strip()
+                else:
+                    raw_stripped = ""
                 active_who_match = bool(
                     _TRANS["in_do_display"] > 0
                     and _TRANS["active_say_who"] is not None
                     and raw_stripped
                     and raw_stripped == _TRANS["active_say_who"]
                 )
-                is_who_widget = (kwargs.get("id") == "who" or is_say_label or active_who_match)
+                is_who_widget = (kwargs.get("id") == "who" or getattr(self, "id", None) == "who" or is_say_label or active_who_match)
                 try:
                     self._okm_is_who = is_who_widget
                 except Exception:
                     pass
+                active_what_match = bool(
+                    not is_who_widget
+                    and _TRANS["active_say_what"] is not None
+                    and raw_stripped
+                    and raw_stripped == _TRANS["active_say_what"]
+                )
+                is_what_widget = (kwargs.get("id") == "what" or getattr(self, "id", None) == "what" or active_what_match)
+                try:
+                    self._okm_is_what = is_what_widget
+                except Exception:
+                    pass
                 if not _TRANS["in_hook"]:
-                    if _TRANS["enabled"] and not is_what_widget and kwargs.get("substitute", True) is not False:
+                    sub_arg = kwargs["substitute"] if "substitute" in kwargs else (args[2] if len(args) >= 3 else None)
+                    if _TRANS["enabled"] and not is_what_widget and sub_arg is not False:
                         raw_text = _resolve_renpy_active_lang(raw_text)
                         text = raw_text
                     has_interp = _has_renpy_interp(raw_text)
@@ -3939,15 +4184,12 @@ def _install_translation_hooks():
                     cjk_tok = _ensure_cjk_font(r)
                     if cjk_tok and not _TRANS["subsegment_hooked"] and not _is_icon_font_name(kwargs.get("font")) and not _is_emoji_font_name(kwargs.get("font"), r):
                         kwargs["font"] = cjk_tok
-                if is_what_widget:
-                    prev_hook = _TRANS["in_hook"]
-                    _TRANS["in_hook"] = True
-                    try:
-                        res = orig_t_init(self, text, *args, **kwargs)
-                    finally:
-                        _TRANS["in_hook"] = prev_hook
-                else:
+                prev_hook = _TRANS["in_hook"]
+                _TRANS["in_hook"] = True
+                try:
                     res = orig_t_init(self, text, *args, **kwargs)
+                finally:
+                    _TRANS["in_hook"] = prev_hook
                 if not has_interp:
                     _track_live_text(self)
                 return res
@@ -3970,10 +4212,22 @@ def _install_translation_hooks():
                     return orig_set_text(self, text, *args, **kwargs)
                 raw_text = text
                 has_interp = False
+                if isinstance(raw_text, (_TEXT_TYPE, bytes)):
+                    raw_stripped_st = _safe_text(raw_text).strip()
+                elif isinstance(raw_text, (list, tuple)) and len(raw_text) == 1 and isinstance(raw_text[0], (_TEXT_TYPE, bytes)):
+                    raw_stripped_st = _safe_text(raw_text[0]).strip()
+                else:
+                    raw_stripped_st = ""
                 is_what_widget = bool(
                     getattr(self, "_okm_is_what", False)
                     or getattr(self, "id", None) == "what"
                     or kwargs.get("id") == "what"
+                    or (
+                        not getattr(self, "_okm_is_who", False)
+                        and _TRANS["active_say_what"] is not None
+                        and raw_stripped_st
+                        and raw_stripped_st == _TRANS["active_say_what"]
+                    )
                 )
                 if is_what_widget and not getattr(self, "_okm_is_what", False):
                     try:
@@ -3986,7 +4240,13 @@ def _install_translation_hooks():
                             delattr(self, "_okm_orig_end")
                         except Exception:
                             pass
-                    if _TRANS["enabled"] and not is_what_widget and kwargs.get("substitute", True) is not False:
+                    if "substitute" in kwargs:
+                        sub_arg = kwargs["substitute"]
+                    elif len(args) >= 2:
+                        sub_arg = args[1]
+                    else:
+                        sub_arg = False
+                    if _TRANS["enabled"] and not is_what_widget and sub_arg is not False:
                         raw_text = _resolve_renpy_active_lang(raw_text)
                         text = raw_text
                     has_interp = _has_renpy_interp(raw_text)
@@ -4157,16 +4417,17 @@ def _children_items(obj, include_private=False):
         return items
     if isinstance(obj, (list, tuple)) or type(obj).__name__ == "RevertableList":
         return [(_TEXT_TYPE(i), obj[i]) for i in range(len(obj))]
-    if hasattr(obj, "__dict__"):
-        d = obj.__dict__
-        items = []
-        for k in d.keys():
-            ks = _safe_text(k)
-            if not include_private and ks.startswith("_"):
-                continue
-            items.append((ks, d[k]))
-        items.sort(key=lambda pair: pair[0].lower())
-        return items
+    if _safe_hasattr(obj, "__dict__"):
+        d = _safe_getattr(obj, "__dict__", None)
+        if isinstance(d, dict):
+            items = []
+            for k in d.keys():
+                ks = _safe_text(k)
+                if not include_private and ks.startswith("_"):
+                    continue
+                items.append((ks, d[k]))
+            items.sort(key=lambda pair: pair[0].lower())
+            return items
     return []
 
 
@@ -4175,7 +4436,7 @@ def _is_expandable(val):
         return False
     if isinstance(val, (dict, list, tuple)) or type(val).__name__ in ("RevertableDict", "RevertableList", "RevertableObject"):
         return True
-    return hasattr(val, "__dict__")
+    return _safe_hasattr(val, "__dict__")
 
 
 def _preview_value(val):
@@ -4196,7 +4457,7 @@ def _preview_value(val):
         return "[Array(%d)]" % len(val)
     if isinstance(val, dict) or type(val).__name__ == "RevertableDict":
         return "{Dict(%d)}" % len(val)
-    if hasattr(val, "__dict__"):
+    if _safe_hasattr(val, "__dict__"):
         return "{%s}" % _safe_text(type(val).__name__)
     try:
         return json.dumps(val, ensure_ascii=False)
@@ -4249,8 +4510,12 @@ def _resolve_scope_path(scope, path):
                 cur = cur[int(p)]
             except Exception:
                 return None
-        elif hasattr(cur, p):
-            cur = getattr(cur, p)
+        elif _safe_hasattr(cur, p):
+            sentinel = object()
+            nxt = _safe_getattr(cur, p, sentinel)
+            if nxt is sentinel:
+                return None
+            cur = nxt
         else:
             return None
     return cur
@@ -4275,7 +4540,7 @@ def _get_child(parent, leaf):
             return parent[int(leaf)]
         except Exception:
             return None
-    return getattr(parent, leaf, None)
+    return _safe_getattr(parent, leaf, None)
 
 
 def _set_child(parent, leaf, value):
@@ -4289,7 +4554,7 @@ def _set_child(parent, leaf, value):
 
 def _run_main_thread(fn, *args, **kwargs):
     renpy = _get_renpy()
-    invoker = getattr(renpy, "invoke_in_main_thread", None) if renpy is not None else None
+    invoker = _get_renpy_export(renpy, "invoke_in_main_thread", None) if renpy is not None else None
     if callable(invoker):
         return invoker(fn, *args, **kwargs)
     if _is_main_thread():
@@ -4297,20 +4562,22 @@ def _run_main_thread(fn, *args, **kwargs):
     return None
 
 
+def _schedule_main_thread_action(renpy, fn, *args, **kwargs):
+    invoker = _get_renpy_export(renpy, "invoke_in_main_thread", None) if renpy is not None else None
+    if callable(invoker):
+        return invoker(fn, *args, **kwargs)
+    raise RuntimeError("invoke_in_main_thread unavailable")
+
+
 def __okm_renpy_ready_info():
     renpy = _get_renpy()
     version_str = "Ren'Py"
     title_str = "Ren'Py Game"
     if renpy is not None:
-        v = getattr(renpy, "version_string", None) or getattr(renpy, "version", None)
-        if v is not None:
-            try:
-                version_str = _safe_text(v() if callable(v) else v)
-            except Exception:
-                pass
-        cfg = getattr(renpy, "config", None)
+        version_str = _get_renpy_version_str(renpy)
+        cfg = _safe_getattr(renpy, "config", None)
         if cfg is not None:
-            name = getattr(cfg, "name", None) or getattr(cfg, "window_title", None)
+            name = _safe_getattr(cfg, "name", None) or _safe_getattr(cfg, "window_title", None)
             if name:
                 title_str = _safe_text(name)
     payload = {
@@ -4349,8 +4616,8 @@ def _status():
         if pref is not None:
             auto_forward = bool(getattr(pref, "afm_enable", False))
     return {
-        "version": _safe_text(getattr(renpy, "version_string", "Ren'Py")) if renpy is not None else "Unavailable",
-        "title": _safe_text(getattr(cfg, "name", "Ren'Py Game")) if cfg is not None else "Ren'Py Game",
+        "version": _get_renpy_version_str(renpy),
+        "title": _safe_text(_safe_getattr(cfg, "name", "Ren'Py Game")) if cfg is not None else "Ren'Py Game",
         "currentLabel": _safe_text(cur_node or ""),
         "developer": bool(getattr(cfg, "developer", False)) if cfg is not None else False,
         "console": bool(getattr(cfg, "console", False)) if cfg is not None else False,
@@ -4454,8 +4721,23 @@ def _store_delete(params):
     if isinstance(parent, dict) or type(parent).__name__ == "RevertableDict":
         if leaf in parent:
             del parent[leaf]
-    elif hasattr(parent, leaf):
+    elif scope == "persistent" or type(parent).__name__ == "Persistent":
+        p_dict = _safe_getattr(parent, "__dict__", None)
+        cls_hasattr = _safe_getattr(type(parent), "_hasattr", None)
+        exists = (leaf in p_dict) if isinstance(p_dict, dict) else (bool(cls_hasattr(parent, leaf)) if callable(cls_hasattr) else _safe_hasattr(parent, leaf))
+        if exists:
+            delattr(parent, leaf)
+    elif _safe_hasattr(parent, leaf):
         delattr(parent, leaf)
+    if scope == "persistent":
+        renpy = _get_renpy()
+        pers = _safe_getattr(renpy, "persistent", None) if renpy is not None else None
+        save_fn = _safe_getattr(pers, "save", None) if pers is not None else None
+        if callable(save_fn):
+            try:
+                save_fn()
+            except Exception:
+                pass
     return {"ok": True, "scope": scope, "key": full_key}
 
 
@@ -4491,42 +4773,69 @@ def _adv_control(params):
         label = params.get("label", "")
         if not label:
             raise ValueError("missing label")
-        _run_main_thread(renpy.jump, label)
+        jump_fn = _get_renpy_export(renpy, "jump", None)
+        if not callable(jump_fn):
+            raise RuntimeError("renpy.jump unavailable")
+        _schedule_main_thread_action(renpy, jump_fn, label)
         return {"ok": True, "action": action, "label": label}
     if action == "call":
         label = params.get("label", "")
         if not label:
             raise ValueError("missing label")
-        _run_main_thread(renpy.call, label)
+        call_fn = _get_renpy_export(renpy, "call", None)
+        if not callable(call_fn):
+            raise RuntimeError("renpy.call unavailable")
+        _schedule_main_thread_action(renpy, call_fn, label)
         return {"ok": True, "action": action, "label": label}
     if action == "rollback":
-        _run_main_thread(renpy.rollback, force=True)
+        rb_fn = _get_renpy_export(renpy, "rollback", None)
+        if not callable(rb_fn):
+            raise RuntimeError("renpy.rollback unavailable")
+        _schedule_main_thread_action(renpy, rb_fn, force=True)
         return {"ok": True, "action": action}
     if action == "toggleDeveloper":
         if cfg is not None:
-            cfg.developer = params.get("value", not bool(getattr(cfg, "developer", False)))
-        return {"ok": True, "developer": bool(getattr(cfg, "developer", False))}
+            cfg.developer = params.get("value", not bool(_safe_getattr(cfg, "developer", False)))
+        return {"ok": True, "developer": bool(_safe_getattr(cfg, "developer", False))}
     if action == "toggleConsole":
         if cfg is not None:
-            cfg.console = params.get("value", not bool(getattr(cfg, "console", False)))
-        return {"ok": True, "console": bool(getattr(cfg, "console", False))}
+            cfg.console = params.get("value", not bool(_safe_getattr(cfg, "console", False)))
+        return {"ok": True, "console": bool(_safe_getattr(cfg, "console", False))}
     if action == "toggleSkip":
         if cfg is not None:
-            cfg.skipping = params.get("value", not bool(getattr(cfg, "skipping", False)))
-        return {"ok": True, "skipping": bool(getattr(cfg, "skipping", False))}
+            if "value" in params:
+                raw_skip = params["value"]
+                if raw_skip in ("slow", "fast"):
+                    cfg.skipping = raw_skip
+                elif raw_skip:
+                    cfg.skipping = "slow"
+                else:
+                    cfg.skipping = None
+            else:
+                cfg.skipping = None if _safe_getattr(cfg, "skipping", None) else "slow"
+        return {"ok": True, "skipping": bool(_safe_getattr(cfg, "skipping", None))}
     if action == "toggleAuto":
-        pref = getattr(game, "preferences", None) if game is not None else None
+        pref = _safe_getattr(game, "preferences", None) if game is not None else None
         if pref is not None:
-            pref.afm_enable = params.get("value", not bool(getattr(pref, "afm_enable", False)))
-        return {"ok": True, "autoForward": bool(getattr(pref, "afm_enable", False)) if pref is not None else False}
+            pref.afm_enable = params.get("value", not bool(_safe_getattr(pref, "afm_enable", False)))
+        return {"ok": True, "autoForward": bool(_safe_getattr(pref, "afm_enable", False)) if pref is not None else False}
     if action == "quicksave":
-        _run_main_thread(renpy.save, "quick-1", "OKM QuickSave")
+        save_fn = _get_renpy_export(renpy, "save", None)
+        if not callable(save_fn):
+            raise RuntimeError("renpy.save unavailable")
+        _run_main_thread(save_fn, "quick-1", "OKM QuickSave")
         return {"ok": True, "action": action}
     if action == "quickload":
-        _run_main_thread(renpy.load, "quick-1")
+        load_fn = _get_renpy_export(renpy, "load", None)
+        if not callable(load_fn):
+            raise RuntimeError("renpy.load unavailable")
+        _schedule_main_thread_action(renpy, load_fn, "quick-1")
         return {"ok": True, "action": action}
     if action == "restartInteraction":
-        _run_main_thread(renpy.restart_interaction)
+        ri_fn = _get_renpy_export(renpy, "restart_interaction", None)
+        if not callable(ri_fn):
+            raise RuntimeError("renpy.restart_interaction unavailable")
+        _run_main_thread(ri_fn)
         return {"ok": True, "action": action}
     raise ValueError("Unsupported adv.control action: %s" % action)
 
@@ -4561,7 +4870,7 @@ def _resolve_path(path):
         if isinstance(cur, dict):
             cur = cur.get(p)
         else:
-            cur = getattr(cur, p, None)
+            cur = _safe_getattr(cur, p, None)
     return cur
 
 
@@ -4571,7 +4880,7 @@ def _data_inspect(params):
     if obj is None:
         return {"path": path, "type": "null", "entries": []}
     items = _children_items(obj, include_private=False)[:200]
-    if not items and not isinstance(obj, (dict, list, tuple)) and not hasattr(obj, "__dict__"):
+    if not items and not isinstance(obj, (dict, list, tuple)) and not _safe_hasattr(obj, "__dict__"):
         return {"path": path, "type": _infer_type(obj), "value": _preview_value(obj), "entries": []}
     entries = []
     for k, v in items:

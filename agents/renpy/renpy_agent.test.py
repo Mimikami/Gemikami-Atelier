@@ -2565,58 +2565,58 @@ try:
     # KoGa3 Mod icons stay in KoGa3.ttf
     for icon_str in (u"\u27f2", u"\u25ba\u25ba", u"\u25ba", u"\u2798\u25f0", u"\u25f0\u279a", u"\u2798Q", u"Q\u279a", u"\u21f2", u"\u25b8"):
         seg_k = _MockTextSegment(font="KoGa3.ttf")
-        res_k = seg_k.subsegment(icon_str)
+        res_k = list(seg_k.subsegment(icon_str))
         assert len(res_k) == 1 and res_k[0][0].font == "KoGa3.ttf" and res_k[0][1] == icon_str, (icon_str, res_k)
 
     # PUA glyph in KoGa3 stays in KoGa3 even though _synth_cjk_sfnt raw cmap had E000..E002
     seg_pua = _MockTextSegment(font="KoGa3.ttf")
-    res_pua = seg_pua.subsegment(u"\ue000 \u64a4\u9500")
+    res_pua = list(seg_pua.subsegment(u"\ue000 \u64a4\u9500"))
     assert [(ts.font, tx) for ts, tx in res_pua] == [("KoGa3.ttf", u"\ue000 "), (cjk_tok, u"\u64a4\u9500")], res_pua
 
     # Mixed non-SC CJK segment gets uniform cjk_tok typography
     seg_mix = _MockTextSegment(font="Lato.ttf")
-    res_mix = seg_mix.subsegment(u"Maddy\uff0c\u6211\u4e0d\u80fd\u5c31\u505a\u7231\u3002")
+    res_mix = list(seg_mix.subsegment(u"Maddy\uff0c\u6211\u4e0d\u80fd\u5c31\u505a\u7231\u3002"))
     assert len(res_mix) == 1 and res_mix[0][0].font == cjk_tok
     assert seg_mix.font == "Lato.ttf"  # self.font never mutated!
 
     # B2: rescue standalone missing non-CJK punctuation via orig_cmap
     seg_b2 = _MockTextSegment(font="Lato.ttf")
-    res_b2 = seg_b2.subsegment(u"Wait\u2026")
+    res_b2 = list(seg_b2.subsegment(u"Wait\u2026"))
     assert [(ts.font, tx) for ts, tx in res_b2] == [("Lato.ttf", "Wait"), (cjk_tok, u"\u2026")], res_b2
 
     # B3: preserve native SC game font passing SC probe (direct + font_replacement_map with index@ttc!)
     seg_sc = _MockTextSegment(font="NativeSC.ttf")
-    res_sc = seg_sc.subsegment(u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")
+    res_sc = list(seg_sc.subsegment(u"\u597d\u611f\uff0c\u4e2d\u6587\u3002"))
     assert [(ts.font, tx) for ts, tx in res_sc] == [("NativeSC.ttf", u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")]
     seg_sc_alias = _MockTextSegment(font="AliasedSC.ttf")
-    res_sc_alias = seg_sc_alias.subsegment(u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")
+    res_sc_alias = list(seg_sc_alias.subsegment(u"\u597d\u611f\uff0c\u4e2d\u6587\u3002"))
     assert [(ts.font, tx) for ts, tx in res_sc_alias] == [("AliasedSC.ttf", u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")]
     # JP-only font fails SC probe and falls back for CJK
     seg_jp = _MockTextSegment(font="JPOnly.ttf")
-    res_jp = seg_jp.subsegment(u"\u597d\u611f")
+    res_jp = list(seg_jp.subsegment(u"\u597d\u611f"))
     assert [(ts.font, tx) for ts, tx in res_jp] == [(cjk_tok, u"\u597d\u611f")]
 
     # Safety item 2: closed FontGroup (no default) must NOT raise; open FontGroup routes smartly
     closed_fg = _MockFontGroup([(0x2700, 0x27FF, "KoGa3.ttf")], default=None)
     seg_cfg = _MockTextSegment(font=closed_fg)
-    res_cfg = seg_cfg.subsegment(u"\u27f2 \u64a4\u9500")
+    res_cfg = list(seg_cfg.subsegment(u"\u27f2 \u64a4\u9500"))
     assert res_cfg[0][0].font is closed_fg and res_cfg[0][1] == u"\u27f2"
     assert res_cfg[1][0].font == cjk_tok and res_cfg[1][1] == u" \u64a4\u9500"
     open_fg = _MockFontGroup([(0x2700, 0x27FF, "KoGa3.ttf")], default="Lato.ttf")
     seg_ofg = _MockTextSegment(font=open_fg)
-    res_ofg = seg_ofg.subsegment(u"\u27f2 \u64a4\u9500")
+    res_ofg = list(seg_ofg.subsegment(u"\u27f2 \u64a4\u9500"))
     assert res_ofg[0][0].font is open_fg and res_ofg[0][1] == u"\u27f2 "
     assert res_ofg[1][0].font == cjk_tok and res_ofg[1][1] == u"\u64a4\u9500"
 
     # Safety item 3: registered ImageFont must NOT raise on CJK or unmapped space
     seg_img = _MockTextSegment(font="ScoreBitmap.png", size=24)
-    res_img = seg_img.subsegment(u"12 \u597d\u611f")
+    res_img = list(seg_img.subsegment(u"12 \u597d\u611f"))
     assert res_img[0][0].font == "ScoreBitmap.png" and res_img[0][1] == "12"
     assert res_img[1][0].font == cjk_tok and res_img[1][1] == u" \u597d\u611f"
 
     # Safety item 4: Variable font attrs cleared on cjk_tok clone, self unchanged
     seg_vf = _MockTextSegment(font="Lato.ttf", axis={"wght": 700}, instance="Bold", features={"liga": 1})
-    res_vf = seg_vf.subsegment(u"\u597d\u611f")
+    res_vf = list(seg_vf.subsegment(u"\u597d\u611f"))
     assert len(res_vf) == 1 and res_vf[0][0] is not seg_vf
     assert res_vf[0][0].font == cjk_tok
     assert res_vf[0][0].axis is None and res_vf[0][0].instance is None and res_vf[0][0].features is None
@@ -2624,26 +2624,26 @@ try:
 
     # Safety item 5: Py2.7 surrogate pair + combining mark missing from cjk_cmap kept intact in orig_font
     seg_sur = _MockTextSegment(font="Lato.ttf")
-    res_sur = seg_sur.subsegment(u"\u597d\ud842\udfb7")
+    res_sur = list(seg_sur.subsegment(u"\u597d\ud842\udfb7"))
     assert [(ts.font, tx) for ts, tx in res_sur] == [(cjk_tok, u"\u597d"), ("Lato.ttf", u"\ud842\udfb7")], res_sur
 
     # Safety item 6: icon font ("A 好感") & emoji fonts (TwemojiCOLRv0.ttf, style.emoji_font, real seguiemj.ttf)
     seg_fa = _MockTextSegment(font="FontAwesome.ttf")
-    res_fa = seg_fa.subsegment(u"A \u597d\u611f")
+    res_fa = list(seg_fa.subsegment(u"A \u597d\u611f"))
     assert [(ts.font, tx) for ts, tx in res_fa] == [("FontAwesome.ttf", "A "), (cjk_tok, u"\u597d\u611f")], res_fa
     for ef_name in ("TwemojiCOLRv0.ttf", "CustomEmoji.ttf"):
         seg_em = _MockTextSegment(font=ef_name)
-        res_em = seg_em.subsegment(u"\u3299\u3297 \u6d4b\u8bd5")
+        res_em = list(seg_em.subsegment(u"\u3299\u3297 \u6d4b\u8bd5"))
         assert [(ts.font, tx) for ts, tx in res_em] == [(ef_name, u"\u3299\u3297 "), (cjk_tok, u"\u6d4b\u8bd5")], (ef_name, res_em)
     if _os.path.isfile("C:/Windows/Fonts/seguiemj.ttf"):
         seg_se = _MockTextSegment(font="seguiemj.ttf")
-        res_se = seg_se.subsegment(u"\u3299 \u6d4b\u8bd5")
+        res_se = list(seg_se.subsegment(u"\u3299 \u6d4b\u8bd5"))
         assert res_se[0][0].font == "seguiemj.ttf" and res_se[0][1] == u"\u3299 "
         assert res_se[1][0].font == cjk_tok and res_se[1][1] == u"\u6d4b\u8bd5"
 
     # When translation is disabled, subsegment passes straight through
     call_rpc("translation.configure", {"enabled": False})
-    assert _MockTextSegment(font="Lato.ttf").subsegment(u"\u597d\u611f")[0][0].font == "Lato.ttf"
+    assert list(_MockTextSegment(font="Lato.ttf").subsegment(u"\u597d\u611f"))[0][0].font == "Lato.ttf"
     call_rpc("translation.configure", {"enabled": True})
 
     # Safety item 7: force_restart=True invalidates/redraws ALL combined_texts & live_inputs, calls layout_cache_clear, free_memory, force_redraw, restart_interaction (never kill_cache)
@@ -2737,22 +2737,22 @@ try:
 
     # Open real FontGroup (None -> Lato.ttf): ASCII/icon stay in FontGroup, CJK falls back
     real_open_fg = _RealRenpyFontGroup({0x27F2: "KoGa3.ttf", None: "Lato.ttf"})
-    res_rofg = _MockTextSegment(font=real_open_fg).subsegment(u"\u27f2 A \u64a4\u9500")
+    res_rofg = list(_MockTextSegment(font=real_open_fg).subsegment(u"\u27f2 A \u64a4\u9500"))
     assert res_rofg[0][0].font is real_open_fg and res_rofg[0][1] == u"\u27f2 "
     assert res_rofg[1][0].font == cjk_tok and res_rofg[1][1] == u"A \u64a4\u9500", res_rofg
     # Closed real FontGroup (no None key) must NOT crash
     real_closed_fg = _RealRenpyFontGroup({0x27F2: "KoGa3.ttf"})
-    res_rcfg = _MockTextSegment(font=real_closed_fg).subsegment(u"\u27f2 \u64a4\u9500")
+    res_rcfg = list(_MockTextSegment(font=real_closed_fg).subsegment(u"\u27f2 \u64a4\u9500"))
     assert res_rcfg[0][0].font is real_closed_fg and res_rcfg[0][1] == u"\u27f2"
     assert res_rcfg[1][0].font == cjk_tok and res_rcfg[1][1] == u" \u64a4\u9500", res_rcfg
     # Real FontGroup with char_map remapping and nested FontGroup
     inner_closed_fg = _RealRenpyFontGroup({0x27F2: "KoGa3.ttf"})
     nested_fg = _RealRenpyFontGroup({0x0041: inner_closed_fg, None: "Lato.ttf"}, char_map={0x0041: 0x27F2})
-    res_nfg = _MockTextSegment(font=nested_fg).subsegment(u"A \u64a4\u9500")
+    res_nfg = list(_MockTextSegment(font=nested_fg).subsegment(u"A \u64a4\u9500"))
     assert res_nfg[0][0].font is nested_fg and res_nfg[0][1] == u"A "
     assert res_nfg[1][0].font == cjk_tok and res_nfg[1][1] == u"\u64a4\u9500", res_nfg
     # Pure ASCII on real open FontGroup with None -> Lato.ttf MUST stay in FontGroup (previously broken!)
-    res_rofg_ascii = _MockTextSegment(font=real_open_fg).subsegment(u"\u27f2 OK")
+    res_rofg_ascii = list(_MockTextSegment(font=real_open_fg).subsegment(u"\u27f2 OK"))
     assert len(res_rofg_ascii) == 1 and res_rofg_ascii[0][0].font is real_open_fg, res_rofg_ascii
 
     # Accessibility preferences.font_transform returning a closed FontGroup from a plain string font
@@ -2762,7 +2762,7 @@ try:
         renpy_mod.game.preferences = types.SimpleNamespace(font_transform="mock_closed")
         config_mod.font_transforms = {"mock_closed": lambda _f: real_closed_fg}
         seg_ft = _MockTextSegment(font="Lato.ttf")
-        res_ft = seg_ft.subsegment(u"\u27f2 \u64a4\u9500")
+        res_ft = list(seg_ft.subsegment(u"\u27f2 \u64a4\u9500"))
         assert res_ft[0][0].font == "Lato.ttf" and res_ft[0][1] == u"\u27f2"
         assert res_ft[1][0].font == cjk_tok and res_ft[1][1] == u" \u64a4\u9500", res_ft
     finally:
@@ -2792,7 +2792,7 @@ try:
     try:
         config_mod.font_replacement_map = {("CfgAliasedSC.ttf", True, False): ("1@DualFace.ttc", False, False)}
         seg_cfg_sc = _MockTextSegment(font="CfgAliasedSC.ttf", bold=True)
-        res_cfg_sc = seg_cfg_sc.subsegment(u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")
+        res_cfg_sc = list(seg_cfg_sc.subsegment(u"\u597d\u611f\uff0c\u4e2d\u6587\u3002"))
         assert [(ts.font, tx) for ts, tx in res_cfg_sc] == [("CfgAliasedSC.ttf", u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")], res_cfg_sc
     finally:
         if saved_cfg_frm is None:
@@ -2886,5 +2886,444 @@ finally:
     renpy_agent._TRANS["font_hooked"] = saved_font_state["font_hooked"]
     renpy_agent._TRANS["subsegment_hooked"] = saved_font_state["subsegment_hooked"]
     renpy_agent._TRANS["hooked"] = saved_font_state["hooked"]
+
+# ---------------------------------------------------------------------------
+# 11) Real Ren'Py 8.5.3 contract regressions (HSTutor crash & P0/P1/P2 audit)
+# ---------------------------------------------------------------------------
+def _test_renpy_853_contracts():
+    import os
+    import tempfile
+    import types as _types
+
+    # 11a) P0: StyleManager.__getattr__ raises Exception; must inspect renpy.style.styles
+    class StyleManager(object):
+        def __init__(self):
+            self.accessed = []
+        def __getattr__(self, name):
+            self.accessed.append(name)
+            raise Exception("Style '%s' does not exist." % name)
+
+    class _StyleObj(object):
+        def __init__(self, props):
+            self.properties = props
+
+    sm = StyleManager()
+    fake_style_mod = _types.ModuleType("renpy.style")
+    fake_style_mod.styles = {
+        "default": _StyleObj([{"font": "Lato.ttf", "emoji_font": "TwemojiReal.ttf"}, {"hover_emoji_font": None}]),
+        "alt": _StyleObj([{"insensitive_emoji_font": "AltEmoji.ttf"}]),
+    }
+    fake_r_style = _types.SimpleNamespace(store=_types.SimpleNamespace(style=sm), style=fake_style_mod)
+    assert renpy_agent._get_style_emoji_font(fake_r_style) == "TwemojiReal.ttf"
+    assert renpy_agent._is_emoji_font_name("TwemojiReal.ttf", fake_r_style) is True
+    assert renpy_agent._is_emoji_font_name("AltEmoji.ttf", fake_r_style) is True
+    assert renpy_agent._is_emoji_font_name("Lato.ttf", fake_r_style) is False
+    assert sm.accessed == [], sm.accessed
+
+    # 11b) P0: hooked_subsegment is a fail-open generator (catches call-time & iteration-time exceptions)
+    class _FailSeg(object):
+        def __init__(self, font="Lato.ttf"):
+            self.font = font
+        def subsegment(self, s):
+            yield (self, s)
+    fake_text_mod_gen = _types.ModuleType("renpy.text.text")
+    fake_text_mod_gen.TextSegment = _FailSeg
+    fake_r_gen = _types.SimpleNamespace(text=_types.SimpleNamespace(text=fake_text_mod_gen, font=_types.ModuleType("renpy.text.font")))
+    saved_sub_hooked = renpy_agent._TRANS["subsegment_hooked"]
+    saved_smart_sub = renpy_agent._smart_subsegment
+    try:
+        renpy_agent._TRANS["subsegment_hooked"] = False
+        assert renpy_agent._install_text_segment_hook(fake_r_gen) is True
+        fs = _FailSeg("Lato.ttf")
+        # Returns generator object
+        gen_obj = fs.subsegment("hello")
+        assert isinstance(gen_obj, _types.GeneratorType)
+        assert list(gen_obj) == [(fs, "hello")]
+        # Call-time exception in _smart_subsegment falls back to orig_subsegment
+        def _boom_call(*_a, **_kw):
+            raise Exception("Style 'emoji_font' does not exist.")
+        renpy_agent._smart_subsegment = _boom_call
+        assert list(fs.subsegment("fallback1")) == [(fs, "fallback1")]
+        # Iteration-time exception in generator returned by _smart_subsegment falls back cleanly
+        def _boom_iter(seg, s, *_a, **_kw):
+            yield (seg, "partial")
+            raise Exception("mid-iteration crash")
+        renpy_agent._smart_subsegment = _boom_iter
+        assert list(fs.subsegment("fallback2")) == [(fs, "fallback2")]
+    finally:
+        renpy_agent._smart_subsegment = saved_smart_sub
+        renpy_agent._TRANS["subsegment_hooked"] = saved_sub_hooked
+
+    # 11c) P1: _safe_hasattr / _safe_getattr & _store_delete on StyleManager, _Config, Persistent
+    class _Config(object):
+        def __init__(self):
+            self.name = "HSTutor"
+        def __getattr__(self, name):
+            raise Exception("Config '%s' does not exist." % name)
+
+    class Persistent(object):
+        def __init__(self):
+            self.real_flag = 1
+            self.save_calls = 0
+        def __getattr__(self, attr):
+            if attr.startswith("__") and attr.endswith("__"):
+                raise AttributeError(attr)
+            return None
+        def _hasattr(self, field_name):
+            return field_name in self.__dict__
+        def save(self):
+            self.save_calls += 1
+
+    pers_obj = Persistent()
+    cfg_obj = _Config()
+    store_obj = _types.SimpleNamespace(style=sm, cfg_ref=cfg_obj, pers_ref=pers_obj, gold=42)
+    saved_renpy_mod = sys.modules["renpy"]
+    try:
+        mock_r_safe = _types.SimpleNamespace(
+            store=store_obj,
+            config=cfg_obj,
+            persistent=pers_obj,
+            game=_types.SimpleNamespace(persistent=pers_obj),
+        )
+        sys.modules["renpy"] = mock_r_safe
+        assert renpy_agent._safe_hasattr(sm, "emoji_font") is False
+        assert renpy_agent._safe_getattr(sm, "emoji_font", "D") == "D"
+        assert renpy_agent._safe_hasattr(cfg_obj, "missing_cfg") is False
+        assert renpy_agent._safe_getattr(cfg_obj, "missing_cfg", "D") == "D"
+        assert renpy_agent._safe_hasattr(pers_obj, "missing_flag") is False
+        assert renpy_agent._safe_hasattr(pers_obj, "real_flag") is True
+        ins = renpy_agent._data_inspect({"path": "renpy.store"})
+        assert any(e["key"] == "gold" for e in ins["entries"]), ins
+        assert renpy_agent._resolve_scope_path("store", "style.missing") is None
+        assert renpy_agent._resolve_path("renpy.store.style.emoji_font") is None
+        assert renpy_agent._get_child(sm, "emoji_font") is None
+        sm_items = renpy_agent._children_items(sm)
+        assert len(sm_items) == 1 and sm_items[0][0] == "accessed", sm_items
+        class _RaisingDictSM(object):
+            @property
+            def __dict__(self):
+                raise Exception("Style '__dict__' does not exist.")
+            def __getattr__(self, name):
+                raise Exception("Style '%s' does not exist." % name)
+        rdsm = _RaisingDictSM()
+        assert renpy_agent._children_items(rdsm) == []
+        assert renpy_agent._is_expandable(rdsm) is False
+        assert renpy_agent._safe_hasattr(rdsm, "__dict__") is False
+        assert isinstance(renpy_agent._preview_value(rdsm), str)
+        # _store_delete on missing Persistent attr must NOT crash and must call persistent.save()
+        renpy_agent._store_delete({"scope": "persistent", "key": "missing_flag"})
+        assert pers_obj.save_calls == 1
+        renpy_agent._store_delete({"scope": "persistent", "key": "real_flag"})
+        assert "real_flag" not in pers_obj.__dict__
+        assert pers_obj.save_calls == 2
+    finally:
+        sys.modules["renpy"] = saved_renpy_mod
+
+    # 11d) P1: renpy.exports routing + _adv_control dispatch + toggleSkip + window caption
+    exp_log = []
+    class _ExportsOnlyRenpy(object):
+        pass
+    exp_only_exports = _types.ModuleType("renpy.exports")
+    exp_only_exports.version_string = "Ren'Py 8.5.3"
+    exp_only_exports.version = lambda tuple=False: (8, 5, 3) if tuple else "Ren'Py 8.5.3"
+    exp_only_exports.invoke_in_main_thread = lambda fn, *a, **kw: exp_log.append(("invoke", fn.__name__, a, kw))
+    exp_only_exports.restart_interaction = lambda: exp_log.append(("restart",))
+    exp_only_exports.get_screen = lambda name: exp_log.append(("get_screen", name)) or None
+    def _exp_jump(label): exp_log.append(("direct_jump", label))
+    def _exp_call(label): exp_log.append(("direct_call", label))
+    def _exp_rb(force=False): exp_log.append(("direct_rb", force))
+    def _exp_save(slot, name): exp_log.append(("direct_save", slot, name))
+    def _exp_load(slot): exp_log.append(("direct_load", slot))
+    exp_only_exports.jump = _exp_jump
+    exp_only_exports.call = _exp_call
+    exp_only_exports.rollback = _exp_rb
+    exp_only_exports.save = _exp_save
+    exp_only_exports.load = _exp_load
+
+    cap_log = []
+    class _CapIface(object):
+        def set_window_caption(self, force=False):
+            cap_log.append(("cap", exp_only_r.config.window_title, force))
+    exp_only_r = _ExportsOnlyRenpy()
+    exp_only_r.exports = exp_only_exports
+    exp_only_r.config = _types.SimpleNamespace(window_title=None, name="HSTutor", developer=False, console=False, skipping=None, rollback_enabled=True)
+    exp_only_r.game = _types.SimpleNamespace(interface=_CapIface(), preferences=_types.SimpleNamespace(afm_enable=False))
+    assert renpy_agent._get_renpy_version_str(exp_only_r) == "Ren'Py 8.5.3"
+    saved_r2 = sys.modules["renpy"]
+    saved_orig_wt = renpy_agent._TRANS["orig_window_title"]
+    try:
+        sys.modules["renpy"] = exp_only_r
+        ri_payload = json.loads(renpy_agent.__okm_renpy_ready_info())
+        assert ri_payload["engineVersion"] == "Ren'Py 8.5.3", ri_payload
+        assert renpy_agent._status()["version"] == "Ren'Py 8.5.3"
+        # jump/call/rollback/quickload MUST go through invoke_in_main_thread (never direct)
+        for act, kw in (("jump", {"label": "start"}), ("call", {"label": "sub"}), ("rollback", {}), ("quickload", {})):
+            renpy_agent._adv_control(dict(kw, action=act))
+        assert [x[0] for x in exp_log] == ["invoke", "invoke", "invoke", "invoke"], exp_log
+        assert exp_log[0][1] == "_exp_jump" and exp_log[1][1] == "_exp_call" and exp_log[2][1] == "_exp_rb" and exp_log[3][1] == "_exp_load", exp_log
+        # toggleSkip must use "slow"/"fast"/None (never bool)
+        renpy_agent._adv_control({"action": "toggleSkip"})
+        assert exp_only_r.config.skipping == "slow"
+        renpy_agent._adv_control({"action": "toggleSkip", "value": "fast"})
+        assert exp_only_r.config.skipping == "fast"
+        renpy_agent._adv_control({"action": "toggleSkip", "value": True})
+        assert exp_only_r.config.skipping == "slow"
+        renpy_agent._adv_control({"action": "toggleSkip", "value": False})
+        assert exp_only_r.config.skipping is None
+        # Window caption uses cfg.window_title + iface.set_window_caption(force=True)
+        renpy_agent._TRANS["orig_window_title"] = "HSTutor"
+        renpy_agent._apply_title_on_main_thread(exp_only_r, "HSTutor")
+        assert exp_only_r.config.window_title is None  # preserved when untranslated!
+        assert cap_log[-1] == ("cap", "HSTutor", True), cap_log
+        renpy_agent._apply_title_on_main_thread(exp_only_r, u"\u5bb6\u6559")
+        assert exp_only_r.config.window_title == u"\u5bb6\u6559"
+        assert cap_log[-1] == ("cap", u"\u5bb6\u6559", True), cap_log
+        # Fallback to renpy.pygame.display.set_caption with UTF-8 bytes
+        pg_caps = []
+        pg_r = _types.SimpleNamespace(
+            config=_types.SimpleNamespace(window_title="Old"),
+            game=_types.SimpleNamespace(interface=_types.SimpleNamespace()),
+            pygame=_types.SimpleNamespace(display=_types.SimpleNamespace(set_caption=lambda b: pg_caps.append(b))),
+        )
+        renpy_agent._apply_title_on_main_thread(pg_r, u"\u4e2d\u6587\u6807\u9898")
+        assert pg_caps == [u"\u4e2d\u6587\u6807\u9898".encode("utf-8")], pg_caps
+    finally:
+        sys.modules["renpy"] = saved_r2
+        renpy_agent._TRANS["orig_window_title"] = saved_orig_wt
+
+    # 11e) P1: Text.locked anti-storm in _do_live_refresh (and set_text returning False)
+    restart_hits = []
+    class _LockedText(object):
+        def __init__(self, txt, locked=False, reject=False):
+            self.text = [txt]
+            self._okm_orig_text = txt
+            self.locked = locked
+            self._reject = reject
+            self.set_calls = 0
+        def set_text(self, val):
+            self.set_calls += 1
+            if self.locked or self._reject:
+                return False
+            self.text = [val]
+            return True
+    lt_locked = _LockedText("Hello", locked=True)
+    lt_reject = _LockedText("Hello", locked=False, reject=True)
+    lt_revert_reject = _LockedText("Hello", locked=False, reject=True)
+    lt_revert_reject._okm_applied_tr = u"\u4f60\u597d"
+    fake_scr_disp = _types.SimpleNamespace(scope={}, child=None)
+    fake_r_lock = _types.SimpleNamespace(
+        exports=_types.SimpleNamespace(
+            get_screen=lambda name: _types.SimpleNamespace(scope={}, children=[lt_locked, lt_reject, lt_revert_reject]) if name == "say" else None,
+            restart_interaction=lambda: restart_hits.append(1),
+        ),
+        display=_types.SimpleNamespace(render=_types.SimpleNamespace(redraw=lambda *a: None, invalidate=lambda *a: None)),
+        text=_types.SimpleNamespace(text=_types.SimpleNamespace(Text=_LockedText)),
+        game=_types.SimpleNamespace(interface=None),
+    )
+    saved_live = list(renpy_agent._TRANS["live_texts"])
+    saved_en = renpy_agent._TRANS["enabled"]
+    saved_dict = dict(renpy_agent._TRANS["dict"])
+    try:
+        renpy_agent._TRANS["live_texts"] = []
+        renpy_agent._TRANS["dict"] = {"Hello": u"\u4f60\u597d"}
+        renpy_agent._TRANS["enabled"] = True
+        renpy_agent._do_live_refresh(fake_r_lock, force_restart=False)
+        assert lt_locked.set_calls == 0
+        assert lt_reject.set_calls == 1
+        assert restart_hits == [], restart_hits
+        renpy_agent._TRANS["enabled"] = False
+        renpy_agent._do_live_refresh(fake_r_lock, force_restart=False)
+        assert lt_revert_reject._okm_applied_tr == u"\u4f60\u597d"
+        assert restart_hits == [], restart_hits
+    finally:
+        renpy_agent._TRANS["live_texts"] = saved_live
+        renpy_agent._TRANS["enabled"] = saved_en
+        renpy_agent._TRANS["dict"] = saved_dict
+
+    # 11f) P1: Real Text.__init__ -> self.set_text([text]) re-entrancy, SLDisplayable id=None, positional substitute
+    class _RealContractText(object):
+        def __init__(self, text, slow=None, scope=None, substitute=None, **kwargs):
+            if not isinstance(text, list):
+                text = [text]
+            self.id = None
+            self.text = None
+            self.substitute = substitute
+            self.style = _types.SimpleNamespace(name="default")
+            self.set_text(text, scope, substitute)
+        def set_text(self, text, scope=None, substitute=False, update=True):
+            if not isinstance(text, list):
+                text = [text]
+            self.text = text
+            self.last_sub = substitute
+            return True
+    sub_resolve_calls = []
+    def _spy_orig_ts(s, *a, **kw):
+        sub_resolve_calls.append(s)
+        return {"RuSrc": "EnSrc"}.get(s, s)
+    fake_char_mod_11 = _types.SimpleNamespace(display_say=lambda who, what, *a, **kw: _RealContractText(what))
+    fake_tr_mod_11 = _types.SimpleNamespace(translate_string=lambda s, *a, **kw: s)
+    fake_exp_mod_11 = _types.SimpleNamespace(
+        translate_string=lambda s, *a, **kw: "EXP_TS:" + s,
+        display_say=lambda who, what, *a, **kw: _RealContractText(what),
+        menu=lambda items, *a, **kw: items,
+    )
+    fake_nvl_cls_11_called = []
+    class _NVLChar11(object):
+        def do_display(self, who, what, *a, **kw):
+            fake_nvl_cls_11_called.append((who, what))
+            return fake_exp_mod_11.display_say(who, what)
+    _NVLChar11.__name__ = "NVLCharacter"
+    fake_store_11 = _types.SimpleNamespace(NVLCharacter=_NVLChar11)
+    fake_text_mod_11 = _types.SimpleNamespace(Text=_RealContractText)
+    fake_r_11 = _types.SimpleNamespace(
+        translation=fake_tr_mod_11,
+        character=fake_char_mod_11,
+        exports=fake_exp_mod_11,
+        store=fake_store_11,
+        text=_types.SimpleNamespace(text=fake_text_mod_11, font=_types.ModuleType("renpy.text.font")),
+        config=_types.SimpleNamespace(periodic_callbacks=[], searchpath=[]),
+        game=_types.SimpleNamespace(preferences=_types.SimpleNamespace(language="english")),
+    )
+    orig_exp_menu_ref = fake_exp_mod_11.menu
+    saved_r11 = sys.modules["renpy"]
+    saved_h11 = renpy_agent._TRANS["hooked"]
+    saved_ts11 = renpy_agent._TRANS["orig_translate_string"]
+    saved_en11 = renpy_agent._TRANS["enabled"]
+    saved_d11 = dict(renpy_agent._TRANS["dict"])
+    saved_out11 = set(renpy_agent._TRANS["outputs"])
+    try:
+        sys.modules["renpy"] = fake_r_11
+        renpy_agent._TRANS["hooked"] = False
+        renpy_agent._TRANS["orig_translate_string"] = None
+        renpy_agent._TRANS["enabled"] = True
+        renpy_agent._TRANS["dict"] = {"Hello": u"\u4f60\u597d", "SayLine": u"\u53f0\u8bcd"}
+        renpy_agent._register_translated_output(u"\u4f60\u597d", orig="Hello")
+        renpy_agent._register_translated_output(u"\u53f0\u8bcd", orig="SayLine")
+        renpy_agent._install_translation_hooks()
+        # Early-binding hooks patched on exports AND orig modules; exp.menu NOT hooked; store has NO hook funcs
+        assert getattr(fake_tr_mod_11.translate_string, "_okm_ts_hooked", False) is True
+        assert getattr(fake_exp_mod_11.translate_string, "_okm_ts_hooked", False) is True
+        assert getattr(fake_char_mod_11.display_say, "_okm_ds_hooked", False) is True
+        assert getattr(fake_exp_mod_11.display_say, "_okm_ds_hooked", False) is True
+        assert getattr(_NVLChar11.do_display, "_okm_nvl_hooked", False) is True
+        assert fake_exp_mod_11.menu is orig_exp_menu_ref
+        for sk, sv in fake_store_11.__dict__.items():
+            assert not callable(sv) or sk == "NVLCharacter", (sk, sv)
+        # Re-entrancy: Text("Hello") preserves _okm_orig_text="Hello" & _okm_applied_tr=u"你好"
+        t_re = _RealContractText("Hello")
+        assert t_re.text == [u"\u4f60\u597d"], t_re.text
+        assert t_re._okm_orig_text == "Hello", t_re._okm_orig_text
+        assert t_re._okm_applied_tr == u"\u4f60\u597d", t_re._okm_applied_tr
+        # SLDisplayable id=None during Text.__init__ inside display_say -> detected as is_what_widget
+        t_what = fake_exp_mod_11.display_say("Hero", "SayLine")
+        assert t_what.text == [u"\u53f0\u8bcd"], t_what.text
+        assert t_what._okm_is_what is True
+        assert not hasattr(t_what, "_okm_orig_text")
+        # NVLCharacter.do_display hooked on class
+        t_nvl = _NVLChar11().do_display("Hero", "SayLine")
+        assert fake_nvl_cls_11_called[-1][1] == u"\u53f0\u8bcd", fake_nvl_cls_11_called
+        assert t_nvl._okm_is_what is True
+        # Text.set_text defaults substitute=False and accepts it positionally (args[1])
+        renpy_agent._TRANS["orig_translate_string"] = _spy_orig_ts
+        sub_resolve_calls[:] = []
+        t_re.set_text("RuSrc")
+        assert sub_resolve_calls == [], sub_resolve_calls
+        t_re.set_text("RuSrc", None, False)
+        assert sub_resolve_calls == [], sub_resolve_calls
+        t_re.set_text("RuSrc", None, True)
+        assert "RuSrc" in sub_resolve_calls, sub_resolve_calls
+    finally:
+        sys.modules["renpy"] = saved_r11
+        renpy_agent._TRANS["hooked"] = saved_h11
+        renpy_agent._TRANS["orig_translate_string"] = saved_ts11
+        renpy_agent._TRANS["enabled"] = saved_en11
+        renpy_agent._TRANS["dict"] = saved_d11
+        renpy_agent._TRANS["outputs"] = saved_out11
+
+    # 11g) P2: predicting skips caching None; _resolve_effective_font sets tf=cur; char_map remaps cjk; ImageFont ZW & empty; basedir join
+    saved_pred_mod = sys.modules.get("renpy.display.predict")
+    saved_cache11 = dict(renpy_agent._TRANS["orig_cmap_cache"])
+    saved_order11 = list(renpy_agent._TRANS["orig_cmap_order"])
+    try:
+        pred_mod = _types.SimpleNamespace(predicting=True)
+        sys.modules["renpy.display.predict"] = pred_mod
+        renpy_agent._TRANS["orig_cmap_cache"].clear()
+        renpy_agent._TRANS["orig_cmap_order"][:] = []
+        assert renpy_agent._get_orig_font_cmap("PredMissing.ttf", None, renpy_mod) is None
+        assert ("PredMissing.ttf", 0) not in renpy_agent._TRANS["orig_cmap_cache"]
+        pred_mod.predicting = False
+        assert renpy_agent._get_orig_font_cmap("PredMissing.ttf", None, renpy_mod) is None
+        assert ("PredMissing.ttf", 0) in renpy_agent._TRANS["orig_cmap_cache"]
+    finally:
+        if saved_pred_mod is None:
+            sys.modules.pop("renpy.display.predict", None)
+        else:
+            sys.modules["renpy.display.predict"] = saved_pred_mod
+        renpy_agent._TRANS["orig_cmap_cache"] = saved_cache11
+        renpy_agent._TRANS["orig_cmap_order"] = saved_order11
+
+    ft_seen = []
+    fake_r_ft = _types.SimpleNamespace(
+        config=_types.SimpleNamespace(
+            font_name_map={"alias_font": "real_font.ttf"},
+            font_transforms={"cap": lambda f: ft_seen.append(f) or f},
+        ),
+        game=_types.SimpleNamespace(preferences=_types.SimpleNamespace(font_transform="cap")),
+    )
+    assert renpy_agent._resolve_effective_font("alias_font", fake_r_ft) == "real_font.ttf"
+    assert ft_seen == ["real_font.ttf"], ft_seen
+
+    # char_map remapping emitted on cjk run
+    class _RemapFG(object):
+        def __init__(self):
+            self.map = {}
+            self.char_map = {0x0058: 0x597D}
+            self.default = None
+    _RemapFG.__name__ = "FontGroup"
+    res_remap = renpy_agent._plan_font_group_subsegments(
+        _MockTextSegment(font=_RemapFG()), u"X", _RemapFG(), lambda seg, s: [(seg, s)], "__okm_cjk_font__.ttf", None, renpy_mod
+    )
+    assert res_remap[0][0].font == "__okm_cjk_font__.ttf" and res_remap[0][1] == u"\u597d", res_remap
+
+    # ImageFont zero-width chars & empty unloaded dict
+    for zw_cp in (0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF):
+        assert renpy_agent._image_font_supports_char(_types.SimpleNamespace(width={"A": 8}), unichr(zw_cp) if sys.version_info[0] < 3 else chr(zw_cp), zw_cp) is True
+    assert renpy_agent._image_font_supports_char(_types.SimpleNamespace(width={}, offsets={}, chars={}), "A", 0x0041) is None
+
+    # _open_font_unhooked joins relative config.searchpath against config.basedir
+    tmp_base = tempfile.mkdtemp(prefix="okm_basedir_")
+    try:
+        rel_dir = os.path.join(tmp_base, "game", "fonts")
+        os.makedirs(rel_dir)
+        tmp_font = os.path.join(rel_dir, "RelTest.ttf")
+        with open(tmp_font, "wb") as _ff:
+            _ff.write(b"OKMF")
+        fake_r_sp = _types.SimpleNamespace(
+            config=_types.SimpleNamespace(basedir=tmp_base, searchpath=["game"]),
+            loader=_types.SimpleNamespace(load=lambda *a, **kw: None, transfn=lambda *a, **kw: None),
+        )
+        saved_ol = renpy_agent._TRANS.get("orig_loader_load")
+        saved_ot = renpy_agent._TRANS.get("orig_loader_transfn")
+        try:
+            renpy_agent._TRANS["orig_loader_load"] = None
+            renpy_agent._TRANS["orig_loader_transfn"] = None
+            fh = renpy_agent._open_font_unhooked("RelTest.ttf", fake_r_sp)
+            assert fh is not None
+            try:
+                assert fh.read() == b"OKMF"
+            finally:
+                fh.close()
+        finally:
+            renpy_agent._TRANS["orig_loader_load"] = saved_ol
+            renpy_agent._TRANS["orig_loader_transfn"] = saved_ot
+    finally:
+        for root, dirs, files in os.walk(tmp_base, topdown=False):
+            for fn_rm in files:
+                os.remove(os.path.join(root, fn_rm))
+            for dn_rm in dirs:
+                os.rmdir(os.path.join(root, dn_rm))
+        os.rmdir(tmp_base)
+
+_test_renpy_853_contracts()
 
 print("renpy_agent.test.py: ALL TESTS PASSED")
