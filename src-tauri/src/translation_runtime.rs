@@ -2546,6 +2546,7 @@ impl TranslationRuntime {
             let mut max_concurrent: usize = 2;
             let mut consecutive_poll_errors = 0u32;
             let mut ai_paused = false;
+            let mut delayed_retry_load_backoff = DelayedRetryLoadBackoff::default();
             let mut agent_lookahead_pause_pending = false;
             let mut last_pause_retry = tokio::time::Instant::now();
             let mut set_entries_batches = 0u32;
@@ -2576,32 +2577,51 @@ impl TranslationRuntime {
                 }
                 if ai_paused || mode != RealtimeMode::LocalPlusAi {
                     queues.clear_delayed_live_retries();
+                    delayed_retry_load_backoff.reset();
                 }
                 if mode == RealtimeMode::LocalPlusAi && !ai_paused && !resync_paused {
                     let retry_now = std::time::Instant::now();
-                    if queues.has_due_delayed_live_retry(retry_now) {
+                    if !queues.has_due_delayed_live_retry(retry_now) {
+                        delayed_retry_load_backoff.reset();
+                    } else if delayed_retry_load_backoff.allows(retry_now) {
                         let _io = runtime.project_io_lock.lock().await;
-                        if let Ok(proj) = load_or_create_project(&project_id, &title) {
-                            let cur_gen = runtime.current_project_generation(&project_id);
-                            let deleted_set = runtime.snapshot_deleted_originals(&project_id);
-                            let promoted = queues.promote_due_retries(
-                                &proj,
-                                mode,
-                                ai_paused,
-                                cur_gen,
-                                &deleted_set,
-                                |orig| runtime.current_entry_revision(&project_id, orig),
-                                retry_now,
-                            );
-                            if !promoted.is_empty() {
-                                okm_core::logging::append_default_log(
-                                    "info",
-                                    "ai-trans",
-                                    &format!(
-                                        "Realtime delayed auto-rescue promoted {} item(s) for project={project_id}",
-                                        promoted.len()
-                                    ),
+                        match load_or_create_project(&project_id, &title) {
+                            Ok(proj) => {
+                                delayed_retry_load_backoff.reset();
+                                let cur_gen = runtime.current_project_generation(&project_id);
+                                let deleted_set = runtime.snapshot_deleted_originals(&project_id);
+                                let promoted = queues.promote_due_retries(
+                                    &proj,
+                                    mode,
+                                    ai_paused,
+                                    cur_gen,
+                                    &deleted_set,
+                                    |orig| runtime.current_entry_revision(&project_id, orig),
+                                    retry_now,
                                 );
+                                if !promoted.is_empty() {
+                                    okm_core::logging::append_default_log(
+                                        "info",
+                                        "ai-trans",
+                                        &format!(
+                                            "Realtime delayed auto-rescue promoted {} item(s) for project={project_id}",
+                                            promoted.len()
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                let err_count = delayed_retry_load_backoff.record_error(retry_now);
+                                if err_count == 1 || err_count % 15 == 0 {
+                                    okm_core::logging::append_default_log(
+                                        "warn",
+                                        "ai-trans",
+                                        &format!(
+                                            "Realtime delayed auto-rescue failed to load project={project_id} (attempt #{err_count}, backing off {}s): {e}",
+                                            DELAYED_RETRY_LOAD_BACKOFF.as_secs()
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }
@@ -3716,6 +3736,30 @@ const LIVE_QUALITY_RETRY_COOLDOWNS: [Duration; 2] = [
 ];
 const MAX_QUALITY_FAILURE_ENTRIES: usize = 2048;
 const MAX_DELAYED_LIVE_RETRIES: usize = 2048;
+const DELAYED_RETRY_LOAD_BACKOFF: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Default)]
+struct DelayedRetryLoadBackoff {
+    next_attempt_at: Option<std::time::Instant>,
+    consecutive_errors: u32,
+}
+
+impl DelayedRetryLoadBackoff {
+    fn allows(&self, now: std::time::Instant) -> bool {
+        self.next_attempt_at.is_none_or(|until| now >= until)
+    }
+
+    fn record_error(&mut self, now: std::time::Instant) -> u32 {
+        self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+        self.next_attempt_at = Some(now + DELAYED_RETRY_LOAD_BACKOFF);
+        self.consecutive_errors
+    }
+
+    fn reset(&mut self) {
+        self.next_attempt_at = None;
+        self.consecutive_errors = 0;
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct QualityFailureState {
@@ -3811,12 +3855,30 @@ impl RealtimeTranslationQueues {
         self.delayed_retry_seq
     }
 
-    fn evict_quality_failures_if_over_cap(&mut self) {
+    fn quality_failure_eviction_tier(&self, key: &str, state: &QualityFailureState) -> u8 {
+        if self.delayed_live_retries.contains_key(key) {
+            3
+        } else if state.live_paused {
+            2
+        } else if state.live_failures > 0 {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn evict_quality_failures_if_over_cap(&mut self, protected_key: Option<&str>) {
         while self.quality_failures.len() > MAX_QUALITY_FAILURE_ENTRIES {
             let Some(oldest_key) = self
                 .quality_failures
                 .iter()
-                .min_by_key(|(_, state)| state.last_updated_seq)
+                .filter(|(k, _)| protected_key != Some(k.as_str()))
+                .min_by_key(|(k, state)| {
+                    (
+                        self.quality_failure_eviction_tier(k, state),
+                        state.last_updated_seq,
+                    )
+                })
                 .map(|(k, _)| k.clone())
             else {
                 break;
@@ -3927,11 +3989,32 @@ impl RealtimeTranslationQueues {
                 self.clear_quality_failure(&orig);
                 continue;
             }
-            if self.dispatched_in_flight.contains(&orig) || self.has_in_live(&orig) {
+            if self.dispatched_in_flight.contains(&orig) {
                 continue;
             }
-            if self.is_live_retry_suppressed(&orig, retry.rev_key, now) {
-                continue;
+            if let Some(state) = self.quality_failures.get(&orig).copied() {
+                if state.rev_key == retry.rev_key {
+                    if state.live_paused {
+                        continue;
+                    }
+                    if let Some(until) = state.next_live_retry_at {
+                        if now < until {
+                            let mut rescheduled = retry;
+                            rescheduled.ready_at = until;
+                            self.delayed_live_retries.insert(orig, rescheduled);
+                            continue;
+                        }
+                    }
+                } else {
+                    self.quality_failures.remove(&orig);
+                }
+            }
+            if self.has_in_live(&orig) {
+                if self.queued_revs.get(&orig).copied() == Some(retry.rev_key) {
+                    continue;
+                }
+                Self::remove_from_vec(&mut self.pending_dialogue, &orig);
+                Self::remove_from_vec(&mut self.pending_ui, &orig);
             }
             Self::remove_from_vec(&mut self.pending_lookahead_near, &orig);
             Self::remove_from_vec(&mut self.pending_lookahead_far, &orig);
@@ -4004,7 +4087,7 @@ impl RealtimeTranslationQueues {
             entry.bg_failed = true;
             entry.last_updated_seq = seq;
         }
-        self.evict_quality_failures_if_over_cap();
+        self.evict_quality_failures_if_over_cap(None);
     }
 
     fn record_live_quality_failure(
@@ -4049,7 +4132,7 @@ impl RealtimeTranslationQueues {
             self.delayed_live_retries.remove(original);
             (entry.live_failures, None, true)
         };
-        self.evict_quality_failures_if_over_cap();
+        self.evict_quality_failures_if_over_cap(Some(original));
         result
     }
 
@@ -10561,6 +10644,7 @@ mod tests {
             context: "srpg.message".into(),
             allow_insert_on_save: false,
         });
+        q.queued_revs.insert("QueuedLiveItem".into(), (1, 0));
         q.pending_lookahead_near.push(QueuedRealtimeItem {
             original: "BgDupItem".into(),
             context: "srpg.message".into(),
@@ -10664,12 +10748,22 @@ mod tests {
         // Refresh line-0 so line-1 becomes oldest-updated
         let _ = queues.record_live_quality_failure("line-0", (0, 0), t0);
 
-        // Adding 50 more entries via record_bg_quality_failure must stay within cap and evict oldest (starting at line-1)
+        // Adding 50 more live entries must stay within cap and evict oldest (starting at line-1)
         for i in MAX_QUALITY_FAILURE_ENTRIES..(MAX_QUALITY_FAILURE_ENTRIES + 50) {
             let key = format!("line-{i}");
-            queues.record_bg_quality_failure(&key, (0, 0));
+            let _ = queues.record_live_quality_failure(&key, (0, 0), t0);
+            queues.schedule_delayed_live_retry(
+                QueuedRealtimeItem {
+                    original: key,
+                    context: "renpy.say".into(),
+                    allow_insert_on_save: false,
+                },
+                (0, 0),
+                t0 + Duration::from_secs(3),
+            );
         }
         assert_eq!(queues.quality_failures.len(), MAX_QUALITY_FAILURE_ENTRIES);
+        assert_eq!(queues.delayed_live_retries.len(), MAX_DELAYED_LIVE_RETRIES);
         assert!(queues.quality_failures.contains_key("line-0"));
         for i in 1..=50 {
             let evicted = format!("line-{i}");
@@ -10684,6 +10778,21 @@ mod tests {
         }
         assert!(queues.quality_failures.contains_key("line-51"));
         assert!(queues.delayed_live_retries.contains_key("line-51"));
+
+        // Background-only overflow also stays capped and evicts oldest bg entry
+        let mut q_bg = RealtimeTranslationQueues::default();
+        for i in 0..MAX_QUALITY_FAILURE_ENTRIES {
+            q_bg.record_bg_quality_failure(&format!("bg-{i}"), (0, 0));
+        }
+        q_bg.record_bg_quality_failure("bg-0", (0, 0));
+        for i in MAX_QUALITY_FAILURE_ENTRIES..(MAX_QUALITY_FAILURE_ENTRIES + 25) {
+            q_bg.record_bg_quality_failure(&format!("bg-{i}"), (0, 0));
+        }
+        assert_eq!(q_bg.quality_failures.len(), MAX_QUALITY_FAILURE_ENTRIES);
+        assert!(q_bg.quality_failures.contains_key("bg-0"));
+        assert!(!q_bg.quality_failures.contains_key("bg-1"));
+        assert!(!q_bg.quality_failures.contains_key("bg-25"));
+        assert!(q_bg.quality_failures.contains_key("bg-26"));
 
         // Direct delayed_live_retries overflow also stays capped and evicts oldest queued_seq
         let mut q2 = RealtimeTranslationQueues::default();
@@ -10703,5 +10812,148 @@ mod tests {
         assert!(!q2.delayed_live_retries.contains_key("retry-0"));
         assert!(!q2.delayed_live_retries.contains_key("retry-24"));
         assert!(q2.delayed_live_retries.contains_key("retry-25"));
+    }
+
+    #[test]
+    fn bg_quality_burst_does_not_evict_live_paused_or_delayed_rescues() {
+        let mut q = RealtimeTranslationQueues::default();
+        let t0 = std::time::Instant::now();
+
+        // Live line paused after 3 failures + active live line waiting for 3s delayed rescue
+        for _ in 0..3 {
+            let _ = q.record_live_quality_failure("PausedHero", (0, 0), t0);
+        }
+        let _ = q.record_live_quality_failure("PendingRescue", (0, 0), t0);
+        q.schedule_delayed_live_retry(
+            QueuedRealtimeItem {
+                original: "PendingRescue".into(),
+                context: "Window_Message.text".into(),
+                allow_insert_on_save: false,
+            },
+            (0, 0),
+            t0 + Duration::from_secs(3),
+        );
+
+        // Background burst exceeding cap must evict bg-only entries, never live_paused or delayed rescues
+        for i in 0..(MAX_QUALITY_FAILURE_ENTRIES + 100) {
+            q.record_bg_quality_failure(&format!("bg-{i}"), (0, 0));
+        }
+        assert_eq!(q.quality_failures.len(), MAX_QUALITY_FAILURE_ENTRIES);
+        assert!(q.quality_failures.get("PausedHero").is_some_and(|s| s.live_paused));
+        assert!(q.quality_failures.contains_key("PendingRescue"));
+        assert!(q.delayed_live_retries.contains_key("PendingRescue"));
+
+        // Filling all 2048 slots with live_paused: a bg drop must evict itself, while a live drop stays protected
+        let mut q_paused = RealtimeTranslationQueues::default();
+        for i in 0..MAX_QUALITY_FAILURE_ENTRIES {
+            let k = format!("paused-{i}");
+            for _ in 0..3 {
+                let _ = q_paused.record_live_quality_failure(&k, (0, 0), t0);
+            }
+        }
+        q_paused.record_bg_quality_failure("bg-overflow", (0, 0));
+        assert_eq!(q_paused.quality_failures.len(), MAX_QUALITY_FAILURE_ENTRIES);
+        assert!(!q_paused.quality_failures.contains_key("bg-overflow"));
+        assert!(q_paused.quality_failures.contains_key("paused-0"));
+
+        let _ = q_paused.record_live_quality_failure("live-new-cooldown", (0, 0), t0);
+        assert_eq!(q_paused.quality_failures.len(), MAX_QUALITY_FAILURE_ENTRIES);
+        assert!(q_paused.quality_failures.contains_key("live-new-cooldown"));
+        assert!(!q_paused.quality_failures.contains_key("paused-0"));
+    }
+
+    #[test]
+    fn promote_due_retries_reschedules_extended_cooldown_replaces_stale_live_and_backoff_works() {
+        let proj = TranslationProject::new("proj-resched", "Resched");
+        let mut q = RealtimeTranslationQueues::default();
+        let t0 = std::time::Instant::now();
+
+        // Extended cooldown: delayed retry ready_at is t0+3s, but quality_failures requires t0+8s
+        let _ = q.record_live_quality_failure("ExtendedLine", (0, 0), t0);
+        q.schedule_delayed_live_retry(
+            QueuedRealtimeItem {
+                original: "ExtendedLine".into(),
+                context: "Window_Message.text".into(),
+                allow_insert_on_save: false,
+            },
+            (0, 0),
+            t0 + Duration::from_secs(3),
+        );
+        // Second failure bumps next_live_retry_at to t0+3s+8s = t0+11s while leaving ready_at stale at t0+3s
+        let _ = q.record_live_quality_failure("ExtendedLine", (0, 0), t0 + Duration::from_secs(3));
+        let early = q.promote_due_retries(
+            &proj,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+            t0 + Duration::from_secs(3),
+        );
+        assert!(early.is_empty());
+        assert_eq!(
+            q.delayed_live_retries
+                .get("ExtendedLine")
+                .map(|r| r.ready_at),
+            Some(t0 + Duration::from_secs(11))
+        );
+        let on_time = q.promote_due_retries(
+            &proj,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &HashSet::new(),
+            |_| 0,
+            t0 + Duration::from_secs(11),
+        );
+        assert_eq!(on_time, vec!["ExtendedLine".to_string()]);
+
+        // Stale-rev item already sitting in pending_dialogue must be replaced by fresh delayed retry
+        let _ = q.record_live_quality_failure("StaleQueued", (1, 2), t0);
+        q.schedule_delayed_live_retry(
+            QueuedRealtimeItem {
+                original: "StaleQueued".into(),
+                context: "Window_Message.text".into(),
+                allow_insert_on_save: false,
+            },
+            (1, 2),
+            t0 + Duration::from_secs(3),
+        );
+        q.pending_dialogue.push(QueuedRealtimeItem {
+            original: "StaleQueued".into(),
+            context: "Window_Message.text".into(),
+            allow_insert_on_save: false,
+        });
+        q.queued_revs.insert("StaleQueued".into(), (1, 1));
+        let replaced = q.promote_due_retries(
+            &proj,
+            RealtimeMode::LocalPlusAi,
+            false,
+            1,
+            &HashSet::new(),
+            |orig| if orig == "StaleQueued" { 2 } else { 0 },
+            t0 + Duration::from_secs(3),
+        );
+        assert_eq!(replaced, vec!["StaleQueued".to_string()]);
+        assert_eq!(q.queued_revs.get("StaleQueued").copied(), Some((1, 2)));
+        assert_eq!(
+            q.pending_dialogue
+                .iter()
+                .filter(|it| it.original == "StaleQueued")
+                .count(),
+            1
+        );
+
+        // Load backoff prevents 150ms disk hammering on load error and resets cleanly
+        let mut backoff = DelayedRetryLoadBackoff::default();
+        assert!(backoff.allows(t0));
+        assert_eq!(backoff.record_error(t0), 1);
+        assert!(!backoff.allows(t0 + Duration::from_millis(150)));
+        assert!(!backoff.allows(t0 + Duration::from_millis(1999)));
+        assert!(backoff.allows(t0 + DELAYED_RETRY_LOAD_BACKOFF));
+        assert_eq!(backoff.record_error(t0 + DELAYED_RETRY_LOAD_BACKOFF), 2);
+        backoff.reset();
+        assert_eq!(backoff.consecutive_errors, 0);
+        assert!(backoff.allows(t0 + DELAYED_RETRY_LOAD_BACKOFF));
     }
 }
