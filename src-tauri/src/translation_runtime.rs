@@ -2574,7 +2574,37 @@ impl TranslationRuntime {
                     }
                     last_pause_retry = tokio::time::Instant::now();
                 }
+                if ai_paused || mode != RealtimeMode::LocalPlusAi {
+                    queues.clear_delayed_live_retries();
+                }
                 if mode == RealtimeMode::LocalPlusAi && !ai_paused && !resync_paused {
+                    let retry_now = std::time::Instant::now();
+                    if queues.has_due_delayed_live_retry(retry_now) {
+                        let _io = runtime.project_io_lock.lock().await;
+                        if let Ok(proj) = load_or_create_project(&project_id, &title) {
+                            let cur_gen = runtime.current_project_generation(&project_id);
+                            let deleted_set = runtime.snapshot_deleted_originals(&project_id);
+                            let promoted = queues.promote_due_retries(
+                                &proj,
+                                mode,
+                                ai_paused,
+                                cur_gen,
+                                &deleted_set,
+                                |orig| runtime.current_entry_revision(&project_id, orig),
+                                retry_now,
+                            );
+                            if !promoted.is_empty() {
+                                okm_core::logging::append_default_log(
+                                    "info",
+                                    "ai-trans",
+                                    &format!(
+                                        "Realtime delayed auto-rescue promoted {} item(s) for project={project_id}",
+                                        promoted.len()
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     while join_set.len() < max_concurrent {
                         let bg_limit = max_concurrent.saturating_sub(1).max(1);
                         let ui_ready = !queues.pending_ui.is_empty()
@@ -3684,6 +3714,8 @@ const LIVE_QUALITY_RETRY_COOLDOWNS: [Duration; 2] = [
     Duration::from_secs(3),
     Duration::from_secs(8),
 ];
+const MAX_QUALITY_FAILURE_ENTRIES: usize = 2048;
+const MAX_DELAYED_LIVE_RETRIES: usize = 2048;
 
 #[derive(Debug, Clone, Copy)]
 struct QualityFailureState {
@@ -3692,6 +3724,15 @@ struct QualityFailureState {
     live_failures: u8,
     next_live_retry_at: Option<std::time::Instant>,
     live_paused: bool,
+    last_updated_seq: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DelayedLiveRetry {
+    item: QueuedRealtimeItem,
+    rev_key: (u64, u64),
+    ready_at: std::time::Instant,
+    queued_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3721,6 +3762,9 @@ struct RealtimeTranslationQueues {
     pending_requeue_after_inflight: HashMap<String, (String, u64, u64)>,
     queued_revs: HashMap<String, (u64, u64)>,
     quality_failures: HashMap<String, QualityFailureState>,
+    quality_failure_seq: u64,
+    delayed_live_retries: HashMap<String, DelayedLiveRetry>,
+    delayed_retry_seq: u64,
     pending_dialogue: Vec<QueuedRealtimeItem>,
     pending_ui: Vec<QueuedRealtimeItem>,
     pending_lookahead_near: Vec<QueuedRealtimeItem>,
@@ -3740,6 +3784,7 @@ impl RealtimeTranslationQueues {
         self.pending_requeue_after_inflight.clear();
         self.queued_revs.clear();
         self.quality_failures.clear();
+        self.delayed_live_retries.clear();
         self.pending_dialogue.clear();
         self.pending_ui.clear();
         self.pending_lookahead_near.clear();
@@ -3747,8 +3792,160 @@ impl RealtimeTranslationQueues {
         self.pending_preload.clear();
     }
 
+    fn clear_delayed_live_retries(&mut self) {
+        self.delayed_live_retries.clear();
+    }
+
     fn clear_quality_failure(&mut self, original: &str) {
         self.quality_failures.remove(original);
+        self.delayed_live_retries.remove(original);
+    }
+
+    fn next_quality_failure_seq(&mut self) -> u64 {
+        self.quality_failure_seq = self.quality_failure_seq.wrapping_add(1);
+        self.quality_failure_seq
+    }
+
+    fn next_delayed_retry_seq(&mut self) -> u64 {
+        self.delayed_retry_seq = self.delayed_retry_seq.wrapping_add(1);
+        self.delayed_retry_seq
+    }
+
+    fn evict_quality_failures_if_over_cap(&mut self) {
+        while self.quality_failures.len() > MAX_QUALITY_FAILURE_ENTRIES {
+            let Some(oldest_key) = self
+                .quality_failures
+                .iter()
+                .min_by_key(|(_, state)| state.last_updated_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.quality_failures.remove(&oldest_key);
+            self.delayed_live_retries.remove(&oldest_key);
+        }
+    }
+
+    fn evict_delayed_retries_if_over_cap(&mut self) {
+        while self.delayed_live_retries.len() > MAX_DELAYED_LIVE_RETRIES {
+            let Some(oldest_key) = self
+                .delayed_live_retries
+                .iter()
+                .min_by_key(|(_, retry)| retry.queued_seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.delayed_live_retries.remove(&oldest_key);
+        }
+    }
+
+    fn schedule_delayed_live_retry(
+        &mut self,
+        item: QueuedRealtimeItem,
+        rev_key: (u64, u64),
+        ready_at: std::time::Instant,
+    ) {
+        let queued_seq = self.next_delayed_retry_seq();
+        self.delayed_live_retries.insert(
+            item.original.clone(),
+            DelayedLiveRetry {
+                item,
+                rev_key,
+                ready_at,
+                queued_seq,
+            },
+        );
+        self.evict_delayed_retries_if_over_cap();
+    }
+
+    fn has_due_delayed_live_retry(&self, now: std::time::Instant) -> bool {
+        self.delayed_live_retries
+            .values()
+            .any(|retry| retry.ready_at <= now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn promote_due_retries(
+        &mut self,
+        proj: &TranslationProject,
+        mode: RealtimeMode,
+        ai_paused: bool,
+        current_gen: u64,
+        deleted_originals: &HashSet<String>,
+        mut get_current_rev: impl FnMut(&str) -> u64,
+        now: std::time::Instant,
+    ) -> Vec<String> {
+        if mode != RealtimeMode::LocalPlusAi || ai_paused {
+            self.delayed_live_retries.clear();
+            return Vec::new();
+        }
+        let mut due_keys: Vec<(std::time::Instant, u64, String)> = self
+            .delayed_live_retries
+            .iter()
+            .filter(|(_, retry)| retry.ready_at <= now)
+            .map(|(orig, retry)| (retry.ready_at, retry.queued_seq, orig.clone()))
+            .collect();
+        if due_keys.is_empty() {
+            return Vec::new();
+        }
+        due_keys.sort_by_key(|(ready_at, seq, _)| (*ready_at, *seq));
+
+        let locked_set: HashSet<&str> = proj
+            .entries
+            .iter()
+            .filter(|e| e.locked)
+            .map(|e| e.original.as_str())
+            .collect();
+        let translated_set: HashSet<&str> = proj
+            .entries
+            .iter()
+            .filter(|e| !e.translated.trim().is_empty())
+            .map(|e| e.original.as_str())
+            .collect();
+
+        let mut promoted = Vec::new();
+        for (_, _, orig) in due_keys {
+            let Some(retry) = self.delayed_live_retries.remove(&orig) else {
+                continue;
+            };
+            let cur_key = (current_gen, get_current_rev(&orig));
+            if retry.rev_key != cur_key {
+                if self
+                    .quality_failures
+                    .get(&orig)
+                    .is_some_and(|state| state.rev_key == retry.rev_key)
+                {
+                    self.quality_failures.remove(&orig);
+                }
+                continue;
+            }
+            if deleted_originals.contains(&orig)
+                || locked_set.contains(orig.as_str())
+                || translated_set.contains(orig.as_str())
+            {
+                self.clear_quality_failure(&orig);
+                continue;
+            }
+            if self.dispatched_in_flight.contains(&orig) || self.has_in_live(&orig) {
+                continue;
+            }
+            if self.is_live_retry_suppressed(&orig, retry.rev_key, now) {
+                continue;
+            }
+            Self::remove_from_vec(&mut self.pending_lookahead_near, &orig);
+            Self::remove_from_vec(&mut self.pending_lookahead_far, &orig);
+            Self::remove_from_vec(&mut self.pending_preload, &orig);
+            let want_dialogue = is_realtime_dialogue_priority(&orig, &retry.item.context);
+            self.queued_revs.insert(orig.clone(), retry.rev_key);
+            if want_dialogue {
+                self.pending_dialogue.push(retry.item);
+            } else {
+                self.pending_ui.push(retry.item);
+            }
+            promoted.push(orig);
+        }
+        promoted
     }
 
     fn is_live_retry_suppressed(
@@ -3762,6 +3959,7 @@ impl RealtimeTranslationQueues {
         };
         if state.rev_key != rev_key {
             self.quality_failures.remove(original);
+            self.delayed_live_retries.remove(original);
             return false;
         }
         state.live_paused || state.next_live_retry_at.is_some_and(|until| now < until)
@@ -3773,12 +3971,14 @@ impl RealtimeTranslationQueues {
         };
         if state.rev_key != rev_key {
             self.quality_failures.remove(original);
+            self.delayed_live_retries.remove(original);
             return false;
         }
         state.bg_failed || state.live_paused || state.live_failures > 0
     }
 
     fn record_bg_quality_failure(&mut self, original: &str, rev_key: (u64, u64)) {
+        let seq = self.next_quality_failure_seq();
         let entry = self
             .quality_failures
             .entry(original.to_string())
@@ -3788,6 +3988,7 @@ impl RealtimeTranslationQueues {
                 live_failures: 0,
                 next_live_retry_at: None,
                 live_paused: false,
+                last_updated_seq: seq,
             });
         if entry.rev_key != rev_key {
             *entry = QualityFailureState {
@@ -3796,10 +3997,14 @@ impl RealtimeTranslationQueues {
                 live_failures: 0,
                 next_live_retry_at: None,
                 live_paused: false,
+                last_updated_seq: seq,
             };
+            self.delayed_live_retries.remove(original);
         } else {
             entry.bg_failed = true;
+            entry.last_updated_seq = seq;
         }
+        self.evict_quality_failures_if_over_cap();
     }
 
     fn record_live_quality_failure(
@@ -3808,6 +4013,7 @@ impl RealtimeTranslationQueues {
         rev_key: (u64, u64),
         now: std::time::Instant,
     ) -> (u8, Option<Duration>, bool) {
+        let seq = self.next_quality_failure_seq();
         let entry = self
             .quality_failures
             .entry(original.to_string())
@@ -3817,6 +4023,7 @@ impl RealtimeTranslationQueues {
                 live_failures: 0,
                 next_live_retry_at: None,
                 live_paused: false,
+                last_updated_seq: seq,
             });
         if entry.rev_key != rev_key {
             *entry = QualityFailureState {
@@ -3825,19 +4032,25 @@ impl RealtimeTranslationQueues {
                 live_failures: 0,
                 next_live_retry_at: None,
                 live_paused: false,
+                last_updated_seq: seq,
             };
+            self.delayed_live_retries.remove(original);
         }
+        entry.last_updated_seq = seq;
         entry.live_failures = entry.live_failures.saturating_add(1);
         let idx = entry.live_failures.saturating_sub(1) as usize;
-        if let Some(&cooldown) = LIVE_QUALITY_RETRY_COOLDOWNS.get(idx) {
+        let result = if let Some(&cooldown) = LIVE_QUALITY_RETRY_COOLDOWNS.get(idx) {
             entry.next_live_retry_at = Some(now + cooldown);
             entry.live_paused = false;
             (entry.live_failures, Some(cooldown), false)
         } else {
             entry.next_live_retry_at = None;
             entry.live_paused = true;
+            self.delayed_live_retries.remove(original);
             (entry.live_failures, None, true)
-        }
+        };
+        self.evict_quality_failures_if_over_cap();
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3888,6 +4101,7 @@ impl RealtimeTranslationQueues {
                     && !self.has_in_live(orig)
                     && !self.is_live_retry_suppressed(orig, rev_key, now)
                 {
+                    self.delayed_live_retries.remove(orig);
                     let requeued = QueuedRealtimeItem {
                         original: orig.clone(),
                         context: item.context.clone(),
@@ -3915,11 +4129,25 @@ impl RealtimeTranslationQueues {
                     self.queued_revs.remove(orig);
                 }
                 if paused {
+                    self.delayed_live_retries.remove(orig);
                     events.push(QualityRetryEvent::LivePaused {
                         orig: orig.clone(),
                         failures,
                     });
                 } else if let Some(cd) = cooldown {
+                    if mode == RealtimeMode::LocalPlusAi && !ai_paused {
+                        self.schedule_delayed_live_retry(
+                            QueuedRealtimeItem {
+                                original: orig.clone(),
+                                context: item.context.clone(),
+                                allow_insert_on_save: false,
+                            },
+                            rev_key,
+                            now + cd,
+                        );
+                    } else {
+                        self.delayed_live_retries.remove(orig);
+                    }
                     events.push(QualityRetryEvent::LiveCooldown {
                         orig: orig.clone(),
                         failures,
@@ -3966,6 +4194,7 @@ impl RealtimeTranslationQueues {
             Self::remove_from_vec(&mut self.pending_lookahead_near, orig);
             Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
             Self::remove_from_vec(&mut self.pending_preload, orig);
+            self.delayed_live_retries.remove(orig);
             let requeued = QueuedRealtimeItem {
                 original: orig.clone(),
                 context: item.context.clone(),
@@ -4054,6 +4283,7 @@ impl RealtimeTranslationQueues {
         Self::remove_from_vec(&mut self.pending_preload, original);
         self.queued_revs.remove(original);
         self.pending_requeue_after_inflight.remove(original);
+        self.delayed_live_retries.remove(original);
     }
 
     fn has_in_live(&self, original: &str) -> bool {
@@ -4158,6 +4388,7 @@ impl RealtimeTranslationQueues {
                     .push((orig.clone(), ctx.clone()));
                 continue;
             } else if self.dispatched_in_flight.contains(orig) {
+                self.delayed_live_retries.remove(orig);
                 let cur_key = (capture_gen, get_current_rev(orig));
                 if self.inflight_revs.get(orig).copied() != Some(cur_key) {
                     // The in-flight request belongs to an older generation/revision whose result
@@ -4196,6 +4427,7 @@ impl RealtimeTranslationQueues {
                     if self.is_live_retry_suppressed(orig, cur_key, now) {
                         continue;
                     }
+                    self.delayed_live_retries.remove(orig);
                     // Promote out of any lower-priority lookahead/preload queue immediately.
                     Self::remove_from_vec(&mut self.pending_lookahead_near, orig);
                     Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
@@ -9931,5 +10163,545 @@ mod tests {
         assert_eq!(report.quality_dropped.len(), 2);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn delayed_live_rescue_fires_automatically_at_3s_then_8s_then_pauses_without_recapture() {
+        let proj = TranslationProject::new("proj-delayed-rescue", "DelayedRescue");
+        let deleted = HashSet::new();
+        let mut queues = RealtimeTranslationQueues::default();
+        let t0 = std::time::Instant::now();
+        let dlg_orig = "MV line {c[1]}one{/c}";
+        let ui_orig = "Menu {b}Save{/b}";
+        let dropped_dlg: HashSet<String> = [dlg_orig.to_string()].into_iter().collect();
+        let dropped_ui: HashSet<String> = [ui_orig.to_string()].into_iter().collect();
+
+        // Capture once (MV/MZ dialogue + Ren'Py non-say UI); no subsequent re-captures will occur.
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[
+                (dlg_orig.into(), "Window_Message.text".into()),
+                (ui_orig.into(), "renpy.text".into()),
+            ],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t0,
+        );
+
+        // Attempt #1 dialogue
+        let (k1d, r1d) = queues.pop_next_batch(true, true, 10, 12).unwrap();
+        assert_eq!(k1d, RealtimeBatchKind::LiveDialogue);
+        let (b1d, revs1d) = queues.validate_for_dispatch(r1d, 0, &deleted, |_| 0);
+        let cu1d = queues.finish_dispatched(&b1d);
+        let ev1d = queues.record_batch_outcome(
+            k1d,
+            &b1d,
+            &revs1d,
+            0,
+            0,
+            &Map::new(),
+            &dropped_dlg,
+            &cu1d,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t0,
+        );
+        assert_eq!(
+            ev1d,
+            vec![QualityRetryEvent::LiveCooldown {
+                orig: dlg_orig.to_string(),
+                failures: 1,
+                cooldown: Duration::from_secs(3),
+            }]
+        );
+
+        // Attempt #1 UI
+        let (k1u, r1u) = queues.pop_next_batch(true, true, 10, 12).unwrap();
+        assert_eq!(k1u, RealtimeBatchKind::LiveUi);
+        let (b1u, revs1u) = queues.validate_for_dispatch(r1u, 0, &deleted, |_| 0);
+        let cu1u = queues.finish_dispatched(&b1u);
+        let ev1u = queues.record_batch_outcome(
+            k1u,
+            &b1u,
+            &revs1u,
+            0,
+            0,
+            &Map::new(),
+            &dropped_ui,
+            &cu1u,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t0,
+        );
+        assert_eq!(
+            ev1u,
+            vec![QualityRetryEvent::LiveCooldown {
+                orig: ui_orig.to_string(),
+                failures: 1,
+                cooldown: Duration::from_secs(3),
+            }]
+        );
+
+        assert_eq!(queues.delayed_live_retries.len(), 2);
+        assert!(queues.pending_dialogue.is_empty());
+        assert!(queues.pending_ui.is_empty());
+
+        // Re-capture during cooldown must NOT cancel pending delayed rescue.
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[(dlg_orig.into(), "Window_Message.text".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(queues.delayed_live_retries.len(), 2);
+
+        // Before 3s: nothing promoted
+        assert!(!queues.has_due_delayed_live_retry(t0 + Duration::from_secs(2)));
+        let early = queues.promote_due_retries(
+            &proj,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(early.is_empty());
+        assert_eq!(queues.delayed_live_retries.len(), 2);
+
+        // At 3s: both promoted automatically without re-capture
+        let t1 = t0 + Duration::from_secs(3);
+        assert!(queues.has_due_delayed_live_retry(t1));
+        let promoted1 = queues.promote_due_retries(
+            &proj,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+            t1,
+        );
+        assert_eq!(promoted1.len(), 2);
+        assert!(queues.delayed_live_retries.is_empty());
+        assert_eq!(queues.pending_dialogue.len(), 1);
+        assert_eq!(queues.pending_dialogue[0].original, dlg_orig);
+        assert!(!queues.pending_dialogue[0].allow_insert_on_save);
+        assert_eq!(queues.pending_ui.len(), 1);
+        assert_eq!(queues.pending_ui[0].original, ui_orig);
+        assert!(!queues.pending_ui[0].allow_insert_on_save);
+
+        // UI rescue #1 succeeds -> cleared cleanly
+        let (k2d, r2d) = queues.pop_next_batch(true, true, 10, 12).unwrap();
+        let (b2d, revs2d) = queues.validate_for_dispatch(r2d, 0, &deleted, |_| 0);
+        let cu2d = queues.finish_dispatched(&b2d);
+        let ev2d = queues.record_batch_outcome(
+            k2d,
+            &b2d,
+            &revs2d,
+            0,
+            0,
+            &Map::new(),
+            &dropped_dlg,
+            &cu2d,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t1,
+        );
+        assert_eq!(
+            ev2d,
+            vec![QualityRetryEvent::LiveCooldown {
+                orig: dlg_orig.to_string(),
+                failures: 2,
+                cooldown: Duration::from_secs(8),
+            }]
+        );
+        let (k2u, r2u) = queues.pop_next_batch(true, true, 10, 12).unwrap();
+        let (b2u, revs2u) = queues.validate_for_dispatch(r2u, 0, &deleted, |_| 0);
+        let cu2u = queues.finish_dispatched(&b2u);
+        let mut ui_saved = Map::new();
+        ui_saved.insert(ui_orig.to_string(), Value::String("界面{b}标签{/b}".into()));
+        let _ = queues.record_batch_outcome(
+            k2u,
+            &b2u,
+            &revs2u,
+            0,
+            0,
+            &ui_saved,
+            &HashSet::new(),
+            &cu2u,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t1,
+        );
+        assert!(!queues.quality_failures.contains_key(ui_orig));
+        assert!(!queues.delayed_live_retries.contains_key(ui_orig));
+
+        // Before +8s: dialogue not promoted
+        let before_t2 = t1 + Duration::from_secs(7);
+        assert!(queues
+            .promote_due_retries(
+                &proj,
+                RealtimeMode::LocalPlusAi,
+                false,
+                0,
+                &deleted,
+                |_| 0,
+                before_t2,
+            )
+            .is_empty());
+
+        // At +8s: dialogue promoted automatically for rescue #2
+        let t2 = t1 + Duration::from_secs(8);
+        let promoted2 = queues.promote_due_retries(
+            &proj,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+            t2,
+        );
+        assert_eq!(promoted2, vec![dlg_orig.to_string()]);
+        assert_eq!(queues.pending_dialogue.len(), 1);
+
+        // Failure #3 pauses and clears delayed rescue permanently for this rev_key
+        let (k3, r3) = queues.pop_next_batch(true, true, 10, 12).unwrap();
+        let (b3, revs3) = queues.validate_for_dispatch(r3, 0, &deleted, |_| 0);
+        let cu3 = queues.finish_dispatched(&b3);
+        let ev3 = queues.record_batch_outcome(
+            k3,
+            &b3,
+            &revs3,
+            0,
+            0,
+            &Map::new(),
+            &dropped_dlg,
+            &cu3,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t2,
+        );
+        assert_eq!(
+            ev3,
+            vec![QualityRetryEvent::LivePaused {
+                orig: dlg_orig.to_string(),
+                failures: 3,
+            }]
+        );
+        assert!(queues.delayed_live_retries.is_empty());
+        assert!(queues
+            .promote_due_retries(
+                &proj,
+                RealtimeMode::LocalPlusAi,
+                false,
+                0,
+                &deleted,
+                |_| 0,
+                t2 + Duration::from_secs(120),
+            )
+            .is_empty());
+        assert!(queues.pending_dialogue.is_empty());
+
+        // Dedupe: if enqueue_live_captured_at re-enqueues after cooldown expires, promote_due_retries is a no-op
+        let orig_dedupe = "Dedupe line {i}x{/i}";
+        let dropped_dedupe: HashSet<String> = [orig_dedupe.to_string()].into_iter().collect();
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[(orig_dedupe.into(), "tyrano.text".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t2,
+        );
+        let (kd, rd) = queues.pop_next_batch(true, true, 10, 12).unwrap();
+        let (bd, revsd) = queues.validate_for_dispatch(rd, 0, &deleted, |_| 0);
+        let cud = queues.finish_dispatched(&bd);
+        let _ = queues.record_batch_outcome(
+            kd,
+            &bd,
+            &revsd,
+            0,
+            0,
+            &Map::new(),
+            &dropped_dedupe,
+            &cud,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t2,
+        );
+        assert!(queues.delayed_live_retries.contains_key(orig_dedupe));
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[(orig_dedupe.into(), "tyrano.text".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t2 + Duration::from_secs(3),
+        );
+        assert!(!queues.delayed_live_retries.contains_key(orig_dedupe));
+        assert_eq!(queues.pending_dialogue.len(), 1);
+        let deduped = queues.promote_due_retries(
+            &proj,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+            t2 + Duration::from_secs(3),
+        );
+        assert!(deduped.is_empty());
+        assert_eq!(queues.pending_dialogue.len(), 1);
+    }
+
+    #[test]
+    fn delayed_live_rescue_guards_pause_clear_and_item_state() {
+        let t0 = std::time::Instant::now();
+        let ready = t0 + Duration::from_secs(3);
+        let make_retry = |queues: &mut RealtimeTranslationQueues, orig: &str, rev_key: (u64, u64)| {
+            let _ = queues.record_live_quality_failure(orig, rev_key, t0);
+            queues.schedule_delayed_live_retry(
+                QueuedRealtimeItem {
+                    original: orig.to_string(),
+                    context: "srpg.message".to_string(),
+                    allow_insert_on_save: false,
+                },
+                rev_key,
+                ready,
+            );
+        };
+
+        // ai_paused and non-LocalPlusAi modes clear delayed retries and promote nothing
+        let proj_empty = TranslationProject::new("proj-guards", "Guards");
+        let mut q = RealtimeTranslationQueues::default();
+        make_retry(&mut q, "PausedItem", (0, 0));
+        assert!(q
+            .promote_due_retries(
+                &proj_empty,
+                RealtimeMode::LocalPlusAi,
+                true,
+                0,
+                &HashSet::new(),
+                |_| 0,
+                ready,
+            )
+            .is_empty());
+        assert!(q.delayed_live_retries.is_empty());
+        assert!(q.pending_dialogue.is_empty());
+
+        make_retry(&mut q, "LocalOnlyItem", (0, 0));
+        assert!(q
+            .promote_due_retries(
+                &proj_empty,
+                RealtimeMode::LocalOnly,
+                false,
+                0,
+                &HashSet::new(),
+                |_| 0,
+                ready,
+            )
+            .is_empty());
+        assert!(q.delayed_live_retries.is_empty());
+
+        // clear_all clears delayed retries
+        make_retry(&mut q, "ClearedItem", (0, 0));
+        q.clear_all();
+        assert!(q.delayed_live_retries.is_empty());
+        assert!(q.quality_failures.is_empty());
+
+        // Individual guards: stale rev, stale gen, deleted, locked, translated, in-flight, already queued, bg dedupe, eligible
+        let mut proj = TranslationProject::new("proj-guards", "Guards");
+        proj.entries = vec![
+            TranslationEntry {
+                original: "LockedItem".into(),
+                translated: String::new(),
+                context: "srpg.message".into(),
+                status: TranslationStatus::Untranslated,
+                locked: true,
+                warning: None,
+                updated_at: 0,
+            },
+            TranslationEntry {
+                original: "TranslatedItem".into(),
+                translated: "已有译文".into(),
+                context: "srpg.message".into(),
+                status: TranslationStatus::Reviewed,
+                locked: false,
+                warning: None,
+                updated_at: 0,
+            },
+        ];
+        for orig in [
+            "StaleRev",
+            "DeletedItem",
+            "LockedItem",
+            "TranslatedItem",
+            "InFlightItem",
+            "QueuedLiveItem",
+            "BgDupItem",
+            "EligibleItem",
+        ] {
+            make_retry(&mut q, orig, (1, 0));
+        }
+        q.dispatched_in_flight.insert("InFlightItem".into());
+        q.pending_dialogue.push(QueuedRealtimeItem {
+            original: "QueuedLiveItem".into(),
+            context: "srpg.message".into(),
+            allow_insert_on_save: false,
+        });
+        q.pending_lookahead_near.push(QueuedRealtimeItem {
+            original: "BgDupItem".into(),
+            context: "srpg.message".into(),
+            allow_insert_on_save: true,
+        });
+        let deleted: HashSet<String> = ["DeletedItem".into()].into_iter().collect();
+
+        let promoted = q.promote_due_retries(
+            &proj,
+            RealtimeMode::LocalPlusAi,
+            false,
+            1,
+            &deleted,
+            |orig| if orig == "StaleRev" { 1 } else { 0 },
+            ready,
+        );
+        assert_eq!(promoted, vec!["BgDupItem".to_string(), "EligibleItem".to_string()]);
+        assert!(q.delayed_live_retries.is_empty());
+        assert!(q.pending_lookahead_near.is_empty());
+        assert!(!q.quality_failures.contains_key("StaleRev"));
+        assert!(!q.quality_failures.contains_key("DeletedItem"));
+        assert!(!q.quality_failures.contains_key("LockedItem"));
+        assert!(!q.quality_failures.contains_key("TranslatedItem"));
+        assert_eq!(
+            q.pending_dialogue
+                .iter()
+                .map(|it| it.original.as_str())
+                .collect::<Vec<_>>(),
+            vec!["QueuedLiveItem", "BgDupItem", "EligibleItem"]
+        );
+
+        // Generation mismatch also drops delayed retry
+        make_retry(&mut q, "StaleGen", (1, 0));
+        assert!(q
+            .promote_due_retries(
+                &proj,
+                RealtimeMode::LocalPlusAi,
+                false,
+                2,
+                &HashSet::new(),
+                |_| 0,
+                ready,
+            )
+            .is_empty());
+        assert!(q.delayed_live_retries.is_empty());
+        assert!(!q.quality_failures.contains_key("StaleGen"));
+
+        // Live failure recorded under ai_paused=true does NOT schedule delayed rescue
+        let orig_paused = "DropWhilePaused";
+        let _ = q.enqueue_live_captured_at(
+            &proj,
+            &[(orig_paused.into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            2,
+            |_| 0,
+            t0,
+        );
+        let (kp, rp) = q.pop_next_batch(true, true, 10, 12).unwrap();
+        let (bp, revsp) = q.validate_for_dispatch(rp, 2, &HashSet::new(), |_| 0);
+        let cup = q.finish_dispatched(&bp);
+        let _ = q.record_batch_outcome(
+            kp,
+            &bp,
+            &revsp,
+            2,
+            2,
+            &Map::new(),
+            &[orig_paused.to_string()].into_iter().collect(),
+            &cup,
+            RealtimeMode::LocalPlusAi,
+            true,
+            |_| 0,
+            t0,
+        );
+        assert!(!q.delayed_live_retries.contains_key(orig_paused));
+    }
+
+    #[test]
+    fn quality_failures_and_delayed_retries_are_capped_with_oldest_eviction() {
+        let mut queues = RealtimeTranslationQueues::default();
+        let t0 = std::time::Instant::now();
+
+        // Insert MAX_QUALITY_FAILURE_ENTRIES entries via record_live_quality_failure + delayed retry
+        for i in 0..MAX_QUALITY_FAILURE_ENTRIES {
+            let key = format!("line-{i}");
+            let _ = queues.record_live_quality_failure(&key, (0, 0), t0);
+            queues.schedule_delayed_live_retry(
+                QueuedRealtimeItem {
+                    original: key,
+                    context: "renpy.say".into(),
+                    allow_insert_on_save: false,
+                },
+                (0, 0),
+                t0 + Duration::from_secs(3),
+            );
+        }
+        assert_eq!(queues.quality_failures.len(), MAX_QUALITY_FAILURE_ENTRIES);
+        assert_eq!(queues.delayed_live_retries.len(), MAX_DELAYED_LIVE_RETRIES);
+
+        // Refresh line-0 so line-1 becomes oldest-updated
+        let _ = queues.record_live_quality_failure("line-0", (0, 0), t0);
+
+        // Adding 50 more entries via record_bg_quality_failure must stay within cap and evict oldest (starting at line-1)
+        for i in MAX_QUALITY_FAILURE_ENTRIES..(MAX_QUALITY_FAILURE_ENTRIES + 50) {
+            let key = format!("line-{i}");
+            queues.record_bg_quality_failure(&key, (0, 0));
+        }
+        assert_eq!(queues.quality_failures.len(), MAX_QUALITY_FAILURE_ENTRIES);
+        assert!(queues.quality_failures.contains_key("line-0"));
+        for i in 1..=50 {
+            let evicted = format!("line-{i}");
+            assert!(
+                !queues.quality_failures.contains_key(&evicted),
+                "expected {evicted} to be evicted from quality_failures"
+            );
+            assert!(
+                !queues.delayed_live_retries.contains_key(&evicted),
+                "expected {evicted} to be evicted from delayed_live_retries"
+            );
+        }
+        assert!(queues.quality_failures.contains_key("line-51"));
+        assert!(queues.delayed_live_retries.contains_key("line-51"));
+
+        // Direct delayed_live_retries overflow also stays capped and evicts oldest queued_seq
+        let mut q2 = RealtimeTranslationQueues::default();
+        for i in 0..(MAX_DELAYED_LIVE_RETRIES + 25) {
+            let key = format!("retry-{i}");
+            q2.schedule_delayed_live_retry(
+                QueuedRealtimeItem {
+                    original: key,
+                    context: "renpy.say".into(),
+                    allow_insert_on_save: false,
+                },
+                (0, 0),
+                t0 + Duration::from_secs(3),
+            );
+        }
+        assert_eq!(q2.delayed_live_retries.len(), MAX_DELAYED_LIVE_RETRIES);
+        assert!(!q2.delayed_live_retries.contains_key("retry-0"));
+        assert!(!q2.delayed_live_retries.contains_key("retry-24"));
+        assert!(q2.delayed_live_retries.contains_key("retry-25"));
     }
 }
