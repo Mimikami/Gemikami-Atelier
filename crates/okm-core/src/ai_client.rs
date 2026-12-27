@@ -984,13 +984,15 @@ pub fn describe_renpy_markup_mismatch(
 fn collect_repeated_paired_tag_hint(items: &[BatchTranslateItem]) -> Option<String> {
     let mut item_notes: Vec<String> = Vec::new();
     for item in items {
-        let info = parse_renpy_markup(&item.original, !is_renpy_context(&item.context));
-        let paired = paired_tag_names(&info.tags);
+        let is_renpy = is_renpy_context(&item.context);
+        let info = parse_renpy_markup(&item.original, !is_renpy);
+        let tags = filter_renpy_tags_for_mode(&info.tags, is_renpy);
+        let paired = paired_tag_names(&tags);
         if paired.is_empty() {
             continue;
         }
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for tok in &info.tags {
+        for tok in &tags {
             if let Some((false, name)) = parse_tag_name(tok) {
                 if paired.contains(&name) {
                     *counts.entry(name).or_insert(0) += 1;
@@ -4794,6 +4796,8 @@ pub async fn translate_batch_with_roster(
                     } else {
                         round2_tr_for_log = Some(new_tr);
                     }
+                } else {
+                    repaired_new_fallback = Some((new_tr, new_name_viol));
                 }
             }
             if let Some(existing_tr) = translations.get(&item.index).cloned() {
@@ -7043,6 +7047,26 @@ mod tests {
         let (sys_multi, _) =
             build_batch_prompts("p", "en", "zh-CN", &multi_items, &HashMap::new());
         assert!(sys_multi.contains("键 2 含 {b}...{/b}×2、{u}...{/u}×2"));
+
+        // Non-Ren'Py non-control braces must NOT trigger the repeated-tag hint
+        let non_renpy_literal = vec![BatchTranslateItem {
+            index: 0,
+            original: "{备注}甲{/备注} 和 {备注}乙{/备注}".into(),
+            context: "mvmz.dialogue".into(),
+        }];
+        let (sys_non_renpy_lit, _) =
+            build_batch_prompts("p", "en", "zh-CN", &non_renpy_literal, &HashMap::new());
+        assert!(!sys_non_renpy_lit.contains("重复成对格式标签精确计数提示"));
+
+        // Non-Ren'Py real control formatting tags still trigger the hint
+        let non_renpy_ctrl = vec![BatchTranslateItem {
+            index: 0,
+            original: "{i}one{/i} and {i}two{/i}".into(),
+            context: "mvmz.dialogue".into(),
+        }];
+        let (sys_non_renpy_ctrl, _) =
+            build_batch_prompts("p", "en", "zh-CN", &non_renpy_ctrl, &HashMap::new());
+        assert!(sys_non_renpy_ctrl.contains("键 0 含 {i}...{/i}×2"));
     }
 
     #[test]
@@ -7175,5 +7199,58 @@ mod tests {
             !out.translations.contains_key(&0),
             "repaired markup that still leaks kana must be dropped by full quality check"
         );
+    }
+
+    #[tokio::test]
+    async fn translate_batch_with_roster_falls_back_to_clean_round2_with_name_violation_when_round1_corrupt() {
+        let (base_url, calls) = spawn_mock_ai_server(move |idx, _body| {
+            if idx == 0 {
+                // Round 1: unrepairable missing {i}...{/i} pair
+                (
+                    200,
+                    r#"{"choices":[{"message":{"content":"{\"0\":\"{i}Alice{/i}回家{i}哭{/i}了。\"}"}}]}"#.to_string(),
+                )
+            } else {
+                // Round 2: all 3 {i}...{/i} pairs valid, only translates roster name Alice -> 爱丽丝
+                (
+                    200,
+                    r#"{"choices":[{"message":{"content":"{\"0\":\"{i}爱丽丝{/i}回家{i}哭{/i}得{i}很伤心{/i}。\"}"}}]}"#.to_string(),
+                )
+            }
+        })
+        .await;
+        let provider = sample_provider(AiProtocol::OpenAiCompatible, &base_url, "mock-model");
+        let items = vec![BatchTranslateItem {
+            index: 0,
+            original: "{i}Alice{/i} went home and {i}cried{/i} {i}hard{/i}.".into(),
+            context: "renpy.say".into(),
+        }];
+        let out = translate_batch_with_roster(
+            &provider,
+            "sk-test",
+            "sys",
+            "en",
+            "zh-CN",
+            &items,
+            &HashMap::new(),
+            &[],
+            "rpg",
+            true,
+            &["Alice".to_string()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let tr = out
+            .translations
+            .get(&0)
+            .expect("clean round-2 markup with name warning must beat dropping unrepairable round-1");
+        assert_eq!(tr, "{i}爱丽丝{/i}回家{i}哭{/i}得{i}很伤心{/i}。");
+        let warn = out
+            .warnings
+            .get(&0)
+            .expect("expected character_name_translated warning");
+        assert!(warn.contains("character_name_translated"), "got: {warn}");
+        assert!(warn.contains("Alice"), "got: {warn}");
     }
 }
