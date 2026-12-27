@@ -995,6 +995,12 @@ def _apply_pure_interp_post_sub(t_obj, r, capture=True):
     cur_val = getattr(t_obj, "text", None)
     cur_str, kind = _extract_single_text_str(cur_val)
     if cur_str is None:
+        try:
+            t_obj._okm_post_sub_orig = cur_val
+            t_obj._okm_post_sub_tr = None
+            t_obj._okm_applied_tr = None
+        except Exception:
+            pass
         return False
     if _should_skip_pure_interp_text(cur_str):
         try:
@@ -1171,6 +1177,7 @@ def _is_untranslated_lookahead_candidate(raw):
         or _is_known_translated_output(txt)
         or _is_pure_renpy_interp_or_tags(stripped)
         or _is_renpy_file_time_text(txt)
+        or _is_url_text(txt)
     ):
         return False
     if len(stripped) == 1 and ord(stripped) < 128:
@@ -3865,6 +3872,38 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                             any_changed = True
                             widgets_hit += 1
                             invalidated_ids.add(id(t_obj))
+                    elif ps_tr is not None and ps_orig is not None and _text_equals(cur_t, ps_tr):
+                        try:
+                            t_obj.text = ps_orig
+                            t_obj._okm_post_sub_tr = None
+                            t_obj._okm_applied_tr = None
+                        except Exception:
+                            continue
+                        try:
+                            t_obj.dirty = True
+                        except Exception:
+                            pass
+                        prev_hook = _TRANS["in_hook"]
+                        _TRANS["in_hook"] = True
+                        try:
+                            if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
+                                t_obj.kill_layout()
+                            if hasattr(t_obj, "update") and callable(t_obj.update):
+                                t_obj.update()
+                        finally:
+                            _TRANS["in_hook"] = prev_hook
+                        if callable(invalidate_fn):
+                            invalidate_fn(t_obj)
+                        if callable(redraw_fn):
+                            redraw_fn(t_obj, 0)
+                        any_changed = True
+                        widgets_hit += 1
+                        invalidated_ids.add(id(t_obj))
+                        if allow_capture and from_tree:
+                            if _screen_text_needs_capture(base_str) and not _is_pure_target_chinese(base_str):
+                                if len(_TRANS["captured"]) < _TRANS["max_captured"]:
+                                    _TRANS["captured_set"].add(base_str)
+                                    _TRANS["captured"].append({"original": base_str, "context": "renpy.screen"})
                     elif allow_capture and from_tree:
                         if _screen_text_needs_capture(base_str) and not _is_pure_target_chinese(base_str):
                             if len(_TRANS["captured"]) < _TRANS["max_captured"]:
@@ -4592,6 +4631,7 @@ def _install_translation_hooks():
                         and not getattr(self, "tokenized", False)
                         and not kwargs.get("tokenized", False)
                         and not getattr(self, "locked", False)
+                        and not kwargs.get("locked", False)
                         and _is_pure_interp_text_arg(raw_text)
                     )
                     try:
@@ -4679,6 +4719,8 @@ def _install_translation_hooks():
                         pass
                 is_pure_interp = False
                 if not _TRANS["in_hook"]:
+                    if getattr(self, "locked", False):
+                        return orig_set_text(self, text, *args, **kwargs)
                     if hasattr(self, "_okm_orig_end"):
                         try:
                             delattr(self, "_okm_orig_end")
@@ -4758,22 +4800,23 @@ def _install_translation_hooks():
                         else:
                             changed_by_orig = not _text_equals(cur_after, baseline_cmp)
                         if upd_arg is False:
-                            if not changed_by_orig:
+                            if not changed_by_orig or _text_equals(cur_after, baseline_cmp):
                                 if restored_for_call:
                                     try:
                                         self.text = cur_before
                                     except Exception:
                                         pass
-                            elif restored_for_call and _text_equals(cur_after, prev_ps_orig):
-                                try:
-                                    self.text = cur_before
-                                except Exception:
-                                    pass
                             elif _TRANS["enabled"]:
                                 prev_hook = _TRANS["in_hook"]
                                 _TRANS["in_hook"] = True
                                 try:
-                                    _apply_pure_interp_post_sub(self, r, capture=True)
+                                    if _apply_pure_interp_post_sub(self, r, capture=True):
+                                        try:
+                                            self.dirty = True
+                                        except Exception:
+                                            pass
+                                        if hasattr(self, "kill_layout") and callable(self.kill_layout):
+                                            self.kill_layout()
                                 finally:
                                     _TRANS["in_hook"] = prev_hook
                             else:

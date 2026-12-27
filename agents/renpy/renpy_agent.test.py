@@ -3495,7 +3495,7 @@ def _test_string_translator_and_pure_interp():
             def update(self):
                 self.update_calls += 1
                 s = self.text[0] if isinstance(self.text, list) and self.text else renpy_agent._safe_text(self.text)
-                self._cached_size = (len(s) * 10, 20)
+                self._cached_size = (len(s) * 10 if isinstance(s, renpy_agent._TEXT_TYPE) else 0, 20)
 
             def get_size(self):
                 if self._cached_size is None:
@@ -3577,7 +3577,8 @@ def _test_string_translator_and_pure_interp():
         assert renpy_agent._TRANS["dict_src_is_jp"] is False
 
         # Pre-bound __() bypasses translate_string monkey-patch, caught by StringTranslator.translate!
-        assert prebound_dunder("Position: Bent over your desk") == u"姿势：趴在你的书桌上" or prebound_dunder("Position: Bent over your desk") == u"姿势：趴在桌子上"
+        # Must return the translation of orig_stl_tr's output ("RU: Position"), NOT raw old.
+        assert prebound_dunder("Position: Bent over your desk") == u"姿势：趴在桌子上"
         assert prebound_dunder("Hover label") == u"悬停标签"
         assert None not in tr_strings
 
@@ -3675,12 +3676,98 @@ def _test_string_translator_and_pure_interp():
         assert t_tip.update_calls > upd0
         assert len(redraw_log) > rd0
 
-        # locked=True skips mutation in hooked_set_text
+        # locked=True skips mutation in hooked_set_text AND preserves pure-interp metadata
         t_tip.locked = True
         tt.value = "Open Inventory"
         assert t_tip.set_text("[tt.value]", scope={"tt": tt}, substitute=True, update=True) is False
         assert t_tip.text == [u"姿势：跪着"]
+        assert t_tip._okm_is_pure_interp is True
+        assert t_tip._okm_post_sub_orig == ["Position: Kneeling"]
+        assert t_tip._okm_post_sub_tr == [u"姿势：跪着"]
         t_tip.locked = False
+
+        # Non-restored update=False probe (previous value untranslated, orig_set_text returns True
+        # without mutating self.text) must NOT mutate self.text or capture the stale text.
+        renpy_agent._TRANS["captured"] = []
+        renpy_agent._TRANS["captured_set"] = set()
+        tt_probe = _types.SimpleNamespace(value="Probe Untranslated")
+        t_probe = _PureText("[tt.value]", scope={"tt": tt_probe}, substitute=True)
+        assert t_probe.text == ["Probe Untranslated"]
+        assert t_probe._okm_post_sub_tr is None
+        renpy_agent._TRANS["dict"]["Probe Untranslated"] = u"不应该在探针中替换"
+        try:
+            tt_probe.value = "Position: Kneeling"
+            assert t_probe.set_text("[tt.value]", scope={"tt": tt_probe}, substitute=True, update=False) is True
+            assert t_probe.text == ["Probe Untranslated"]
+            assert t_probe._okm_post_sub_tr is None
+        finally:
+            renpy_agent._TRANS["dict"].pop("Probe Untranslated", None)
+
+        # update=False when orig_set_text DOES mutate self.text translates & invalidates layout without calling update()
+        class _MutatingProbeText(object):
+            def __init__(self, text, slow=None, scope=None, substitute=None, **kwargs):
+                self.substitute = True if substitute is None else substitute
+                self.tokenized = kwargs.get("tokenized", False)
+                self.locked = kwargs.get("locked", False)
+                self.style = _types.SimpleNamespace(name="", font="DejaVuSans.ttf")
+                self.text = None
+                self.dirty = False
+                self.update_calls = 0
+                self.kill_calls = 0
+                self.set_text_calls = 0
+                self.set_text(text, scope=scope, substitute=self.substitute, update=True)
+            def set_text(self, text, scope=None, substitute=False, update=True):
+                self.set_text_calls += 1
+                if self.locked:
+                    return False
+                val = scope["tt"].value if (substitute and text == "[tt.value]" and scope and "tt" in scope) else text
+                new_t = [val]
+                if new_t == self.text:
+                    return False
+                self.text = new_t
+                if update:
+                    self.dirty = True
+                    self.update()
+                return True
+            def kill_layout(self):
+                self.kill_calls += 1
+            def update(self):
+                self.update_calls += 1
+        saved_hooked_mp = renpy_agent._TRANS["hooked"]
+        fake_text_mod.Text = _MutatingProbeText
+        renpy_agent._TRANS["hooked"] = False
+        renpy_agent._install_translation_hooks()
+        tt_mp = _types.SimpleNamespace(value="Open Inventory")
+        t_mp = _MutatingProbeText("[tt.value]", scope={"tt": tt_mp}, substitute=True)
+        assert t_mp.text == [u"打开物品栏"]
+        t_mp.dirty = False
+        mp_u0 = t_mp.update_calls
+        mp_k0 = t_mp.kill_calls
+        tt_mp.value = "Close Menu"
+        assert t_mp.set_text("[tt.value]", scope={"tt": tt_mp}, substitute=True, update=False) is True
+        assert t_mp.text == [u"关闭菜单"]
+        assert t_mp.dirty is True
+        assert t_mp.kill_calls > mp_k0
+        assert t_mp.update_calls == mp_u0
+        fake_text_mod.Text = _PureText
+        renpy_agent._TRANS["hooked"] = saved_hooked_mp
+
+        # Transition from translated string to non-string clears _okm_post_sub_* so toggle-OFF won't restore stale text
+        tt_none = _types.SimpleNamespace(value="Open Inventory")
+        t_none = _PureText("[tt.value]", scope={"tt": tt_none}, substitute=True)
+        assert t_none.text == [u"打开物品栏"]
+        tt_none.value = None
+        assert t_none.set_text("[tt.value]", scope={"tt": tt_none}, substitute=True, update=True) is True
+        assert t_none.text == [None]
+        assert t_none._okm_post_sub_tr is None
+        renpy_agent._TRANS["enabled"] = False
+        renpy_agent._do_live_refresh(fake_r, force_restart=False, allow_capture=False)
+        assert t_none.text == [None]
+        renpy_agent._TRANS["enabled"] = True
+
+        # locked=True kwarg on __init__ does not mark _okm_is_pure_interp
+        t_init_locked = _PureText("[tt.value]", scope={"tt": tt}, substitute=True, locked=True)
+        assert t_init_locked._okm_is_pure_interp is False
 
         # Py7 set_text returning None (unchanged and changed)
         class _Py7Text(_PureText):
@@ -3796,6 +3883,20 @@ def _test_string_translator_and_pure_interp():
         assert t_live.text == ["Dynamic Tip"]
         assert t_live.set_text_calls == st_before
         renpy_agent._TRANS["enabled"] = True
+
+        # _do_live_refresh rolls back stale translation when entry is removed while enabled=True
+        renpy_agent._do_live_refresh(fake_r, force_restart=False, allow_capture=False)
+        assert t_live.text == [u"动态提示"]
+        renpy_agent._TRANS["dict"].pop("Dynamic Tip", None)
+        renpy_agent._do_live_refresh(fake_r, force_restart=False, allow_capture=False)
+        assert t_live.text == ["Dynamic Tip"]
+        assert t_live._okm_post_sub_tr is None
+        assert t_live.set_text_calls == st_before
+
+        # _is_untranslated_lookahead_candidate skips URLs (including tag-wrapped URLs)
+        assert renpy_agent._is_untranslated_lookahead_candidate("https://example.com/a") is False
+        assert renpy_agent._is_untranslated_lookahead_candidate("{a=https://example.com}https://example.com{/a}") is False
+        assert renpy_agent._is_untranslated_lookahead_candidate("Hello lookahead") is True
 
         # URL filtering & cast_names / custom_names / "Mary & Louise" filtering
         renpy_agent._TRANS["cast_names_lower"].update(["mary", "louise"])
