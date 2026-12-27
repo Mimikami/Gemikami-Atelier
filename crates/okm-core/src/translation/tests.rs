@@ -1397,12 +1397,22 @@ use super::mvmz_extract::extract_json_value_recursive;
             warning: None,
             updated_at: 1,
         });
+        proj.entries.push(TranslationEntry {
+            original: "{{ok}".into(),
+            translated: "{{好}}".into(),
+            context: "renpy.say".into(),
+            status: TranslationStatus::Machine,
+            locked: false,
+            warning: None,
+            updated_at: 1,
+        });
         let (repaired, cleared) = heal_corrupted_renpy_markup_entries(&mut proj);
         assert_eq!(repaired, 0);
-        assert_eq!(cleared, 3);
+        assert_eq!(cleared, 4);
         assert_eq!(proj.entries[0].translated, "");
         assert_eq!(proj.entries[1].translated, "");
         assert_eq!(proj.entries[2].translated, "");
         assert_eq!(proj.entries[3].translated, "分数：+10% 分数，100% 诚实");
         assert_eq!(proj.entries[4].translated, r"菜单 \{foo\}");
+        assert_eq!(proj.entries[5].translated, "");
     }

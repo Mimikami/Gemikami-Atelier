@@ -703,7 +703,7 @@ struct RenpyMarkupInfo {
     unclosed_open_braces: bool,
     #[allow(dead_code)]
     stray_close_brackets: bool,
-    stray_close_braces: bool,
+    stray_close_braces: usize,
     escaped_double_brackets: usize,
     escaped_double_braces: usize,
 }
@@ -791,7 +791,7 @@ fn parse_renpy_markup(text: &str, skip_backslash_codes: bool) -> RenpyMarkupInfo
             }
             if ch == '}' {
                 if tg_depth == 0 {
-                    info.stray_close_braces = true;
+                    info.stray_close_braces += 1;
                 } else {
                     tg_depth -= 1;
                     if tg_depth == 0 {
@@ -1089,7 +1089,7 @@ pub fn describe_renpy_markup_mismatch(
     }
 
     if strict_no_extra {
-        if t.stray_close_braces && !o.stray_close_braces {
+        if t.stray_close_braces > o.stray_close_braces {
             reasons.push("存在多余的右花括号 }".to_string());
         }
         let o_pct = extract_python_format_specs(original);
@@ -1199,7 +1199,7 @@ pub fn check_renpy_markup_safety(
     }
 
     if strict_no_extra {
-        if t.stray_close_braces && !o.stray_close_braces {
+        if t.stray_close_braces > o.stray_close_braces {
             return Some("存在多余的右花括号 }".into());
         }
         let o_pct = extract_python_format_specs(original);
@@ -1230,7 +1230,7 @@ pub fn try_repair_renpy_markup_for_mode(
     let mut t = parse_renpy_markup(translated, skip_bs);
     if (t.unclosed_open_brackets && !o.unclosed_open_brackets)
         || (t.unclosed_open_braces && !o.unclosed_open_braces)
-        || (strict && t.stray_close_braces && !o.stray_close_braces)
+        || (strict && t.stray_close_braces > o.stray_close_braces)
     {
         return None;
     }
@@ -1253,6 +1253,7 @@ pub fn try_repair_renpy_markup_for_mode(
                     t = parse_renpy_markup(&repaired, skip_bs);
                     if (t.unclosed_open_brackets && !o.unclosed_open_brackets)
                         || (t.unclosed_open_braces && !o.unclosed_open_braces)
+                        || (strict && t.stray_close_braces > o.stray_close_braces)
                     {
                         return None;
                     }
@@ -1274,6 +1275,7 @@ pub fn try_repair_renpy_markup_for_mode(
                     t = parse_renpy_markup(&repaired, skip_bs);
                     if (t.unclosed_open_brackets && !o.unclosed_open_brackets)
                         || (t.unclosed_open_braces && !o.unclosed_open_braces)
+                        || (strict && t.stray_close_braces > o.stray_close_braces)
                     {
                         return None;
                     }
@@ -6866,7 +6868,7 @@ mod tests {
 
         let info_brace = parse_renpy_markup("{{ok}", false);
         assert_eq!(info_brace.escaped_double_braces, 1);
-        assert!(info_brace.stray_close_braces);
+        assert_eq!(info_brace.stray_close_braces, 1);
         assert!(!info_brace.unclosed_open_braces);
         assert!(check_renpy_markup_safety("{{ok}", "{{好} {未闭合", true).is_some());
 
@@ -7408,7 +7410,7 @@ mod tests {
         // Non-Ren'Py RPG Maker mode (skip_backslash_codes=true) STILL skips \{ and \}
         let rpg = parse_renpy_markup(r"Menu \{foo\}", true);
         assert!(rpg.tags.is_empty());
-        assert!(!rpg.stray_close_braces);
+        assert_eq!(rpg.stray_close_braces, 0);
         assert_eq!(
             check_renpy_markup_safety(r"Menu \{foo\}", r"菜单 \{foo\}", false),
             None
@@ -7421,6 +7423,8 @@ mod tests {
             .contains("多余的右花括号"));
         assert_eq!(try_repair_renpy_markup_for_mode("Hello", "你好}", true), None);
         assert_eq!(check_renpy_markup_safety("{{ok}", "{{好}", true), None);
+        assert!(check_renpy_markup_safety("{{ok}", "{{好}}", true).is_some());
+        assert_eq!(try_repair_renpy_markup_for_mode("{{ok}", "{好}}", true), None);
 
         // 3. Empty {} rejected in strict mode
         assert!(check_renpy_markup_safety("Hello", "你好 {}", true).is_some());
