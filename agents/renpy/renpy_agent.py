@@ -1846,19 +1846,22 @@ def _safe_getattr(obj, name, default=None):
 def _safe_hasattr(obj, name):
     if obj is None:
         return False
-    if type(obj).__name__ == "Persistent":
+    name_txt = _safe_text(name) if isinstance(name, (_TEXT_TYPE, bytes)) else ""
+    is_dunder = len(name_txt) >= 4 and name_txt.startswith("__") and name_txt.endswith("__")
+    if not is_dunder:
+        if type(obj).__name__ == "Persistent":
+            try:
+                d = _safe_getattr(obj, "__dict__", None)
+                if isinstance(d, dict):
+                    return name in d
+            except Exception:
+                return False
         try:
-            d = _safe_getattr(obj, "__dict__", None)
-            if isinstance(d, dict):
-                return name in d
+            cls_hasattr = _safe_getattr(type(obj), "_hasattr", None)
+            if callable(cls_hasattr):
+                return bool(cls_hasattr(obj, name))
         except Exception:
-            return False
-    try:
-        cls_hasattr = _safe_getattr(type(obj), "_hasattr", None)
-        if callable(cls_hasattr):
-            return bool(cls_hasattr(obj, name))
-    except Exception:
-        pass
+            pass
     try:
         getattr(obj, name)
         return True
@@ -1895,7 +1898,7 @@ def _get_renpy_version_str(r):
 
 
 def _cp_to_text(cp):
-    if cp <= 0xFFFF:
+    if cp <= 0xFFFF or sys.maxunicode > 0xFFFF:
         return _UNICH(cp)
     cp -= 0x10000
     return _UNICH(0xD800 + (cp >> 10)) + _UNICH(0xDC00 + (cp & 0x3FF))
@@ -1974,8 +1977,8 @@ def _resolve_font_spec(fn, seg, r):
     txt = _safe_text(fn)
     bold = bool(getattr(seg, "bold", False)) if seg is not None else False
     italic = bool(getattr(seg, "italic", False)) if seg is not None else False
-    cfg = getattr(r, "config", None) if r is not None else None
-    fnm = getattr(cfg, "font_name_map", None) if cfg is not None else None
+    cfg = _safe_getattr(r, "config", None) if r is not None else None
+    fnm = _safe_getattr(cfg, "font_name_map", None) if cfg is not None else None
     if isinstance(fnm, dict):
         seen = set([txt])
         for _hop in range(8):
@@ -1989,8 +1992,8 @@ def _resolve_font_spec(fn, seg, r):
                 break
     font_mod = _get_renpy_font_mod(r)
     frm_sources = (
-        getattr(cfg, "font_replacement_map", None) if cfg is not None else None,
-        getattr(font_mod, "font_replacement_map", None) if font_mod is not None else None,
+        _safe_getattr(cfg, "font_replacement_map", None) if cfg is not None else None,
+        _safe_getattr(font_mod, "font_replacement_map", None) if font_mod is not None else None,
     )
     for frm in frm_sources:
         if not isinstance(frm, dict):
@@ -2183,8 +2186,8 @@ def _is_font_group_obj(obj):
 
 def _resolve_effective_font(orig_font, r):
     tf = orig_font
-    cfg = getattr(r, "config", None) if r is not None else None
-    fnm = getattr(cfg, "font_name_map", None) if cfg is not None else None
+    cfg = _safe_getattr(r, "config", None) if r is not None else None
+    fnm = _safe_getattr(cfg, "font_name_map", None) if cfg is not None else None
     if isinstance(tf, (_TEXT_TYPE, bytes)) and isinstance(fnm, dict):
         cur = _safe_text(tf)
         seen = set([cur])
@@ -2206,10 +2209,10 @@ def _resolve_effective_font(orig_font, r):
         if not _is_font_group_obj(tf):
             tf = cur
     if r is not None:
-        game = getattr(r, "game", None)
-        prefs = getattr(game, "preferences", None) if game is not None else None
-        ft_name = getattr(prefs, "font_transform", None) if prefs is not None else None
-        ft_map = getattr(cfg, "font_transforms", None) if cfg is not None else None
+        game = _safe_getattr(r, "game", None)
+        prefs = _safe_getattr(game, "preferences", None) if game is not None else None
+        ft_name = _safe_getattr(prefs, "font_transform", None) if prefs is not None else None
+        ft_map = _safe_getattr(cfg, "font_transforms", None) if cfg is not None else None
         if ft_name is not None and isinstance(ft_map, dict):
             ft_func = ft_map.get(ft_name)
             if callable(ft_func):
@@ -2558,7 +2561,7 @@ def _apply_cjk_font_to_text(text_obj, rendered, r):
         if cjk_font:
             try:
                 if not hasattr(text_obj, "_okm_orig_font"):
-                    text_obj._okm_orig_font = getattr(style, "font", None)
+                    text_obj._okm_orig_font = _safe_getattr(style, "font", None)
                 style.font = cjk_font
             except Exception:
                 pass
@@ -2893,7 +2896,7 @@ def _is_in_console_screen(r):
     except Exception:
         pass
     try:
-        cur_fn = getattr(r, "current_screen", None)
+        cur_fn = _get_renpy_export(r, "current_screen", None)
         if callable(cur_fn):
             cs = cur_fn()
             if cs is not None and _is_console_screen_obj(cs):
@@ -4699,10 +4702,11 @@ def _store_set(params):
     _set_child(parent, leaf, parsed)
     if scope == "persistent":
         renpy = _get_renpy()
-        pers = getattr(renpy, "persistent", None) if renpy is not None else None
-        if pers is not None and hasattr(pers, "save"):
+        pers = _safe_getattr(renpy, "persistent", None) if renpy is not None else None
+        save_fn = _safe_getattr(pers, "save", None) if pers is not None else None
+        if callable(save_fn):
             try:
-                pers.save()
+                save_fn()
             except Exception:
                 pass
     return {"ok": True, "scope": scope, "key": full_key, "value": _preview_value(parsed)}
@@ -4964,7 +4968,7 @@ def _serialize_tree(obj, depth=0, max_depth=4, max_items=150, ancestors=None, at
                 out_list.append(_serialize_tree(v, depth + 1, max_depth, max_items, ancestors, False, budget))
             return out_list
 
-        if isinstance(obj, dict) or type(obj).__name__ == "RevertableDict" or hasattr(obj, "__dict__"):
+        if isinstance(obj, dict) or type(obj).__name__ == "RevertableDict" or _safe_hasattr(obj, "__dict__"):
             out_dict = {}
             count = 0
             items_list = _children_items(obj, include_private=False)

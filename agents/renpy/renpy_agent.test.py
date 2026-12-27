@@ -2992,6 +2992,17 @@ def _test_renpy_853_contracts():
         assert renpy_agent._safe_getattr(cfg_obj, "missing_cfg", "D") == "D"
         assert renpy_agent._safe_hasattr(pers_obj, "missing_flag") is False
         assert renpy_agent._safe_hasattr(pers_obj, "real_flag") is True
+        assert renpy_agent._safe_hasattr(pers_obj, "__dict__") is True
+        pers_items = renpy_agent._children_items(pers_obj)
+        assert any(k == "real_flag" and v == 1 for k, v in pers_items), pers_items
+        assert renpy_agent._is_expandable(pers_obj) is True
+        assert renpy_agent._preview_value(pers_obj) == "{Persistent}", renpy_agent._preview_value(pers_obj)
+        pers_ins = renpy_agent._data_inspect({"path": "renpy.game.persistent"})
+        assert any(e["key"] == "real_flag" for e in pers_ins["entries"]), pers_ins
+        pers_list = renpy_agent._store_list({"scope": "persistent"})
+        assert any(e["key"] == "real_flag" for e in pers_list["entries"]), pers_list
+        pers_snap = renpy_agent._serialize_tree(pers_obj)
+        assert pers_snap.get("real_flag") == 1, pers_snap
         ins = renpy_agent._data_inspect({"path": "renpy.store"})
         assert any(e["key"] == "gold" for e in ins["entries"]), ins
         assert renpy_agent._resolve_scope_path("store", "style.missing") is None
@@ -2999,6 +3010,13 @@ def _test_renpy_853_contracts():
         assert renpy_agent._get_child(sm, "emoji_font") is None
         sm_items = renpy_agent._children_items(sm)
         assert len(sm_items) == 1 and sm_items[0][0] == "accessed", sm_items
+        class _SlottedSM(object):
+            __slots__ = ()
+            def __getattr__(self, name):
+                raise Exception("Style '%s' does not exist." % name)
+        slotted_sm = _SlottedSM()
+        assert renpy_agent._safe_hasattr(slotted_sm, "__dict__") is False
+        assert isinstance(renpy_agent._serialize_tree(slotted_sm), str)
         class _RaisingDictSM(object):
             @property
             def __dict__(self):
@@ -3010,6 +3028,18 @@ def _test_renpy_853_contracts():
         assert renpy_agent._is_expandable(rdsm) is False
         assert renpy_agent._safe_hasattr(rdsm, "__dict__") is False
         assert isinstance(renpy_agent._preview_value(rdsm), str)
+        # _store_set on Persistent instance whose __getattr__ returns None for missing 'save' must not crash
+        class _PersNoSave(object):
+            def __getattr__(self, attr):
+                if attr.startswith("__") and attr.endswith("__"):
+                    raise AttributeError(attr)
+                return None
+        _PersNoSave.__name__ = "Persistent"
+        pns = _PersNoSave()
+        mock_r_pns = _types.SimpleNamespace(store=store_obj, config=cfg_obj, persistent=pns, game=_types.SimpleNamespace(persistent=pns))
+        sys.modules["renpy"] = mock_r_pns
+        assert renpy_agent._store_set({"scope": "persistent", "key": "ok_flag", "value": "1"})["ok"] is True
+        sys.modules["renpy"] = mock_r_safe
         # _store_delete on missing Persistent attr must NOT crash and must call persistent.save()
         renpy_agent._store_delete({"scope": "persistent", "key": "missing_flag"})
         assert pers_obj.save_calls == 1
@@ -3273,17 +3303,50 @@ def _test_renpy_853_contracts():
     assert renpy_agent._resolve_effective_font("alias_font", fake_r_ft) == "real_font.ttf"
     assert ft_seen == ["real_font.ttf"], ft_seen
 
-    # char_map remapping emitted on cjk run
+    # char_map remapping emitted on cjk run (including non-BMP > 0xFFFF)
+    for non_bmp_cp in (0x1F600, 0x20000):
+        nb_txt = renpy_agent._cp_to_text(non_bmp_cp)
+        nb_txt.encode("utf-8")
+        if sys.maxunicode > 0xFFFF:
+            assert len(nb_txt) == 1, repr(nb_txt)
     class _RemapFG(object):
-        def __init__(self):
+        def __init__(self, cmap_dict):
             self.map = {}
-            self.char_map = {0x0058: 0x597D}
+            self.char_map = cmap_dict
             self.default = None
     _RemapFG.__name__ = "FontGroup"
     res_remap = renpy_agent._plan_font_group_subsegments(
-        _MockTextSegment(font=_RemapFG()), u"X", _RemapFG(), lambda seg, s: [(seg, s)], "__okm_cjk_font__.ttf", None, renpy_mod
+        _MockTextSegment(font=_RemapFG({0x0058: 0x597D})), u"X", _RemapFG({0x0058: 0x597D}), lambda seg, s: [(seg, s)], "__okm_cjk_font__.ttf", None, renpy_mod
     )
     assert res_remap[0][0].font == "__okm_cjk_font__.ttf" and res_remap[0][1] == u"\u597d", res_remap
+    res_remap_nb = renpy_agent._plan_font_group_subsegments(
+        _MockTextSegment(font=_RemapFG({0x0058: 0x20000})), u"X", _RemapFG({0x0058: 0x20000}), lambda seg, s: [(seg, s)], "__okm_cjk_font__.ttf", None, renpy_mod
+    )
+    assert res_remap_nb[0][0].font == "__okm_cjk_font__.ttf" and res_remap_nb[0][1].encode("utf-8") == renpy_agent._cp_to_text(0x20000).encode("utf-8"), res_remap_nb
+
+    # _resolve_font_spec & _resolve_effective_font tolerate raising _Config
+    class _RaisingCfg(object):
+        def __getattr__(self, name):
+            raise Exception("config.%s is not a known configuration variable." % name)
+    fake_r_rcfg = _types.SimpleNamespace(
+        config=_RaisingCfg(),
+        game=_types.SimpleNamespace(preferences=_types.SimpleNamespace(font_transform="cap")),
+    )
+    assert renpy_agent._resolve_font_spec("Lato.ttf", None, fake_r_rcfg) == (0, "Lato.ttf")
+    assert renpy_agent._resolve_effective_font("Lato.ttf", fake_r_rcfg) == "Lato.ttf"
+
+    # _is_in_console_screen routes current_screen via renpy.exports
+    fake_r_cscr = _types.SimpleNamespace(
+        display=None,
+        exports=_types.SimpleNamespace(current_screen=lambda: _types.SimpleNamespace(screen_name="_console")),
+    )
+    saved_scr_mod = sys.modules.get("renpy.display.screen")
+    try:
+        sys.modules.pop("renpy.display.screen", None)
+        assert renpy_agent._is_in_console_screen(fake_r_cscr) is True
+    finally:
+        if saved_scr_mod is not None:
+            sys.modules["renpy.display.screen"] = saved_scr_mod
 
     # ImageFont zero-width chars & empty unloaded dict
     for zw_cp in (0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF):
