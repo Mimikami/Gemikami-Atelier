@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
 from __future__ import print_function, unicode_literals
 
+import bisect
+import copy
+import io
 import json
 import os
 import re
+import struct
 import sys
 import threading
 import time
+import unicodedata
 import weakref
 
 _STARTED_AT = time.time()
@@ -53,8 +58,18 @@ _TRANS = {
     "cjk_font_path": None,
     "cjk_font_token": None,
     "cjk_font_checked": False,
+    "cjk_cmap": None,
+    "cjk_cmap_path": None,
+    "orig_cmap_cache": {},
+    "orig_cmap_order": [],
+    "orig_loader_load": None,
+    "orig_loader_load_core": None,
+    "orig_loader_loadable": None,
+    "orig_loader_transfn": None,
+    "orig_get_font": None,
     "loader_hooked": False,
     "font_hooked": False,
+    "subsegment_hooked": False,
     "hits": 0,
     "misses": 0,
     "hooked": False,
@@ -96,6 +111,11 @@ try:
     _INT_TYPES = (int, long)  # Python 2
 except NameError:
     _INT_TYPES = (int,)       # Python 3
+
+try:
+    _UNICH = unichr  # Python 2
+except NameError:
+    _UNICH = chr     # Python 3
 
 _ENGINE_DEFAULTSTORE_KEYS = set([
     "renpy", "gui", "build", "config", "style", "preferences", "persistent",
@@ -1325,6 +1345,408 @@ def _has_renpy_interp(val):
     return _split_renpy_interps(txt) is not None
 
 
+_PUA_RANGES = (
+    (0xE000, 0xF8FF),
+    (0xF0000, 0xFFFFD),
+    (0x100000, 0x10FFFD),
+)
+
+_SC_PROBE_CPS = (
+    0x4EEC,  # 们
+    0x8BF4,  # 说
+    0x8FD9,  # 这
+    0x4E3A,  # 为
+    0x4E2A,  # 个
+    0x8FC7,  # 过
+    0x8FD8,  # 还
+    0x7ECF,  # 经
+    0x7ED9,  # 给
+    0x8BA9,  # 让
+    0x8C22,  # 谢
+    0x6837,  # 样
+    0x5173,  # 关
+    0x5B9E,  # 实
+    0x53D1,  # 发
+    0x65F6,  # 时
+    0x7535,  # 电
+    0x6C49,  # 汉
+    0x8BED,  # 语
+    0x6B22,  # 欢
+)
+
+_RESCUE_PUNCT_CPS = set([
+    0x00B7,  # ·
+    0x2013,  # –
+    0x2014,  # —
+    0x2015,  # ―
+    0x2018,  # ‘
+    0x2019,  # ’
+    0x201C,  # “
+    0x201D,  # ”
+    0x2022,  # •
+    0x2026,  # …
+    0x2032,  # ′
+    0x2033,  # ″
+    0x301C,  # 〜
+])
+
+_ORIG_CMAP_CACHE_MAX = 64
+_VARIABLE_FONT_ATTRS = ("axis", "instance", "features", "font_features")
+_EMOJI_FONT_PATTERNS = (
+    "seguiemj",
+    "twemoji",
+    "emoji",
+    "notocoloremoji",
+    "noto color emoji",
+    "applecoloremoji",
+    "apple color emoji",
+    "openmoji",
+    "joypixels",
+    "blobmoji",
+)
+_VALID_SFNT_VERSIONS = (b"\x00\x01\x00\x00", b"OTTO", b"true", b"typ1")
+
+
+def _subtract_ranges(intervals, excludes):
+    if not intervals or not excludes:
+        return intervals
+    out = []
+    for s, e in intervals:
+        cur_s = s
+        for ex_s, ex_e in excludes:
+            if ex_e < cur_s:
+                continue
+            if ex_s > e:
+                break
+            if ex_s > cur_s:
+                out.append((cur_s, ex_s - 1))
+            cur_s = ex_e + 1
+            if cur_s > e:
+                break
+        if cur_s <= e:
+            out.append((cur_s, e))
+    return out
+
+
+class _FontCmap(object):
+    def __init__(self, intervals):
+        self.intervals = intervals
+        self.starts = [iv[0] for iv in intervals]
+
+    def has(self, cp):
+        idx = bisect.bisect_right(self.starts, cp) - 1
+        return idx >= 0 and cp <= self.intervals[idx][1]
+
+
+def _merge_intervals(intervals):
+    if not intervals:
+        return []
+    intervals.sort()
+    merged = [intervals[0]]
+    for s, e in intervals[1:]:
+        ls, le = merged[-1]
+        if s <= le + 1:
+            if e > le:
+                merged[-1] = (ls, e)
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _parse_cmap_format12(data, so, intervals):
+    if so + 16 > len(data):
+        return False
+    length, _lang, num_groups = struct.unpack_from(">III", data, so + 4)
+    end_off = min(len(data), so + length) if length >= 16 else len(data)
+    max_groups = (end_off - (so + 16)) // 12
+    if num_groups > max_groups:
+        num_groups = max_groups
+    added = False
+    pos = so + 16
+    for _g in range(num_groups):
+        sc, ec, sg = struct.unpack_from(">III", data, pos)
+        pos += 12
+        if sg == 0:
+            sc += 1
+        if sc <= ec:
+            intervals.append((sc, ec))
+            added = True
+    return added
+
+
+def _parse_cmap_format4(data, so, intervals):
+    if so + 16 > len(data):
+        return False
+    length, _lang, seg_count_x2 = struct.unpack_from(">HHH", data, so + 2)
+    if seg_count_x2 <= 0 or (seg_count_x2 & 1):
+        return False
+    seg_count = seg_count_x2 // 2
+    sub_end = min(len(data), so + length) if length >= 16 else len(data)
+    header_end = so + 16 + 4 * seg_count_x2
+    if header_end > sub_end:
+        return False
+    fmt_arr = ">%dH" % seg_count
+    fmt_sarr = ">%dh" % seg_count
+    ends = struct.unpack_from(fmt_arr, data, so + 14)
+    starts = struct.unpack_from(fmt_arr, data, so + 16 + seg_count_x2)
+    deltas = struct.unpack_from(fmt_sarr, data, so + 16 + 2 * seg_count_x2)
+    iro_base = so + 16 + 3 * seg_count_x2
+    iros = struct.unpack_from(fmt_arr, data, iro_base)
+    added = False
+    for j in range(seg_count):
+        s = starts[j]
+        e = ends[j]
+        d = deltas[j]
+        ir = iros[j]
+        if s > e:
+            continue
+        if ir == 0:
+            miss = (-d) & 0xFFFF
+            if s <= miss <= e:
+                if s < miss:
+                    intervals.append((s, miss - 1))
+                    added = True
+                if miss < e:
+                    intervals.append((miss + 1, e))
+                    added = True
+            else:
+                intervals.append((s, e))
+                added = True
+        else:
+            iro_pos = iro_base + 2 * j
+            run_start = None
+            for c in range(s, e + 1):
+                gp = iro_pos + ir + 2 * (c - s)
+                if gp < 0 or gp + 2 > sub_end:
+                    if run_start is not None:
+                        intervals.append((run_start, c - 1))
+                        added = True
+                        run_start = None
+                    break
+                gid = struct.unpack_from(">H", data, gp)[0]
+                if gid != 0 and ((gid + d) & 0xFFFF) != 0:
+                    if run_start is None:
+                        run_start = c
+                else:
+                    if run_start is not None:
+                        intervals.append((run_start, c - 1))
+                        added = True
+                        run_start = None
+            if run_start is not None:
+                intervals.append((run_start, e))
+                added = True
+    return added
+
+
+def _parse_sfnt_cmap_stream(fh, font_index=0, exclude_pua=False):
+    if fh is None:
+        return None
+    if not (hasattr(fh, "seek") and hasattr(fh, "read")):
+        raw = fh.read()
+        if not raw:
+            return None
+        fh = io.BytesIO(raw)
+    try:
+        fh.seek(0)
+        hdr = fh.read(12)
+        if not hdr or len(hdr) < 12:
+            return None
+        sfnt_offset = 0
+        if hdr[:4] == b"ttcf":
+            _tag, _maj, _minv, num_fonts = struct.unpack(">4sHHI", hdr)
+            if num_fonts <= 0 or font_index < 0 or font_index >= num_fonts:
+                return None
+            fh.seek(12 + 4 * font_index)
+            off_raw = fh.read(4)
+            if len(off_raw) < 4:
+                return None
+            sfnt_offset = struct.unpack(">I", off_raw)[0]
+        elif font_index != 0:
+            return None
+        fh.seek(sfnt_offset)
+        sfnt_hdr = fh.read(12)
+        if len(sfnt_hdr) < 12:
+            return None
+        sfnt_ver, num_tables, _sr, _es, _rs = struct.unpack(">4sHHHH", sfnt_hdr)
+        if sfnt_ver not in _VALID_SFNT_VERSIONS or num_tables <= 0 or num_tables > 256:
+            return None
+        dir_raw = fh.read(num_tables * 16)
+        if len(dir_raw) < num_tables * 16:
+            return None
+        cmap_off = 0
+        cmap_len = 0
+        for i in range(num_tables):
+            tag, _cs, off, length = struct.unpack_from(">4sIII", dir_raw, i * 16)
+            if tag == b"cmap":
+                cmap_off = off
+                cmap_len = length
+                break
+        if cmap_len < 4:
+            return None
+        fh.seek(cmap_off)
+        data = fh.read(cmap_len)
+        if not data or len(data) < 4:
+            return None
+        _cver, nsub = struct.unpack_from(">HH", data, 0)
+        if 4 + 8 * nsub > len(data):
+            nsub = (len(data) - 4) // 8
+        f12_offsets = []
+        f4_offsets = []
+        for i in range(nsub):
+            pid, eid, so = struct.unpack_from(">HHI", data, 4 + 8 * i)
+            if so + 2 > len(data):
+                continue
+            fmt = struct.unpack_from(">H", data, so)[0]
+            if fmt == 12 and (pid, eid) in ((3, 10), (0, 4), (0, 6)):
+                f12_offsets.append(so)
+            elif fmt == 4 and (pid, eid) in ((3, 1), (0, 3), (0, 2), (0, 1), (0, 0)):
+                f4_offsets.append(so)
+        intervals = []
+        for so in f12_offsets:
+            _parse_cmap_format12(data, so, intervals)
+        for so in f4_offsets:
+            _parse_cmap_format4(data, so, intervals)
+        if not intervals:
+            return None
+        merged = _merge_intervals(intervals)
+        if exclude_pua:
+            merged = _subtract_ranges(merged, _PUA_RANGES)
+        if not merged:
+            return None
+        return _FontCmap(merged)
+    except Exception:
+        return None
+
+
+def _parse_sfnt_cmap_path(path, font_index=0, exclude_pua=False):
+    if not path or not os.path.isfile(path):
+        return None
+    fh = None
+    try:
+        fh = open(path, "rb")
+        return _parse_sfnt_cmap_stream(fh, font_index=font_index, exclude_pua=exclude_pua)
+    except Exception:
+        return None
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
+def _split_font_index(fn):
+    txt = _safe_text(fn)
+    at = txt.find("@")
+    if at > 0:
+        prefix = txt[:at]
+        if prefix.isdigit():
+            return int(prefix), txt[at + 1:]
+    return 0, txt
+
+
+def _font_is_sc_capable(cmap):
+    if cmap is None:
+        return False
+    for cp in _SC_PROBE_CPS:
+        if not cmap.has(cp):
+            return False
+    return True
+
+
+def _is_cjk_cp(cp):
+    return (
+        (0x2E80 <= cp <= 0x2FDF)
+        or (0x3000 <= cp <= 0x33FF)
+        or (0x3400 <= cp <= 0x4DBF)
+        or (0x4E00 <= cp <= 0x9FFF)
+        or (0xF900 <= cp <= 0xFAFF)
+        or (0xFE30 <= cp <= 0xFE4F)
+        or (0xFF00 <= cp <= 0xFFEF)
+        or (0x20000 <= cp <= 0x2CEAF)
+        or (0x2CEB0 <= cp <= 0x2EBEF)
+        or (0x2F800 <= cp <= 0x2FA1F)
+        or (0x30000 <= cp <= 0x323AF)
+    )
+
+
+def _is_rescue_punctuation_cp(cp):
+    if cp in _RESCUE_PUNCT_CPS:
+        return True
+    if cp <= 0xFFFF:
+        try:
+            cat = unicodedata.category(_UNICH(cp))
+            if cat and cat[0] == "P":
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _is_cluster_extender_cp(cp):
+    if 0xFE00 <= cp <= 0xFE0F:
+        return True
+    if 0xE0100 <= cp <= 0xE01EF:
+        return True
+    if 0x1F3FB <= cp <= 0x1F3FF:
+        return True
+    if cp <= 0xFFFF:
+        try:
+            cat = unicodedata.category(_UNICH(cp))
+            if cat in ("Mn", "Mc", "Me"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _decode_codepoint(s, i, n):
+    cp = ord(s[i])
+    if 0xD800 <= cp <= 0xDBFF and i + 1 < n:
+        low = ord(s[i + 1])
+        if 0xDC00 <= low <= 0xDFFF:
+            return 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00), i + 2
+    return cp, i + 1
+
+
+def _iter_clusters(s):
+    """Yield (cluster_str, base_cp, render_cps, is_ws) keeping Py2.7 surrogate pairs,
+    combining marks, variation selectors, skin tones, and ZWJ sequences intact."""
+    n = len(s)
+    i = 0
+    while i < n:
+        start = i
+        base_cp, i = _decode_codepoint(s, i, n)
+        render_cps = [base_cp]
+        while i < n:
+            next_cp, next_i = _decode_codepoint(s, i, n)
+            if next_cp == 0x200D:
+                i = next_i
+                if i < n:
+                    join_cp, i = _decode_codepoint(s, i, n)
+                    render_cps.append(join_cp)
+                    continue
+                break
+            if _is_cluster_extender_cp(next_cp):
+                i = next_i
+                if not (0xFE00 <= next_cp <= 0xFE0F) and not (0xE0100 <= next_cp <= 0xE01EF):
+                    render_cps.append(next_cp)
+                continue
+            break
+        cl_str = s[start:i]
+        is_ws = (len(render_cps) == 1 and base_cp <= 0xFFFF and _UNICH(base_cp).isspace())
+        yield cl_str, base_cp, render_cps, is_ws
+
+
+def _cmap_has_cluster(cmap, base_cp, render_cps):
+    if cmap is None:
+        return False
+    for cp in render_cps:
+        if not cmap.has(cp):
+            return False
+    return True
+
+
 def _is_okm_font_name(name):
     token = _TRANS["cjk_font_token"]
     if not token or not name:
@@ -1342,6 +1764,7 @@ def _install_font_loader_hooks(r):
     _TRANS["loader_hooked"] = True
     if hasattr(loader, "load"):
         orig_load = loader.load
+        _TRANS["orig_loader_load"] = orig_load
         def hooked_load(name, *args, **kwargs):
             if _is_okm_font_name(name) and _TRANS["cjk_font_path"]:
                 return open(_TRANS["cjk_font_path"], "rb")
@@ -1349,6 +1772,7 @@ def _install_font_loader_hooks(r):
         loader.load = hooked_load
     if hasattr(loader, "load_core"):
         orig_load_core = loader.load_core
+        _TRANS["orig_loader_load_core"] = orig_load_core
         def hooked_load_core(name, *args, **kwargs):
             if _is_okm_font_name(name) and _TRANS["cjk_font_path"]:
                 return open(_TRANS["cjk_font_path"], "rb")
@@ -1356,6 +1780,7 @@ def _install_font_loader_hooks(r):
         loader.load_core = hooked_load_core
     if hasattr(loader, "loadable"):
         orig_loadable = loader.loadable
+        _TRANS["orig_loader_loadable"] = orig_loadable
         def hooked_loadable(name, *args, **kwargs):
             if _is_okm_font_name(name) and _TRANS["cjk_font_path"]:
                 return True
@@ -1363,6 +1788,7 @@ def _install_font_loader_hooks(r):
         loader.loadable = hooked_loadable
     if hasattr(loader, "transfn"):
         orig_transfn = loader.transfn
+        _TRANS["orig_loader_transfn"] = orig_transfn
         def hooked_transfn(filename, *args, **kwargs):
             if _is_okm_font_name(filename) and _TRANS["cjk_font_path"]:
                 return _TRANS["cjk_font_path"]
@@ -1380,20 +1806,469 @@ def _is_icon_font_name(fn):
     return False
 
 
-def _install_font_get_hooks(r):
-    if _TRANS["font_hooked"] or r is None:
+def _get_renpy_font_mod(r):
+    text_pkg = getattr(r, "text", None) if r is not None else None
+    return (getattr(text_pkg, "font", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.font")
+
+
+def _get_renpy_text_mod(r):
+    text_pkg = getattr(r, "text", None) if r is not None else None
+    return (getattr(text_pkg, "text", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.text")
+
+
+def _get_style_emoji_font(r):
+    if r is None:
+        return None
+    for holder in (getattr(r, "store", None), r):
+        if holder is None:
+            continue
+        style_obj = getattr(holder, "style", None)
+        if style_obj is not None:
+            ef = getattr(style_obj, "emoji_font", None)
+            if isinstance(ef, (_TEXT_TYPE, bytes)) and ef:
+                return _safe_text(ef)
+    return None
+
+
+def _is_emoji_font_name(fn, r=None):
+    if not isinstance(fn, (_TEXT_TYPE, bytes)) or not fn:
+        return False
+    txt = _safe_text(fn).replace("\\", "/")
+    low = txt.lower()
+    for pat in _EMOJI_FONT_PATTERNS:
+        if pat in low:
+            return True
+    style_ef = _get_style_emoji_font(r)
+    if style_ef:
+        ef_norm = style_ef.replace("\\", "/").lower()
+        if low == ef_norm or os.path.basename(low) == os.path.basename(ef_norm):
+            return True
+    return False
+
+
+def _resolve_font_spec(fn, seg, r):
+    txt = _safe_text(fn)
+    bold = bool(getattr(seg, "bold", False)) if seg is not None else False
+    italic = bool(getattr(seg, "italic", False)) if seg is not None else False
+    cfg = getattr(r, "config", None) if r is not None else None
+    fnm = getattr(cfg, "font_name_map", None) if cfg is not None else None
+    if isinstance(fnm, dict):
+        for _hop in range(4):
+            if txt in fnm and isinstance(fnm[txt], (_TEXT_TYPE, bytes)):
+                nxt = _safe_text(fnm[txt])
+                if nxt == txt:
+                    break
+                txt = nxt
+            else:
+                break
+    font_mod = _get_renpy_font_mod(r)
+    frm = getattr(font_mod, "font_replacement_map", None) if font_mod is not None else None
+    if isinstance(frm, dict):
+        repl = frm.get((txt.lower(), bold, italic))
+        if repl is None:
+            repl = frm.get((txt, bold, italic))
+        if isinstance(repl, (tuple, list)) and len(repl) >= 1 and isinstance(repl[0], (_TEXT_TYPE, bytes)):
+            txt = _safe_text(repl[0])
+        elif isinstance(repl, (_TEXT_TYPE, bytes)) and repl:
+            txt = _safe_text(repl)
+    return _split_font_index(txt)
+
+
+def _open_font_unhooked(font_name, r):
+    if not font_name:
+        return None
+    if _is_okm_font_name(font_name) and _TRANS["cjk_font_path"]:
+        if os.path.isfile(_TRANS["cjk_font_path"]):
+            return open(_TRANS["cjk_font_path"], "rb")
+        return None
+    loader = getattr(r, "loader", None) if r is not None else None
+    orig_load = _TRANS.get("orig_loader_load") or (getattr(loader, "load", None) if loader is not None else None)
+    orig_transfn = _TRANS.get("orig_loader_transfn") or (getattr(loader, "transfn", None) if loader is not None else None)
+    if callable(orig_load):
+        try:
+            fh = orig_load(font_name, directory="fonts")
+            if fh is not None:
+                return fh
+        except TypeError:
+            try:
+                fh = orig_load(font_name)
+                if fh is not None:
+                    return fh
+            except Exception:
+                pass
+        except Exception:
+            pass
+        try:
+            fh = orig_load(font_name)
+            if fh is not None:
+                return fh
+        except Exception:
+            pass
+    if callable(orig_transfn):
+        try:
+            p = orig_transfn(font_name)
+            if p and isinstance(p, (_TEXT_TYPE, bytes)):
+                p_txt = _safe_text(p)
+                if os.path.isfile(p_txt):
+                    return open(p_txt, "rb")
+        except Exception:
+            pass
+    if os.path.isfile(font_name):
+        try:
+            return open(font_name, "rb")
+        except Exception:
+            pass
+    cfg = getattr(r, "config", None) if r is not None else None
+    searchpath = getattr(cfg, "searchpath", None) if cfg is not None else None
+    if isinstance(searchpath, (list, tuple)):
+        for base in searchpath:
+            if not isinstance(base, (_TEXT_TYPE, bytes)):
+                continue
+            b_txt = _safe_text(base)
+            for cand in (os.path.join(b_txt, font_name), os.path.join(b_txt, "fonts", font_name)):
+                if os.path.isfile(cand):
+                    try:
+                        return open(cand, "rb")
+                    except Exception:
+                        pass
+    win_cand = os.path.join("C:/Windows/Fonts", font_name)
+    if os.path.isfile(win_cand):
+        try:
+            return open(win_cand, "rb")
+        except Exception:
+            pass
+    return None
+
+
+def _get_cjk_cmap():
+    cjk_path = _TRANS.get("cjk_font_path")
+    if not cjk_path:
+        return None
+    if _TRANS.get("cjk_cmap_path") != cjk_path:
+        _TRANS["cjk_cmap"] = _parse_sfnt_cmap_path(cjk_path, font_index=0, exclude_pua=True)
+        _TRANS["cjk_cmap_path"] = cjk_path
+    return _TRANS.get("cjk_cmap")
+
+
+def _get_orig_font_cmap(fn, seg, r):
+    if not isinstance(fn, (_TEXT_TYPE, bytes)) or not fn:
+        return None
+    font_index, font_name = _resolve_font_spec(fn, seg, r)
+    cache_key = (font_name.replace("\\", "/"), font_index)
+    cache = _TRANS["orig_cmap_cache"]
+    if cache_key in cache:
+        return cache[cache_key]
+    cmap = None
+    fh = _open_font_unhooked(font_name, r)
+    if fh is not None:
+        try:
+            cmap = _parse_sfnt_cmap_stream(fh, font_index=font_index, exclude_pua=False)
+        finally:
+            try:
+                fh.close()
+            except Exception:
+                pass
+    order = _TRANS["orig_cmap_order"]
+    if len(cache) >= _ORIG_CMAP_CACHE_MAX and order:
+        evict_key = order.pop(0)
+        cache.pop(evict_key, None)
+    cache[cache_key] = cmap
+    order.append(cache_key)
+    return cmap
+
+
+def _lookup_registered_image_font(fn, seg, r):
+    if not isinstance(fn, (_TEXT_TYPE, bytes)) or not fn:
+        return False, None
+    font_mod = _get_renpy_font_mod(r)
+    img_fonts = getattr(font_mod, "image_fonts", None) if font_mod is not None else None
+    if not isinstance(img_fonts, dict) or not img_fonts:
+        return False, None
+    _idx, resolved_name = _resolve_font_spec(fn, seg, r)
+    raw_name = _safe_text(fn)
+    size = getattr(seg, "size", None) if seg is not None else None
+    bold = bool(getattr(seg, "bold", False)) if seg is not None else False
+    italic = bool(getattr(seg, "italic", False)) if seg is not None else False
+    for cand_fn in (resolved_name, resolved_name.lower(), raw_name, raw_name.lower()):
+        key = (cand_fn, size, bold, italic)
+        if key in img_fonts:
+            return True, img_fonts[key]
+    low_targets = (resolved_name.lower(), raw_name.lower())
+    for k, val in img_fonts.items():
+        if isinstance(k, tuple) and len(k) >= 1 and isinstance(k[0], (_TEXT_TYPE, bytes)):
+            if _safe_text(k[0]).lower() in low_targets:
+                return True, val
+        elif isinstance(k, (_TEXT_TYPE, bytes)):
+            if _safe_text(k).lower() in low_targets:
+                return True, val
+    return False, None
+
+
+def _image_font_supports_char(img_font_obj, cl_str, base_cp):
+    if img_font_obj is None:
+        return None
+    for attr in ("glyphs", "widths", "chars", "characters"):
+        table = getattr(img_font_obj, attr, None)
+        if isinstance(table, (dict, set, frozenset)):
+            if cl_str in table or base_cp in table:
+                return True
+            if base_cp <= 0xFFFF and _UNICH(base_cp) in table:
+                return True
+            return False
+    return None
+
+
+def _lookup_font_group_font(fg, cp):
+    fg_map = getattr(fg, "map", None)
+    if isinstance(fg_map, (list, tuple)):
+        for entry in fg_map:
+            if not isinstance(entry, (list, tuple)) or len(entry) < 3:
+                continue
+            st, en, subfn = entry[0], entry[1], entry[2]
+            if st is None:
+                st = 0
+            if en is None:
+                en = 0x10FFFF
+            if st <= cp <= en:
+                return subfn
+    elif isinstance(fg_map, dict):
+        if cp in fg_map:
+            return fg_map[cp]
+    fg_default = getattr(fg, "default", None)
+    if fg_default is not None:
+        return fg_default
+    return None
+
+
+def _make_cjk_segment_clone(seg, cjk_tok):
+    clone = copy.copy(seg)
+    clone.font = cjk_tok
+    for vf_attr in _VARIABLE_FONT_ATTRS:
+        if hasattr(clone, vf_attr):
+            setattr(clone, vf_attr, None)
+    return clone
+
+
+def _classify_font_profile(fn, seg, r):
+    _idx, resolved_name = _resolve_font_spec(fn, seg, r)
+    is_img, img_obj = _lookup_registered_image_font(fn, seg, r)
+    is_emoji = _is_emoji_font_name(resolved_name, r) or _is_emoji_font_name(fn, r)
+    is_icon = (not is_emoji) and (_is_icon_font_name(resolved_name) or _is_icon_font_name(fn))
+    orig_cmap = None if is_img else _get_orig_font_cmap(fn, seg, r)
+    is_sc = (not is_img and not is_emoji and not is_icon and _font_is_sc_capable(orig_cmap))
+    return {
+        "name": fn,
+        "is_img": is_img,
+        "img_obj": img_obj,
+        "is_emoji": is_emoji,
+        "is_icon": is_icon,
+        "is_sc": is_sc,
+        "orig_cmap": orig_cmap,
+    }
+
+
+def _choose_run_target(profile, cl_str, base_cp, render_cps, cjk_cmap, has_cjk_run):
+    if profile["is_img"]:
+        sup = _image_font_supports_char(profile["img_obj"], cl_str, base_cp)
+        if sup is True:
+            return "orig"
+        if sup is False:
+            if cjk_cmap is None or _cmap_has_cluster(cjk_cmap, base_cp, render_cps):
+                return "cjk"
+            return "orig"
+        if _is_cjk_cp(base_cp) and (cjk_cmap is None or _cmap_has_cluster(cjk_cmap, base_cp, render_cps)):
+            return "cjk"
+        return "orig"
+    if profile["is_emoji"]:
+        orig_cmap = profile["orig_cmap"]
+        if orig_cmap is None:
+            return "orig"
+        if orig_cmap.has(base_cp):
+            return "orig"
+        if _is_cjk_cp(base_cp) and _cmap_has_cluster(cjk_cmap, base_cp, render_cps):
+            return "cjk"
+        return "orig"
+    if profile["is_icon"]:
+        orig_cmap = profile["orig_cmap"]
+        if _is_cjk_cp(base_cp) and (orig_cmap is None or not orig_cmap.has(base_cp)):
+            if cjk_cmap is None or _cmap_has_cluster(cjk_cmap, base_cp, render_cps):
+                return "cjk"
+        return "orig"
+    if profile["is_sc"]:
+        orig_cmap = profile["orig_cmap"]
+        if not orig_cmap.has(base_cp) and _is_cjk_cp(base_cp) and _cmap_has_cluster(cjk_cmap, base_cp, render_cps):
+            return "cjk"
+        return "orig"
+    orig_cmap = profile["orig_cmap"]
+    if has_cjk_run:
+        if cjk_cmap is None:
+            return "cjk" if _is_cjk_cp(base_cp) else "orig"
+        if _cmap_has_cluster(cjk_cmap, base_cp, render_cps):
+            return "cjk"
+        return "orig"
+    if orig_cmap is not None and not orig_cmap.has(base_cp):
+        if _is_rescue_punctuation_cp(base_cp) and _cmap_has_cluster(cjk_cmap, base_cp, render_cps):
+            return "cjk"
+    return "orig"
+
+
+def _emit_subsegment_runs(seg, orig_subsegment, cjk_tok, runs):
+    out = []
+    for target, text_part in runs:
+        if not text_part:
+            continue
+        if target == "cjk":
+            out.append((_make_cjk_segment_clone(seg, cjk_tok), text_part))
+        else:
+            out.extend(orig_subsegment(seg, text_part))
+    return out
+
+
+def _plan_font_group_subsegments(seg, s, fg, orig_subsegment, cjk_tok, cjk_cmap, r):
+    clusters = list(_iter_clusters(s))
+    if not clusters:
+        return orig_subsegment(seg, s)
+    sub_profiles = {}
+    mapped_list = []
+    sub_has_cjk = {}
+    for cl_str, base_cp, render_cps, is_ws in clusters:
+        subfn = _lookup_font_group_font(fg, base_cp)
+        mapped_list.append(subfn)
+        if subfn is None:
+            continue
+        if not isinstance(subfn, (_TEXT_TYPE, bytes)):
+            continue
+        prof = sub_profiles.get(subfn)
+        if prof is None:
+            prof = _classify_font_profile(subfn, seg, r)
+            sub_profiles[subfn] = prof
+        if not prof["is_img"] and not prof["is_emoji"] and not prof["is_icon"] and not prof["is_sc"]:
+            if _is_cjk_cp(base_cp) and (cjk_cmap is None or _cmap_has_cluster(cjk_cmap, base_cp, render_cps)):
+                sub_has_cjk[subfn] = True
+    runs = []
+    for idx, (cl_str, base_cp, render_cps, is_ws) in enumerate(clusters):
+        subfn = mapped_list[idx]
+        if subfn is None:
+            target = "cjk"
+        elif _is_okm_font_name(subfn):
+            target = "cjk"
+        elif not isinstance(subfn, (_TEXT_TYPE, bytes)):
+            target = "orig"
+        else:
+            prof = sub_profiles[subfn]
+            if is_ws and runs and not prof["is_img"]:
+                prev_target = runs[-1][0]
+                target = prev_target
+            else:
+                target = _choose_run_target(
+                    prof, cl_str, base_cp, render_cps, cjk_cmap, bool(sub_has_cjk.get(subfn))
+                )
+        if runs and runs[-1][0] == target:
+            runs[-1] = (target, runs[-1][1] + cl_str)
+        else:
+            runs.append((target, cl_str))
+    if len(runs) == 1 and runs[0][0] == "orig":
+        return orig_subsegment(seg, s)
+    return _emit_subsegment_runs(seg, orig_subsegment, cjk_tok, runs)
+
+
+def _smart_subsegment(seg, s, orig_subsegment, r):
+    if not _TRANS["enabled"] or not s or not isinstance(s, (_TEXT_TYPE, bytes)):
+        return orig_subsegment(seg, s)
+    if isinstance(s, bytes):
+        try:
+            s_u = s.decode("utf-8")
+        except Exception:
+            return orig_subsegment(seg, s)
+    else:
+        s_u = s
+    if not s_u:
+        return orig_subsegment(seg, s)
+    cjk_tok = _TRANS.get("cjk_font_token")
+    if not cjk_tok:
+        return orig_subsegment(seg, s)
+    orig_font = getattr(seg, "font", None)
+    if not orig_font or _is_okm_font_name(orig_font):
+        return orig_subsegment(seg, s)
+    cjk_cmap = _get_cjk_cmap()
+    if type(orig_font).__name__ == "FontGroup":
+        return _plan_font_group_subsegments(seg, s_u, orig_font, orig_subsegment, cjk_tok, cjk_cmap, r)
+    if not isinstance(orig_font, (_TEXT_TYPE, bytes)):
+        return orig_subsegment(seg, s)
+    clusters = list(_iter_clusters(s_u))
+    if not clusters:
+        return orig_subsegment(seg, s)
+    profile = _classify_font_profile(orig_font, seg, r)
+    has_cjk_run = False
+    if not profile["is_img"] and not profile["is_emoji"] and not profile["is_icon"] and not profile["is_sc"]:
+        for _cl_str, base_cp, render_cps, _is_ws in clusters:
+            if _is_cjk_cp(base_cp) and (cjk_cmap is None or _cmap_has_cluster(cjk_cmap, base_cp, render_cps)):
+                has_cjk_run = True
+                break
+    runs = []
+    for cl_str, base_cp, render_cps, is_ws in clusters:
+        if is_ws and runs and not profile["is_img"]:
+            target = runs[-1][0]
+        elif is_ws and has_cjk_run and not profile["is_img"] and (cjk_cmap is None or _cmap_has_cluster(cjk_cmap, base_cp, render_cps)):
+            target = "cjk"
+        else:
+            target = _choose_run_target(profile, cl_str, base_cp, render_cps, cjk_cmap, has_cjk_run)
+        if runs and runs[-1][0] == target:
+            runs[-1] = (target, runs[-1][1] + cl_str)
+        else:
+            runs.append((target, cl_str))
+    if len(runs) == 1 and runs[0][0] == "orig":
+        return orig_subsegment(seg, s)
+    return _emit_subsegment_runs(seg, orig_subsegment, cjk_tok, runs)
+
+
+def _uninstall_legacy_font_get_hooks(r):
+    if not _TRANS["font_hooked"]:
         return
-    text_pkg = getattr(r, "text", None)
-    font_mod = (getattr(text_pkg, "font", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.font")
-    text_mod = (getattr(text_pkg, "text", None) if text_pkg is not None else None) or sys.modules.get("renpy.text.text")
+    orig_get_font = _TRANS.get("orig_get_font")
+    if orig_get_font is None:
+        return
+    font_mod = _get_renpy_font_mod(r)
+    text_mod = _get_renpy_text_mod(r)
+    if font_mod is not None:
+        font_mod.get_font = orig_get_font
+    if text_mod is not None:
+        cur_t_gf = getattr(text_mod, "get_font", None)
+        if cur_t_gf is not None and getattr(cur_t_gf, "__name__", "") == "hooked_get_font":
+            text_mod.get_font = orig_get_font
+    _TRANS["font_hooked"] = False
+
+
+def _install_text_segment_hook(r):
+    if _TRANS["subsegment_hooked"] or r is None:
+        return _TRANS["subsegment_hooked"]
+    text_mod = _get_renpy_text_mod(r)
+    ts_cls = getattr(text_mod, "TextSegment", None) if text_mod is not None else None
+    if ts_cls is None or not hasattr(ts_cls, "subsegment"):
+        return False
+    orig_subsegment = ts_cls.subsegment
+    def hooked_subsegment(self, s):
+        return _smart_subsegment(self, s, orig_subsegment, r)
+    ts_cls.subsegment = hooked_subsegment
+    _TRANS["subsegment_hooked"] = True
+    _uninstall_legacy_font_get_hooks(r)
+    return True
+
+
+def _install_font_get_hooks(r):
+    if _TRANS["font_hooked"] or _TRANS["subsegment_hooked"] or r is None:
+        return
+    font_mod = _get_renpy_font_mod(r)
+    text_mod = _get_renpy_text_mod(r)
     if font_mod is None or not hasattr(font_mod, "get_font"):
         return
     _TRANS["font_hooked"] = True
     orig_get_font = font_mod.get_font
+    _TRANS["orig_get_font"] = orig_get_font
     def hooked_get_font(fn, *args, **kwargs):
         if _TRANS["enabled"] and _TRANS["cjk_font_token"]:
             if isinstance(fn, (_TEXT_TYPE, bytes)):
-                if not _is_icon_font_name(fn):
+                if not _is_icon_font_name(fn) and not _is_emoji_font_name(fn, r):
                     fn = _TRANS["cjk_font_token"]
             elif type(fn).__name__ == "FontGroup":
                 fn = _TRANS["cjk_font_token"]
@@ -1418,21 +2293,27 @@ def _ensure_cjk_font(r):
     token = _TRANS["cjk_font_token"]
     if token and r is not None:
         _install_font_loader_hooks(r)
-        _install_font_get_hooks(r)
+        if not _install_text_segment_hook(r):
+            _install_font_get_hooks(r)
         cfg = getattr(r, "config", None)
         if cfg is not None:
             sp = getattr(cfg, "searchpath", None)
             if isinstance(sp, list) and "C:/Windows/Fonts" not in sp:
                 sp.append("C:/Windows/Fonts")
-            fnm = getattr(cfg, "font_name_map", None)
-            if isinstance(fnm, dict) and token not in fnm:
-                fnm[token] = token
     return token
 
 
 def _apply_cjk_font_to_text(text_obj, rendered, r):
     style = getattr(text_obj, "style", None)
     if style is None:
+        return
+    if _TRANS["subsegment_hooked"]:
+        if hasattr(text_obj, "_okm_orig_font"):
+            try:
+                style.font = text_obj._okm_orig_font
+                delattr(text_obj, "_okm_orig_font")
+            except Exception:
+                pass
         return
     txt = ""
     if isinstance(rendered, (list, tuple)):
@@ -2309,6 +3190,8 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
     render_mod = getattr(getattr(r, "display", None), "render", None)
     redraw_fn = getattr(render_mod, "redraw", None) if render_mod is not None else None
     invalidate_fn = getattr(render_mod, "invalidate", None) if render_mod is not None else None
+    free_memory_fn = getattr(render_mod, "free_memory", None) if render_mod is not None else None
+    invalidated_ids = set()
 
     live_screens, tree_texts, live_inputs, screen_bound_vars, console_excluded_ids = _collect_live_tree_state(r)
     _track_committed_inputs(live_inputs, r)
@@ -2485,6 +3368,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                             invalidate_fn(t_obj)
                         if callable(redraw_fn):
                             redraw_fn(t_obj, 0)
+                        invalidated_ids.add(id(t_obj))
                 elif allow_capture and from_tree:
                     for s in _extract_strings_from_text_val(cur_t):
                         if _screen_text_needs_capture(s) and len(_TRANS["captured"]) < _TRANS["max_captured"]:
@@ -2521,6 +3405,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                     invalidate_fn(t_obj)
                 if callable(redraw_fn):
                     redraw_fn(t_obj, 0)
+                invalidated_ids.add(id(t_obj))
         except Exception as exc:
             _record_err(exc)
 
@@ -2528,6 +3413,45 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
     _TRANS["refresh_widgets_hit"] += widgets_hit
 
     # 3. Clear text layout cache & trigger interaction restart when needed
+    if force_restart:
+        for t_obj, _from_tree in combined_texts:
+            if id(t_obj) in invalidated_ids:
+                continue
+            try:
+                if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
+                    t_obj.kill_layout()
+            except Exception:
+                pass
+            if callable(invalidate_fn):
+                try:
+                    invalidate_fn(t_obj)
+                except Exception:
+                    pass
+            if callable(redraw_fn):
+                try:
+                    redraw_fn(t_obj, 0)
+                except Exception:
+                    pass
+            invalidated_ids.add(id(t_obj))
+        for inp_obj in live_inputs:
+            if id(inp_obj) in invalidated_ids:
+                continue
+            try:
+                if hasattr(inp_obj, "kill_layout") and callable(inp_obj.kill_layout):
+                    inp_obj.kill_layout()
+            except Exception:
+                pass
+            if callable(invalidate_fn):
+                try:
+                    invalidate_fn(inp_obj)
+                except Exception:
+                    pass
+            if callable(redraw_fn):
+                try:
+                    redraw_fn(inp_obj, 0)
+                except Exception:
+                    pass
+            invalidated_ids.add(id(inp_obj))
     if any_changed or force_restart:
         try:
             t_cls_mod = getattr(getattr(r, "text", None), "text", None)
@@ -2536,6 +3460,11 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                 lcc()
         except Exception as exc:
             _record_err(exc)
+        if force_restart and callable(free_memory_fn):
+            try:
+                free_memory_fn()
+            except Exception as exc:
+                _record_err(exc)
         try:
             iface = _get_renpy_interface(r)
             if iface is not None and hasattr(iface, "force_redraw"):
@@ -2858,7 +3787,7 @@ def _install_translation_hooks():
                         pass
                     if is_input_widget and _TRANS["enabled"]:
                         cjk_tok = _ensure_cjk_font(r)
-                        if cjk_tok and not _is_icon_font_name(kwargs.get("font")):
+                        if cjk_tok and not _TRANS["subsegment_hooked"] and not _is_icon_font_name(kwargs.get("font")) and not _is_emoji_font_name(kwargs.get("font"), r):
                             kwargs["font"] = cjk_tok
                     return orig_t_init(self, text, *args, **kwargs)
                 if _is_renpy_predicting(r):
@@ -2909,7 +3838,7 @@ def _install_translation_hooks():
                         pass
                 if _TRANS["enabled"]:
                     cjk_tok = _ensure_cjk_font(r)
-                    if cjk_tok and not _is_icon_font_name(kwargs.get("font")):
+                    if cjk_tok and not _TRANS["subsegment_hooked"] and not _is_icon_font_name(kwargs.get("font")) and not _is_emoji_font_name(kwargs.get("font"), r):
                         kwargs["font"] = cjk_tok
                 if is_what_widget:
                     prev_hook = _TRANS["in_hook"]

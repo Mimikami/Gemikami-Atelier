@@ -2227,4 +2227,520 @@ call_rpc("translation.setEntries", {
 assert renpy_agent._translate_text("{b}你好{/b}") == "{b}你好{/b}"
 assert call_rpc("translation.pollCaptured", {"limit": 50})["items"] == []
 
+# 12) Smart font fallback: SFNT cmap parser, TextSegment.subsegment, safety items, and cache invalidation
+import io as _io
+import os as _os
+import struct as _struct
+
+def _build_cmap_f4(ranges, iro_glyph_map=None):
+    """Build a valid OpenType cmap Format 4 subtable covering sorted (start, end, delta) tuples.
+    iro_glyph_map: optional dict {codepoint: glyph_id} emitted as a single idRangeOffset!=0 segment."""
+    segs = []
+    for s, e, d in ranges:
+        segs.append((s, e, d, 0, None))
+    if iro_glyph_map:
+        min_c = min(iro_glyph_map.keys())
+        max_c = max(iro_glyph_map.keys())
+        gids = [iro_glyph_map.get(c, 0) for c in range(min_c, max_c + 1)]
+        segs.append((min_c, max_c, 0, 1, gids))
+    segs.sort(key=lambda x: x[1])
+    segs.append((0xFFFF, 0xFFFF, 1, 0, None))
+    seg_count = len(segs)
+    sc2 = seg_count * 2
+    ends = [x[1] for x in segs]
+    starts = [x[0] for x in segs]
+    deltas = [x[2] for x in segs]
+    iros = []
+    glyph_array = []
+    for idx, (_s, _e, _d, flag, gids) in enumerate(segs):
+        if flag == 0:
+            iros.append(0)
+        else:
+            # Byte offset from iros[idx] position to start of its glyph_array slice
+            dist_entries = (seg_count - idx) + len(glyph_array)
+            iros.append(dist_entries * 2)
+            glyph_array.extend(gids)
+    body = (
+        _struct.pack(">%dH" % seg_count, *ends)
+        + _struct.pack(">H", 0)
+        + _struct.pack(">%dH" % seg_count, *starts)
+        + _struct.pack(">%dh" % seg_count, *deltas)
+        + _struct.pack(">%dH" % seg_count, *iros)
+        + (_struct.pack(">%dH" % len(glyph_array), *glyph_array) if glyph_array else b"")
+    )
+    length = 14 + len(body)
+    return _struct.pack(">HHHHHHH", 4, length, 0, sc2, 0, 0, 0) + body
+
+def _build_cmap_f12(groups):
+    """Build a valid OpenType cmap Format 12 subtable from (start, end, start_glyph_id) tuples."""
+    ng = len(groups)
+    length = 16 + 12 * ng
+    out = [_struct.pack(">HHIII", 12, 0, length, 0, ng)]
+    for sc, ec, sg in groups:
+        out.append(_struct.pack(">III", sc, ec, sg))
+    return b"".join(out)
+
+def _build_sfnt(f4_sub=None, f12_sub=None, sfnt_ver=b"\x00\x01\x00\x00"):
+    records = []
+    subs = b""
+    num_sub = (1 if f4_sub is not None else 0) + (1 if f12_sub is not None else 0)
+    base_off = 4 + 8 * num_sub
+    if f4_sub is not None:
+        records.append(_struct.pack(">HHI", 3, 1, base_off + len(subs)))
+        subs += f4_sub
+    if f12_sub is not None:
+        records.append(_struct.pack(">HHI", 3, 10, base_off + len(subs)))
+        subs += f12_sub
+    cmap_table = _struct.pack(">HH", 0, num_sub) + b"".join(records) + subs
+    table_off = 12 + 16
+    hdr = _struct.pack(">4sHHHH", sfnt_ver, 1, 16, 0, 0)
+    tdir = _struct.pack(">4sIII", b"cmap", 0, table_off, len(cmap_table))
+    return hdr + tdir + cmap_table
+
+def _build_ttc(sfnts):
+    nf = len(sfnts)
+    header_len = 12 + 4 * nf
+    offsets = []
+    blobs = b""
+    for blob in sfnts:
+        sfnt_off = header_len + len(blobs)
+        offsets.append(sfnt_off)
+        # In TTC files, TableRecord offsets are from the start of the TTC file.
+        tag, cs, t_off, t_len = _struct.unpack_from(">4sIII", blob, 12)
+        patched = blob[:12] + _struct.pack(">4sIII", tag, cs, t_off + sfnt_off, t_len) + blob[28:]
+        blobs += patched
+    hdr = _struct.pack(">4sHHI", b"ttcf", 1, 0, nf)
+    off_tbl = _struct.pack(">%dI" % nf, *offsets)
+    return hdr + off_tbl + blobs
+
+def _cps_to_f4_ranges(cps, base_gid=1):
+    scps = sorted(set(cps))
+    out = []
+    i = 0
+    while i < len(scps):
+        s = scps[i]
+        e = s
+        while i + 1 < len(scps) and scps[i + 1] == e + 1:
+            i += 1
+            e = scps[i]
+        # delta chosen so (s + delta) & 0xFFFF == base_gid (never 0)
+        d = (base_gid - s)
+        if d < -32768 or d > 32767:
+            # Split into a safe delta around 100
+            d = 0 if s >= 1 else 1
+        out.append((s, e, d))
+        i += 1
+    return out
+
+# 12a) SFNT cmap parsing: Format 4 (delta hole + iro!=0 gid==0 hole), Format 12 (sg==0 hole), TTC index@file, PUA exclusion
+f4_hole = _build_cmap_f4(
+    [(0x0041, 0x0045, -0x0043)],  # A->-2, B->-1, C(0x43)->0 (missing!), D->1, E->2
+    iro_glyph_map={0x0050: 10, 0x0051: 0, 0x0052: 12},  # P present, Q missing(gid=0), R present
+)
+cm_f4 = renpy_agent._parse_sfnt_cmap_stream(_io.BytesIO(_build_sfnt(f4_sub=f4_hole)), font_index=0, exclude_pua=False)
+assert cm_f4 is not None
+assert cm_f4.has(0x0041) and cm_f4.has(0x0042) and (not cm_f4.has(0x0043)) and cm_f4.has(0x0044) and cm_f4.has(0x0045)
+assert cm_f4.has(0x0050) and (not cm_f4.has(0x0051)) and cm_f4.has(0x0052)
+
+f12_blob = _build_sfnt(f12_sub=_build_cmap_f12([
+    (0x0020, 0x0022, 0),      # 0x0020 maps to gid 0 (missing!), 0x0021..0x0022 present
+    (0xE000, 0xE005, 50),     # BMP PUA
+    (0xF0000, 0xF0003, 60),   # Supp PUA-A
+    (0x20BB7, 0x20BB7, 70),   # 𠮷 (Ext B)
+]))
+cm_f12_keep = renpy_agent._parse_sfnt_cmap_stream(_io.BytesIO(f12_blob), font_index=0, exclude_pua=False)
+assert cm_f12_keep is not None
+assert (not cm_f12_keep.has(0x0020)) and cm_f12_keep.has(0x0021) and cm_f12_keep.has(0x0022)
+assert cm_f12_keep.has(0xE000) and cm_f12_keep.has(0xF0000) and cm_f12_keep.has(0x20BB7)
+cm_f12_nopua = renpy_agent._parse_sfnt_cmap_stream(_io.BytesIO(f12_blob), font_index=0, exclude_pua=True)
+assert (not cm_f12_nopua.has(0xE000)) and (not cm_f12_nopua.has(0xF0000)) and cm_f12_nopua.has(0x20BB7)
+
+# TTC with 2 faces: face 0 has 'X', face 1 has 'Y'
+ttc_bytes = _build_ttc([
+    _build_sfnt(f4_sub=_build_cmap_f4([(0x0058, 0x0058, 1)])),
+    _build_sfnt(f4_sub=_build_cmap_f4([(0x0059, 0x0059, 1)])),
+])
+cm_t0 = renpy_agent._parse_sfnt_cmap_stream(_io.BytesIO(ttc_bytes), font_index=0)
+cm_t1 = renpy_agent._parse_sfnt_cmap_stream(_io.BytesIO(ttc_bytes), font_index=1)
+assert cm_t0.has(0x0058) and not cm_t0.has(0x0059)
+assert cm_t1.has(0x0059) and not cm_t1.has(0x0058)
+assert renpy_agent._parse_sfnt_cmap_stream(_io.BytesIO(ttc_bytes), font_index=2) is None
+assert renpy_agent._parse_sfnt_cmap_stream(_io.BytesIO(b"not a font"), font_index=0) is None
+
+# Real Windows msyh.ttc check if present
+if _os.path.isfile("C:/Windows/Fonts/msyh.ttc"):
+    cm_msyh = renpy_agent._parse_sfnt_cmap_path("C:/Windows/Fonts/msyh.ttc", font_index=0, exclude_pua=True)
+    assert cm_msyh is not None
+    assert renpy_agent._font_is_sc_capable(cm_msyh) is True
+    for icon_ch in u"\u27f2\u25ba\u25f0\u2798\u279a\u21f2\u25b8\u2665\u266a\u2713\U00020bb7\u3299\u3297":
+        assert not cm_msyh.has(ord(icon_ch)), "Unexpected glyph in msyh.ttc: %r" % (icon_ch,)
+    assert cm_msyh.has(0x2026)  # …
+    assert cm_msyh.has(0xE000) is False
+
+# 12b) Cluster iterator: Py2.7 UCS-2 surrogate pairs, combining marks, VS, and ZWJ sequences
+sur_clusters = list(renpy_agent._iter_clusters(u"A\ud842\udfb7B"))
+assert len(sur_clusters) == 3
+assert sur_clusters[1][0] == u"\ud842\udfb7" and sur_clusters[1][1] == 0x20BB7
+comb_clusters = list(renpy_agent._iter_clusters(u"e\u0301\u4e2d"))
+assert len(comb_clusters) == 2 and comb_clusters[0][0] == u"e\u0301" and comb_clusters[1][0] == u"\u4e2d"
+vs_clusters = list(renpy_agent._iter_clusters(u"\u2764\ufe0f\u2764\U000e0100x"))
+assert len(vs_clusters) == 3 and vs_clusters[0][0] == u"\u2764\ufe0f" and vs_clusters[1][0] == u"\u2764\U000e0100"
+zwj_clusters = list(renpy_agent._iter_clusters(u"\U0001f468\u200d\U0001f4bb\u4e2d"))
+assert len(zwj_clusters) == 2 and zwj_clusters[0][0] == u"\U0001f468\u200d\U0001f4bb" and zwj_clusters[1][0] == u"\u4e2d"
+
+# 12c) Full TextSegment.subsegment smart font fallback integration tests
+# Build synthetic SFNT fonts served via unhooked loader
+_synth_cjk_cps = (
+    list(range(0x0020, 0x007F))
+    + [0x2014, 0x201C, 0x201D, 0x2026, 0x3002, 0xFF0C, 0x4E2D, 0x597D, 0x611F, 0x6211, 0x4E0D, 0x80FD, 0x5C31, 0x505A, 0x7231, 0x4E48, 0x64A4, 0x9500, 0x6D4B, 0x8BD5, 0x6A21, 0x7EC4]
+    + list(renpy_agent._SC_PROBE_CPS)
+)
+_synth_cjk_sfnt = _build_sfnt(
+    f4_sub=_build_cmap_f4(_cps_to_f4_ranges([c for c in _synth_cjk_cps if c <= 0xFFFF])),
+    f12_sub=_build_cmap_f12([(0xE000, 0xE002, 900)]),  # Include PUA in raw file to test exclusion on cjk_cmap!
+)
+_koga3_sfnt = _build_sfnt(
+    f4_sub=_build_cmap_f4(_cps_to_f4_ranges(
+        list(range(0x0020, 0x007F)) + [0x27F2, 0x25BA, 0x25F0, 0x2798, 0x279A, 0x21F2, 0x25B8, 0x2665, 0x266A, 0x2713, 0xE000]
+    ))
+)
+_lato_sfnt = _build_sfnt(
+    f4_sub=_build_cmap_f4(_cps_to_f4_ranges(list(range(0x0020, 0x007F))))  # No … (U+2026), no CJK
+)
+_sc_game_sfnt = _build_sfnt(
+    f4_sub=_build_cmap_f4(_cps_to_f4_ranges(
+        list(range(0x0020, 0x007F)) + list(renpy_agent._SC_PROBE_CPS) + [0x4E2D, 0x597D, 0x611F, 0x3002, 0xFF0C]
+    ))
+)
+_jp_game_sfnt = _build_sfnt(
+    f4_sub=_build_cmap_f4(_cps_to_f4_ranges(list(range(0x0020, 0x007F)) + [0x4E2D, 0x5B66, 0x3042]))  # fails SC probe
+)
+_fa_sfnt = _build_sfnt(
+    f4_sub=_build_cmap_f4(_cps_to_f4_ranges(list(range(0x0020, 0x007F)) + [0xF000, 0xF001]))
+)
+_emoji_sfnt = _build_sfnt(
+    f4_sub=_build_cmap_f4(_cps_to_f4_ranges([0x3299, 0x3297, 0x2764]))
+)
+_custom_ttc_sfnt = _build_ttc([
+    _build_sfnt(f4_sub=_build_cmap_f4(_cps_to_f4_ranges(list(range(0x0020, 0x007F))))),  # index 0: non-SC
+    _sc_game_sfnt,  # index 1: native SC!
+])
+
+_virtual_fonts = {
+    "KoGa3.ttf": _koga3_sfnt,
+    "Lato.ttf": _lato_sfnt,
+    "NativeSC.ttf": _sc_game_sfnt,
+    "JPOnly.ttf": _jp_game_sfnt,
+    "FontAwesome.ttf": _fa_sfnt,
+    "TwemojiCOLRv0.ttf": _emoji_sfnt,
+    "CustomEmoji.ttf": _emoji_sfnt,
+    "DualFace.ttc": _custom_ttc_sfnt,
+}
+
+class _MockFontGroup(object):
+    def __init__(self, entries, default=None):
+        self.map = list(entries)
+        self.default = default
+    def segment(self, s):
+        out = []
+        for ch in s:
+            cp = ord(ch)
+            found = None
+            for st, en, fn in self.map:
+                s0 = 0 if st is None else st
+                e0 = 0x10FFFF if en is None else en
+                if s0 <= cp <= e0:
+                    found = fn
+                    break
+            if found is None:
+                found = self.default
+            if found is None:
+                raise Exception("Character U+%04x not found in FontGroup" % cp)
+            if out and out[-1][0] == found:
+                out[-1] = (found, out[-1][1] + ch)
+            else:
+                out.append((found, ch))
+        return out
+_MockFontGroup.__name__ = "FontGroup"
+
+class _MockImageFont(object):
+    def __init__(self, chars):
+        self.widths = dict((c, 10) for c in chars)
+
+class _MockTextSegment(object):
+    def __init__(self, font="Lato.ttf", size=24, bold=False, italic=False, axis=None, instance=None, features=None):
+        self.font = font
+        self.size = size
+        self.bold = bold
+        self.italic = italic
+        self.axis = axis
+        self.instance = instance
+        self.features = features
+    def subsegment(self, s):
+        if type(self.font).__name__ == "FontGroup":
+            # Mimic Ren'Py FontGroup validation raising on unmapped chars
+            self.font.segment(s)
+        img_fonts = getattr(renpy_font_mod, "image_fonts", {})
+        if (self.font, self.size, self.bold, self.italic) in img_fonts:
+            imf = img_fonts[(self.font, self.size, self.bold, self.italic)]
+            for ch in s:
+                if ch not in imf.widths:
+                    raise Exception("Character %r not found in image-based font." % ch)
+        return [(self, s)]
+
+# Save global state and install TextSegment + virtual font loader
+saved_font_state = {
+    "cjk_font_path": renpy_agent._TRANS["cjk_font_path"],
+    "cjk_font_token": renpy_agent._TRANS["cjk_font_token"],
+    "cjk_cmap": renpy_agent._TRANS["cjk_cmap"],
+    "cjk_cmap_path": renpy_agent._TRANS["cjk_cmap_path"],
+    "orig_cmap_cache": dict(renpy_agent._TRANS["orig_cmap_cache"]),
+    "orig_cmap_order": list(renpy_agent._TRANS["orig_cmap_order"]),
+    "orig_loader_load": renpy_agent._TRANS["orig_loader_load"],
+    "font_hooked": renpy_agent._TRANS["font_hooked"],
+    "subsegment_hooked": renpy_agent._TRANS["subsegment_hooked"],
+    "get_font": renpy_font_mod.get_font,
+    "text_get_font": renpy_text_mod.get_font,
+    "orig_get_font": renpy_agent._TRANS["orig_get_font"],
+    "hooked": renpy_agent._TRANS["hooked"],
+    "text_cls": renpy_text_mod.Text,
+    "fnm": dict(config_mod.font_name_map),
+}
+saved_store_style = getattr(store_mod, "style", None)
+_tmp_cjk_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "_tmp_okm_synth_cjk.ttf")
+with open(_tmp_cjk_path, "wb") as _tf:
+    _tf.write(_synth_cjk_sfnt)
+
+def _virt_loader_load(name, directory=None):
+    if name in _virtual_fonts:
+        return _io.BytesIO(_virtual_fonts[name])
+    raise IOError("missing virtual font: " + str(name))
+
+try:
+    config_mod.font_name_map.clear()
+    renpy_text_mod.TextSegment = _MockTextSegment
+    renpy_font_mod.font_replacement_map = {("aliasedsc.ttf", False, False): ("1@DualFace.ttc", False, False)}
+    renpy_font_mod.image_fonts = {("ScoreBitmap.png", 24, False, False): _MockImageFont("0123456789:")}
+    store_mod.style = types.SimpleNamespace(emoji_font="CustomEmoji.ttf")
+    renpy_agent._TRANS["orig_loader_load"] = _virt_loader_load
+    renpy_agent._TRANS["orig_cmap_cache"] = {}
+    renpy_agent._TRANS["orig_cmap_order"] = []
+    renpy_agent._TRANS["cjk_font_path"] = _tmp_cjk_path
+    renpy_agent._TRANS["cjk_font_token"] = "__okm_cjk_font__.ttf"
+    renpy_agent._TRANS["cjk_cmap_path"] = None
+    renpy_agent._TRANS["cjk_cmap"] = None
+    renpy_agent._TRANS["subsegment_hooked"] = False
+
+    call_rpc("translation.configure", {"enabled": True})
+    assert renpy_agent._ensure_cjk_font(renpy_mod) == "__okm_cjk_font__.ttf"
+    assert renpy_agent._TRANS["subsegment_hooked"] is True
+    # Safety item 1: fnm[token] = token MUST NOT be added
+    assert "__okm_cjk_font__.ttf" not in config_mod.font_name_map
+    # Legacy get_font hook must be uninstalled when TextSegment.subsegment is present
+    assert renpy_agent._TRANS["font_hooked"] is False
+    assert renpy_font_mod.get_font("Lato.ttf", 24) == "Lato.ttf"
+
+    # hooked_text_init & _apply_cjk_font_to_text must NOT clobber font when subsegment is hooked
+    renpy_agent._TRANS["hooked"] = False
+    class _NoClobberText(object):
+        def __init__(self, text, *args, **kwargs):
+            self.style = MockStyle()
+            self.style.font = kwargs.get("font") or "KoGa3.ttf"
+            self.font_kwarg = kwargs.get("font")
+            self.text = text
+        def set_text(self, text, *args, **kwargs):
+            self.text = text
+    renpy_text_mod.Text = _NoClobberText
+    renpy_agent._install_translation_hooks()
+    nc_t = renpy_text_mod.Text("Hello", font="KoGa3.ttf")
+    assert nc_t.font_kwarg == "KoGa3.ttf"
+    assert nc_t.style.font == "KoGa3.ttf"
+    nc_t._okm_orig_font = "KoGa3.ttf"
+    nc_t.style.font = "__okm_cjk_font__.ttf"
+    renpy_agent._apply_cjk_font_to_text(nc_t, u"中文", renpy_mod)
+    assert nc_t.style.font == "KoGa3.ttf"
+
+    cjk_tok = "__okm_cjk_font__.ttf"
+
+    # KoGa3 Mod icons stay in KoGa3.ttf
+    for icon_str in (u"\u27f2", u"\u25ba\u25ba", u"\u25ba", u"\u2798\u25f0", u"\u25f0\u279a", u"\u2798Q", u"Q\u279a", u"\u21f2", u"\u25b8"):
+        seg_k = _MockTextSegment(font="KoGa3.ttf")
+        res_k = seg_k.subsegment(icon_str)
+        assert len(res_k) == 1 and res_k[0][0].font == "KoGa3.ttf" and res_k[0][1] == icon_str, (icon_str, res_k)
+
+    # PUA glyph in KoGa3 stays in KoGa3 even though _synth_cjk_sfnt raw cmap had E000..E002
+    seg_pua = _MockTextSegment(font="KoGa3.ttf")
+    res_pua = seg_pua.subsegment(u"\ue000 \u64a4\u9500")
+    assert [(ts.font, tx) for ts, tx in res_pua] == [("KoGa3.ttf", u"\ue000 "), (cjk_tok, u"\u64a4\u9500")], res_pua
+
+    # Mixed non-SC CJK segment gets uniform cjk_tok typography
+    seg_mix = _MockTextSegment(font="Lato.ttf")
+    res_mix = seg_mix.subsegment(u"Maddy\uff0c\u6211\u4e0d\u80fd\u5c31\u505a\u7231\u3002")
+    assert len(res_mix) == 1 and res_mix[0][0].font == cjk_tok
+    assert seg_mix.font == "Lato.ttf"  # self.font never mutated!
+
+    # B2: rescue standalone missing non-CJK punctuation via orig_cmap
+    seg_b2 = _MockTextSegment(font="Lato.ttf")
+    res_b2 = seg_b2.subsegment(u"Wait\u2026")
+    assert [(ts.font, tx) for ts, tx in res_b2] == [("Lato.ttf", "Wait"), (cjk_tok, u"\u2026")], res_b2
+
+    # B3: preserve native SC game font passing SC probe (direct + font_replacement_map with index@ttc!)
+    seg_sc = _MockTextSegment(font="NativeSC.ttf")
+    res_sc = seg_sc.subsegment(u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")
+    assert [(ts.font, tx) for ts, tx in res_sc] == [("NativeSC.ttf", u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")]
+    seg_sc_alias = _MockTextSegment(font="AliasedSC.ttf")
+    res_sc_alias = seg_sc_alias.subsegment(u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")
+    assert [(ts.font, tx) for ts, tx in res_sc_alias] == [("AliasedSC.ttf", u"\u597d\u611f\uff0c\u4e2d\u6587\u3002")]
+    # JP-only font fails SC probe and falls back for CJK
+    seg_jp = _MockTextSegment(font="JPOnly.ttf")
+    res_jp = seg_jp.subsegment(u"\u597d\u611f")
+    assert [(ts.font, tx) for ts, tx in res_jp] == [(cjk_tok, u"\u597d\u611f")]
+
+    # Safety item 2: closed FontGroup (no default) must NOT raise; open FontGroup routes smartly
+    closed_fg = _MockFontGroup([(0x2700, 0x27FF, "KoGa3.ttf")], default=None)
+    seg_cfg = _MockTextSegment(font=closed_fg)
+    res_cfg = seg_cfg.subsegment(u"\u27f2 \u64a4\u9500")
+    assert res_cfg[0][0].font is closed_fg and res_cfg[0][1] == u"\u27f2"
+    assert res_cfg[1][0].font == cjk_tok and res_cfg[1][1] == u" \u64a4\u9500"
+    open_fg = _MockFontGroup([(0x2700, 0x27FF, "KoGa3.ttf")], default="Lato.ttf")
+    seg_ofg = _MockTextSegment(font=open_fg)
+    res_ofg = seg_ofg.subsegment(u"\u27f2 \u64a4\u9500")
+    assert res_ofg[0][0].font is open_fg and res_ofg[0][1] == u"\u27f2 "
+    assert res_ofg[1][0].font == cjk_tok and res_ofg[1][1] == u"\u64a4\u9500"
+
+    # Safety item 3: registered ImageFont must NOT raise on CJK or unmapped space
+    seg_img = _MockTextSegment(font="ScoreBitmap.png", size=24)
+    res_img = seg_img.subsegment(u"12 \u597d\u611f")
+    assert res_img[0][0].font == "ScoreBitmap.png" and res_img[0][1] == "12"
+    assert res_img[1][0].font == cjk_tok and res_img[1][1] == u" \u597d\u611f"
+
+    # Safety item 4: Variable font attrs cleared on cjk_tok clone, self unchanged
+    seg_vf = _MockTextSegment(font="Lato.ttf", axis={"wght": 700}, instance="Bold", features={"liga": 1})
+    res_vf = seg_vf.subsegment(u"\u597d\u611f")
+    assert len(res_vf) == 1 and res_vf[0][0] is not seg_vf
+    assert res_vf[0][0].font == cjk_tok
+    assert res_vf[0][0].axis is None and res_vf[0][0].instance is None and res_vf[0][0].features is None
+    assert seg_vf.font == "Lato.ttf" and seg_vf.axis == {"wght": 700} and seg_vf.instance == "Bold" and seg_vf.features == {"liga": 1}
+
+    # Safety item 5: Py2.7 surrogate pair + combining mark missing from cjk_cmap kept intact in orig_font
+    seg_sur = _MockTextSegment(font="Lato.ttf")
+    res_sur = seg_sur.subsegment(u"\u597d\ud842\udfb7")
+    assert [(ts.font, tx) for ts, tx in res_sur] == [(cjk_tok, u"\u597d"), ("Lato.ttf", u"\ud842\udfb7")], res_sur
+
+    # Safety item 6: icon font ("A 好感") & emoji fonts (TwemojiCOLRv0.ttf, style.emoji_font, real seguiemj.ttf)
+    seg_fa = _MockTextSegment(font="FontAwesome.ttf")
+    res_fa = seg_fa.subsegment(u"A \u597d\u611f")
+    assert [(ts.font, tx) for ts, tx in res_fa] == [("FontAwesome.ttf", "A "), (cjk_tok, u"\u597d\u611f")], res_fa
+    for ef_name in ("TwemojiCOLRv0.ttf", "CustomEmoji.ttf"):
+        seg_em = _MockTextSegment(font=ef_name)
+        res_em = seg_em.subsegment(u"\u3299\u3297 \u6d4b\u8bd5")
+        assert [(ts.font, tx) for ts, tx in res_em] == [(ef_name, u"\u3299\u3297 "), (cjk_tok, u"\u6d4b\u8bd5")], (ef_name, res_em)
+    if _os.path.isfile("C:/Windows/Fonts/seguiemj.ttf"):
+        seg_se = _MockTextSegment(font="seguiemj.ttf")
+        res_se = seg_se.subsegment(u"\u3299 \u6d4b\u8bd5")
+        assert res_se[0][0].font == "seguiemj.ttf" and res_se[0][1] == u"\u3299 "
+        assert res_se[1][0].font == cjk_tok and res_se[1][1] == u"\u6d4b\u8bd5"
+
+    # When translation is disabled, subsegment passes straight through
+    call_rpc("translation.configure", {"enabled": False})
+    assert _MockTextSegment(font="Lato.ttf").subsegment(u"\u597d\u611f")[0][0].font == "Lato.ttf"
+    call_rpc("translation.configure", {"enabled": True})
+
+    # Safety item 7: force_restart=True invalidates/redraws ALL combined_texts & live_inputs, calls layout_cache_clear, free_memory, force_redraw, restart_interaction (never kill_cache)
+    _inval_log = []
+    _redraw_log = []
+    _kill_layout_log = []
+    _cache_log = []
+    class _SpyWidget(object):
+        def __init__(self, txt):
+            self.text = txt
+        def kill_layout(self):
+            _kill_layout_log.append(self)
+    _unchanged_t = _SpyWidget("Unchanged")
+    _spy_inp = _SpyWidget("Typed")
+    _spy_inp.editable = True
+    _orig_collect = renpy_agent._collect_live_tree_state
+    _orig_inv = getattr(renpy_render_mod, "invalidate", None)
+    _orig_red = getattr(renpy_render_mod, "redraw", None)
+    _orig_fm = getattr(renpy_render_mod, "free_memory", None)
+    _orig_lcc = getattr(renpy_text_mod, "layout_cache_clear", None)
+    _orig_iface = getattr(getattr(renpy_mod, "game", None), "interface", None)
+    class _SpyIface(object):
+        force_redraw = False
+    _spy_iface = _SpyIface()
+    try:
+        renpy_agent._collect_live_tree_state = lambda _r: ([], [_unchanged_t], [_spy_inp], {}, set())
+        renpy_render_mod.invalidate = lambda d: _inval_log.append(d)
+        renpy_render_mod.redraw = lambda d, delay: _redraw_log.append((d, delay))
+        renpy_render_mod.free_memory = lambda: _cache_log.append("free_memory")
+        renpy_text_mod.layout_cache_clear = lambda: _cache_log.append("layout_cache_clear")
+        renpy_mod.game.interface = _spy_iface
+        assert not hasattr(renpy_render_mod, "kill_cache")
+        prev_rs = renpy_mod.restart_count
+        _spy_inp.editable = False
+        renpy_agent._do_live_refresh(renpy_mod, force_restart=True, allow_capture=False)
+        assert _unchanged_t in _inval_log and _spy_inp in _inval_log
+        assert any(d is _unchanged_t for d, _ in _redraw_log) and any(d is _spy_inp for d, _ in _redraw_log)
+        assert _unchanged_t in _kill_layout_log and _spy_inp in _kill_layout_log
+        assert "layout_cache_clear" in _cache_log and "free_memory" in _cache_log
+        assert _spy_iface.force_redraw is True
+        assert renpy_mod.restart_count > prev_rs
+        # Periodic tick (force_restart=False) must NOT call free_memory
+        _cache_log[:] = []
+        renpy_agent._do_live_refresh(renpy_mod, force_restart=False, allow_capture=False)
+        assert "free_memory" not in _cache_log
+    finally:
+        renpy_agent._collect_live_tree_state = _orig_collect
+        if _orig_inv is None:
+            if hasattr(renpy_render_mod, "invalidate"):
+                delattr(renpy_render_mod, "invalidate")
+        else:
+            renpy_render_mod.invalidate = _orig_inv
+        renpy_render_mod.redraw = _orig_red
+        if _orig_fm is None:
+            if hasattr(renpy_render_mod, "free_memory"):
+                delattr(renpy_render_mod, "free_memory")
+        else:
+            renpy_render_mod.free_memory = _orig_fm
+        if _orig_lcc is None:
+            if hasattr(renpy_text_mod, "layout_cache_clear"):
+                delattr(renpy_text_mod, "layout_cache_clear")
+        else:
+            renpy_text_mod.layout_cache_clear = _orig_lcc
+        if _orig_iface is None:
+            if hasattr(renpy_mod.game, "interface"):
+                delattr(renpy_mod.game, "interface")
+        else:
+            renpy_mod.game.interface = _orig_iface
+finally:
+    if _os.path.isfile(_tmp_cjk_path):
+        _os.remove(_tmp_cjk_path)
+    config_mod.font_name_map.clear()
+    config_mod.font_name_map.update(saved_font_state["fnm"])
+    if hasattr(renpy_text_mod, "TextSegment"):
+        delattr(renpy_text_mod, "TextSegment")
+    if hasattr(renpy_font_mod, "font_replacement_map"):
+        delattr(renpy_font_mod, "font_replacement_map")
+    if hasattr(renpy_font_mod, "image_fonts"):
+        delattr(renpy_font_mod, "image_fonts")
+    if saved_store_style is None:
+        if hasattr(store_mod, "style"):
+            delattr(store_mod, "style")
+    else:
+        store_mod.style = saved_store_style
+    renpy_text_mod.Text = saved_font_state["text_cls"]
+    renpy_font_mod.get_font = saved_font_state["get_font"]
+    renpy_text_mod.get_font = saved_font_state["text_get_font"]
+    renpy_agent._TRANS["orig_get_font"] = saved_font_state["orig_get_font"]
+    renpy_agent._TRANS["cjk_font_path"] = saved_font_state["cjk_font_path"]
+    renpy_agent._TRANS["cjk_font_token"] = saved_font_state["cjk_font_token"]
+    renpy_agent._TRANS["cjk_cmap"] = saved_font_state["cjk_cmap"]
+    renpy_agent._TRANS["cjk_cmap_path"] = saved_font_state["cjk_cmap_path"]
+    renpy_agent._TRANS["orig_cmap_cache"] = saved_font_state["orig_cmap_cache"]
+    renpy_agent._TRANS["orig_cmap_order"] = saved_font_state["orig_cmap_order"]
+    renpy_agent._TRANS["orig_loader_load"] = saved_font_state["orig_loader_load"]
+    renpy_agent._TRANS["font_hooked"] = saved_font_state["font_hooked"]
+    renpy_agent._TRANS["subsegment_hooked"] = saved_font_state["subsegment_hooked"]
+    renpy_agent._TRANS["hooked"] = saved_font_state["hooked"]
+
 print("renpy_agent.test.py: ALL TESTS PASSED")
