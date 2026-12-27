@@ -3389,4 +3389,486 @@ def _test_renpy_853_contracts():
 
 _test_renpy_853_contracts()
 
+
+def _test_string_translator_and_pure_interp():
+    import collections as _collections
+    import types as _types
+
+    # Save globals we mutate so tests stay completely isolated.
+    saved_trans = dict(renpy_agent._TRANS)
+    saved_sys_tr = sys.modules.get("renpy.translation")
+    saved_sys_pred = sys.modules.get("renpy.display.predict")
+    saved_sys_scr = sys.modules.get("renpy.display.screen")
+    saved_sys_text = sys.modules.get("renpy.text.text")
+    saved_get_renpy = renpy_agent._get_renpy
+    saved_render = getattr(renpy_agent, "_get_renpy", None)
+    del saved_render
+
+    try:
+        # 1. StringTranslator.translate hook intercepts pre-bound __(), avoids double-fire,
+        #    uses defaultdict.get(None) without inserting None, respects predicting/console/
+        #    explicit-None/default_stl/None-return guards, and guards AST _resolve_renpy_active_lang.
+        stl_calls = []
+
+        class _FakeStringTranslator(object):
+            def __init__(self):
+                self.translations = {}
+
+            def translate(self, old):
+                stl_calls.append(old)
+                if old is None:
+                    return None
+                return self.translations.get(old, old)
+
+        # Notice: do NOT pre-insert None key so we prove defaultdict.get(None) doesn't insert it!
+        tr_strings = _collections.defaultdict(_FakeStringTranslator)
+        ru_stl = tr_strings["russian"]
+        ru_stl.translations["Position: Bent over your desk"] = "RU: Position"
+        ru_stl.translations["Hover label"] = "RU: Hover"
+        ru_stl.translations["Raw speaker"] = "RU: Speaker"
+        ru_stl.translations["Menu option"] = "RU: Menu"
+        ru_stl.translations["Untranslated Menu"] = "RU: Untranslated Menu"
+        assert None not in tr_strings
+
+        fake_prefs = _types.SimpleNamespace(language="russian")
+        fake_translator = _types.SimpleNamespace(strings=tr_strings, language_translates={})
+        fake_script = _types.SimpleNamespace(translator=fake_translator, namemap={}, all_stmts=[])
+        fake_pred_mod = _types.SimpleNamespace(predicting=False)
+        fake_scr_mod = _types.SimpleNamespace(_current_screen=None)
+        def _fake_current_screen():
+            return fake_scr_mod._current_screen
+        fake_scr_mod.current_screen = _fake_current_screen
+
+        redraw_log = []
+        fake_render_mod = _types.SimpleNamespace(
+            redraw=lambda w, d: redraw_log.append((w, d)),
+            invalidate=lambda w: None,
+            free_memory=lambda: None,
+        )
+
+        class _PureText(object):
+            def __init__(self, text, slow=None, scope=None, substitute=None, **kwargs):
+                self.substitute = True if substitute is None else substitute
+                self.tokenized = kwargs.get("tokenized", False)
+                self.locked = kwargs.get("locked", False)
+                self.style = _types.SimpleNamespace(name="", font="DejaVuSans.ttf")
+                self.text = None
+                self.dirty = False
+                self.update_calls = 0
+                self.kill_calls = 0
+                self.set_text_calls = 0
+                self._cached_size = None
+                self.set_text(text, scope=scope, substitute=self.substitute, update=True)
+
+            def _eval_text(self, text, scope, substitute):
+                if substitute and isinstance(text, renpy_agent._TEXT_TYPE) and text.startswith("[") and text.endswith("]"):
+                    expr = text[1:-1]
+                    if scope and expr in scope:
+                        return [scope[expr]]
+                    if expr == "tt.value" and scope and "tt" in scope:
+                        return [scope["tt"].value]
+                    if expr == "message!tq" and scope and "message" in scope:
+                        val = scope["message"].replace("{", "{{")
+                        return [val]
+                if isinstance(text, (list, tuple)):
+                    return list(text)
+                return [text]
+
+            def set_text(self, text, scope=None, substitute=False, update=True):
+                self.set_text_calls += 1
+                if self.locked:
+                    return False
+                new_t = self._eval_text(text, scope, substitute)
+                if new_t == self.text:
+                    return False
+                if not update:
+                    return True
+                self.text = new_t
+                self.dirty = True
+                self.update()
+                return True
+
+            def kill_layout(self):
+                self.kill_calls += 1
+                self._cached_size = None
+
+            def update(self):
+                self.update_calls += 1
+                s = self.text[0] if isinstance(self.text, list) and self.text else renpy_agent._safe_text(self.text)
+                self._cached_size = (len(s) * 10, 20)
+
+            def get_size(self):
+                if self._cached_size is None:
+                    self.update()
+                return self._cached_size
+
+        def _orig_translate_string(s, language=None, _sentinel=object()):
+            lang = fake_prefs.language if language is _sentinel else language
+            # Simulate Ren'Py minstore binding directly to original translate_string.
+            if lang is None and fake_prefs.language is not None:
+                return tr_strings[None].translate(s) if None in tr_strings else s
+            return tr_strings[lang].translate(s)
+
+        # Wrap with Ren'Py-like default sentinel so explicit language=None differs from omitted language.
+        _DEFAULT_SENTINEL = object()
+        def _renpy_translate_string(s, language=_DEFAULT_SENTINEL):
+            lang = fake_prefs.language if language is _DEFAULT_SENTINEL else language
+            return tr_strings[lang].translate(s)
+
+        prebound_dunder = _renpy_translate_string  # sim: from renpy.translation import translate_string as __
+
+        fake_tr_mod = _types.SimpleNamespace(
+            translate_string=_renpy_translate_string,
+            StringTranslator=_FakeStringTranslator,
+        )
+        fake_text_mod = _types.SimpleNamespace(Text=_PureText)
+        fake_exports = _types.SimpleNamespace(
+            translate_string=_renpy_translate_string,
+            current_screen=_fake_current_screen,
+        )
+        fake_r = _types.SimpleNamespace(
+            game=_types.SimpleNamespace(preferences=fake_prefs, script=fake_script, context=lambda: _types.SimpleNamespace(current=None)),
+            translation=fake_tr_mod,
+            exports=fake_exports,
+            display=_types.SimpleNamespace(predict=fake_pred_mod, screen=fake_scr_mod, render=fake_render_mod),
+            text=_types.SimpleNamespace(text=fake_text_mod),
+            store=_types.SimpleNamespace(),
+            config=_types.SimpleNamespace(),
+        )
+        sys.modules["renpy.translation"] = fake_tr_mod
+        sys.modules["renpy.display.predict"] = fake_pred_mod
+        sys.modules["renpy.display.screen"] = fake_scr_mod
+        sys.modules["renpy.text.text"] = fake_text_mod
+        renpy_agent._get_renpy = lambda: fake_r
+
+        # Reset hook state & install hooks
+        renpy_agent._TRANS["hooked"] = False
+        renpy_agent._TRANS["in_hook"] = False
+        renpy_agent._TRANS["orig_translate_string"] = None
+        renpy_agent._TRANS["enabled"] = True
+        renpy_agent._TRANS["capture"] = True
+        renpy_agent._TRANS["captured"] = []
+        renpy_agent._TRANS["captured_set"] = set()
+        renpy_agent._TRANS["live_texts"] = []
+        renpy_agent._TRANS["custom_names_lower"] = set()
+        renpy_agent._TRANS["cast_names_lower"] = set()
+        renpy_agent._install_translation_hooks()
+
+        # Verify defaultdict.get(None) did NOT insert None key during hook install
+        assert None not in tr_strings
+
+        # Load a Chinese-targeting English-source dictionary
+        call_rpc("translation.setEntries", {
+            "replace": True,
+            "silent": True,
+            "entries": {
+                "RU: Position": u"姿势：趴在桌子上",
+                "Position: Bent over your desk": u"姿势：趴在你的书桌上",
+                "Position: Kneeling": u"姿势：跪着",
+                "RU: Hover": u"悬停标签",
+                "RU: Speaker": u"说话人",
+                "RU: Menu": u"菜单选项",
+                "Open Inventory": u"打开物品栏",
+                "Close Menu": u"关闭菜单",
+                "{{b}Alert!{{/b}": u"{{b}警告！{{/b}",
+            },
+        })
+        assert renpy_agent._TRANS["dict_targets_zh"] is True
+        assert renpy_agent._TRANS["dict_src_is_jp"] is False
+
+        # Pre-bound __() bypasses translate_string monkey-patch, caught by StringTranslator.translate!
+        assert prebound_dunder("Position: Bent over your desk") == u"姿势：趴在你的书桌上" or prebound_dunder("Position: Bent over your desk") == u"姿势：趴在桌子上"
+        assert prebound_dunder("Hover label") == u"悬停标签"
+        assert None not in tr_strings
+
+        # translate_string() itself does NOT double-fire StringTranslator.translate translation/capture
+        renpy_agent._TRANS["captured"] = []
+        renpy_agent._TRANS["captured_set"] = set()
+        caps_before = len(renpy_agent._TRANS["captured"])
+        assert fake_tr_mod.translate_string("Untranslated TS Once") == "Untranslated TS Once"
+        ts_matches = [it for it in renpy_agent._TRANS["captured"] if it["original"] == "Untranslated TS Once"]
+        assert len(ts_matches) == 1
+        assert len(renpy_agent._TRANS["captured"]) == caps_before + 1
+
+        # Explicit language=None bypasses translation in both translate_string and StringTranslator.translate
+        default_stl = tr_strings[None]
+        default_stl.translations["Hover label"] = "Hover label"
+        assert fake_tr_mod.translate_string("Hover label", language=None) == "Hover label"
+        assert fake_tr_mod.translate_string("Hover label", None) == "Hover label"
+        assert default_stl.translate("Hover label") == "Hover label"
+        # But active language translator still translates!
+        assert ru_stl.translate("Hover label") == u"悬停标签"
+
+        # Non-string None return from StringTranslator.translate is safe
+        assert ru_stl.translate(None) is None
+
+        # Predicting guard skips StringTranslator.translate
+        fake_pred_mod.predicting = True
+        try:
+            assert prebound_dunder("Hover label") == "RU: Hover"
+        finally:
+            fake_pred_mod.predicting = False
+
+        # Console screen guard skips StringTranslator.translate
+        fake_scr_mod._current_screen = _types.SimpleNamespace(screen_name="_console")
+        try:
+            assert prebound_dunder("Hover label") == "RU: Hover"
+        finally:
+            fake_scr_mod._current_screen = None
+
+        # AST _resolve_renpy_active_lang sets in_hook=True so StringTranslator.translate does NOT translate/capture
+        renpy_agent._TRANS["captured"] = []
+        renpy_agent._TRANS["captured_set"] = set()
+        assert renpy_agent._resolve_ast_speaker('"Raw speaker"', fake_r) == "RU: Speaker"
+        class _AstSay(object):
+            def __init__(self, what, who):
+                self.what = what
+                self.who = who
+                self.identifier = None
+                self.next = None
+        _AstSay.__name__ = "Say"
+        class _AstMenu(object):
+            def __init__(self, items):
+                self.items = items
+                self.next = None
+        _AstMenu.__name__ = "Menu"
+        fake_say_node = _AstSay("Hover label", '"Raw speaker"')
+        assert renpy_agent._resolve_ast_say_what(fake_say_node, fake_script, fake_r) == "RU: Hover"
+        fake_menu_node = _AstMenu([("Untranslated Menu", None, None)])
+        la_out = []
+        renpy_agent._walk_renpy_ast(fake_menu_node, fake_script, fake_r, 5, 0, 0, 1, set(), [], [0], la_out, set(), None)
+        assert any(it["original"] == "RU: Untranslated Menu" for it in la_out)
+        assert len(renpy_agent._TRANS["captured"]) == 0
+
+        # 2. Pure-interpolation Text: init + get_size
+        tt = _types.SimpleNamespace(value="Position: Bent over your desk")
+        t_tip = _PureText("[tt.value]", scope={"tt": tt}, substitute=True)
+        assert t_tip.text == [u"姿势：趴在你的书桌上"]
+        assert t_tip._okm_is_pure_interp is True
+        assert t_tip._okm_post_sub_orig == ["Position: Bent over your desk"]
+        assert t_tip.get_size() == (len(u"姿势：趴在你的书桌上") * 10, 20)
+
+        # SL2 update=False probe (unchanged): returns False, keeps translated text, zero redraw/update
+        upd0 = t_tip.update_calls
+        rd0 = len(redraw_log)
+        assert t_tip.set_text("[tt.value]", scope={"tt": tt}, substitute=True, update=False) is False
+        assert t_tip.text == [u"姿势：趴在你的书桌上"]
+        assert t_tip.update_calls == upd0
+        assert len(redraw_log) == rd0
+
+        # SL2 update=True (unchanged): returns False, keeps translated text, zero redraw/update
+        assert t_tip.set_text("[tt.value]", scope={"tt": tt}, substitute=True, update=True) is False
+        assert t_tip.text == [u"姿势：趴在你的书桌上"]
+        assert t_tip.update_calls == upd0
+        assert len(redraw_log) == rd0
+
+        # SL2 update=False probe (changed): returns True, keeps previous translated text during probe
+        tt.value = "Position: Kneeling"
+        assert t_tip.set_text("[tt.value]", scope={"tt": tt}, substitute=True, update=False) is True
+        assert t_tip.text == [u"姿势：趴在你的书桌上"]
+        assert t_tip.update_calls == upd0
+
+        # SL2 update=True (changed): translates new text and updates/redraws
+        assert t_tip.set_text("[tt.value]", scope={"tt": tt}, substitute=True, update=True) is True
+        assert t_tip.text == [u"姿势：跪着"]
+        assert t_tip._okm_post_sub_orig == ["Position: Kneeling"]
+        assert t_tip.update_calls > upd0
+        assert len(redraw_log) > rd0
+
+        # locked=True skips mutation in hooked_set_text
+        t_tip.locked = True
+        tt.value = "Open Inventory"
+        assert t_tip.set_text("[tt.value]", scope={"tt": tt}, substitute=True, update=True) is False
+        assert t_tip.text == [u"姿势：跪着"]
+        t_tip.locked = False
+
+        # Py7 set_text returning None (unchanged and changed)
+        class _Py7Text(_PureText):
+            def set_text(self, text, scope=None, substitute=False, update=True):
+                self.set_text_calls += 1
+                if self.locked:
+                    return None
+                new_t = self._eval_text(text, scope, substitute)
+                if new_t == self.text:
+                    return None
+                if not update:
+                    return None
+                self.text = new_t
+                self.dirty = True
+                self.update()
+                return None
+
+        _Py7Text.__init__ = _PureText.__init__
+        _Py7Text.set_text = fake_text_mod.Text.set_text.__func__ if hasattr(fake_text_mod.Text.set_text, "__func__") else fake_text_mod.Text.set_text
+        # Wrap a Py7-style Text using the hooked set_text
+        tt7 = _types.SimpleNamespace(value="Open Inventory")
+        t_py7 = _PureText("[tt.value]", scope={"tt": tt7}, substitute=True)
+        orig_st_method = _PureText.set_text
+        def _py7_orig_behavior(self, text, scope=None, substitute=False, update=True):
+            ret = orig_st_method(self, text, scope=scope, substitute=substitute, update=update)
+            del ret
+            return None
+        assert t_py7.text == [u"打开物品栏"]
+        py7_u0 = t_py7.update_calls
+        assert t_py7.set_text("[tt.value]", scope={"tt": tt7}, substitute=True, update=True) is False
+        assert t_py7.text == [u"打开物品栏"]
+        assert t_py7.update_calls == py7_u0
+
+        # Also directly verify Ren'Py 7 None return path with a fresh class hooked via _install_translation_hooks
+        saved_hooked = renpy_agent._TRANS["hooked"]
+        class _Py7Base(object):
+            def __init__(self, text, slow=None, scope=None, substitute=None, **kwargs):
+                self.substitute = True if substitute is None else substitute
+                self.tokenized = kwargs.get("tokenized", False)
+                self.locked = kwargs.get("locked", False)
+                self.style = _types.SimpleNamespace(name="", font="DejaVuSans.ttf")
+                self.text = None
+                self.dirty = False
+                self.update_calls = 0
+                self.set_text(text, scope=scope, substitute=self.substitute, update=True)
+            def set_text(self, text, scope=None, substitute=False, update=True):
+                if self.locked:
+                    return None
+                val = scope[text[1:-1]] if (substitute and isinstance(text, renpy_agent._TEXT_TYPE) and text.startswith("[") and text.endswith("]") and scope and text[1:-1] in scope) else text
+                new_t = [val]
+                if new_t == self.text:
+                    return None
+                if not update:
+                    return None
+                self.text = new_t
+                self.update()
+                return None
+            def kill_layout(self):
+                pass
+            def update(self):
+                self.update_calls += 1
+        fake_text_mod.Text = _Py7Base
+        renpy_agent._TRANS["hooked"] = False
+        renpy_agent._install_translation_hooks()
+        sc7 = {"x": "Open Inventory"}
+        w7 = _Py7Base("[x]", scope=sc7, substitute=True)
+        assert w7.text == [u"打开物品栏"]
+        u7_0 = w7.update_calls
+        assert w7.set_text("[x]", scope=sc7, substitute=True, update=True) is None
+        assert w7.text == [u"打开物品栏"]
+        assert w7.update_calls == u7_0
+        sc7["x"] = "Close Menu"
+        assert w7.set_text("[x]", scope=sc7, substitute=True, update=True) is None
+        assert w7.text == [u"关闭菜单"]
+        assert w7.update_calls > u7_0
+        fake_text_mod.Text = _PureText
+        renpy_agent._TRANS["hooked"] = saved_hooked
+
+        # tokenized=True, substitute=False, is_what_widget skipped
+        t_tok = _PureText("[tt.value]", scope={"tt": tt}, substitute=True, tokenized=True)
+        assert t_tok._okm_is_pure_interp is False
+        assert t_tok.text == ["Open Inventory"]
+        t_nosub = _PureText("[tt.value]", scope={"tt": tt}, substitute=False)
+        assert t_nosub._okm_is_pure_interp is False
+        assert t_nosub.text == ["[tt.value]"]
+        t_what = _PureText("[tt.value]", scope={"tt": tt}, substitute=True, id="what")
+        assert t_what._okm_is_pure_interp is False
+        assert t_what.text == ["Open Inventory"]
+
+        # [message!tq] preserves '{{' (never unescaped!)
+        msg_scope = {"message": "{b}Alert!{/b}"}
+        t_notify = _PureText("[message!tq]", scope=msg_scope, substitute=True)
+        assert t_notify.text == [u"{{b}警告！{{/b}"]
+        msg_scope["message"] = "{i}Unseen!{/i}"
+        t_notify.set_text("[message!tq]", scope=msg_scope, substitute=True, update=True)
+        assert t_notify.text == ["{{i}Unseen!{{/i}"]
+
+        # _do_live_refresh in-place update & toggle-OFF restore WITHOUT calling set_text
+        renpy_agent._TRANS["dict"].pop("Dynamic Tip", None)
+        tt_live = _types.SimpleNamespace(value="Dynamic Tip")
+        t_live = _PureText("[tt.value]", scope={"tt": tt_live}, substitute=True)
+        assert t_live.text == ["Dynamic Tip"]
+        st_before = t_live.set_text_calls
+        call_rpc("translation.setEntries", {
+            "entries": {"Dynamic Tip": u"动态提示"},
+            "silent": True,
+        })
+        renpy_agent._do_live_refresh(fake_r, force_restart=False, allow_capture=False)
+        assert t_live.text == [u"动态提示"]
+        assert t_live.set_text_calls == st_before
+        renpy_agent._TRANS["enabled"] = False
+        renpy_agent._do_live_refresh(fake_r, force_restart=False, allow_capture=False)
+        assert t_live.text == ["Dynamic Tip"]
+        assert t_live.set_text_calls == st_before
+        renpy_agent._TRANS["enabled"] = True
+
+        # URL filtering & cast_names / custom_names / "Mary & Louise" filtering
+        renpy_agent._TRANS["cast_names_lower"].update(["mary", "louise"])
+        renpy_agent._TRANS["custom_names_lower"].update(["playername"])
+        renpy_agent._TRANS["captured"] = []
+        renpy_agent._TRANS["captured_set"] = set()
+        for skip_val in (
+            "https://example.com/page",
+            "http://example.com",
+            "file:///C:/foo",
+            "mailto:test@example.com",
+            "{a=https://example.com}https://example.com{/a}",
+            "{a=[archive_url]}[archive_url]{/a}",
+            "Mary",
+            "Mary & Louise",
+            "PlayerName",
+        ):
+            _PureText("[v]", scope={"v": skip_val}, substitute=True)
+        assert len(renpy_agent._TRANS["captured"]) == 0, "unexpected captures: %r" % (renpy_agent._TRANS["captured"],)
+
+        # Concatenated-Chinese _queue_capture suppression
+        renpy_agent._TRANS["captured"] = []
+        renpy_agent._TRANS["captured_set"] = set()
+        renpy_agent._queue_capture(u"好感度\n90", "renpy.string")
+        renpy_agent._queue_capture(u"AP: 10\n行动力", "renpy.string")
+        renpy_agent._queue_capture(u"体力\n{color=#fff}100{/color}", "renpy.string")
+        assert len(renpy_agent._TRANS["captured"]) == 0
+        # >= 2 Latin words, kana, Hangul, Cyrillic are NOT suppressed
+        renpy_agent._queue_capture(u"姿势 Open Menu", "renpy.string")
+        renpy_agent._queue_capture(u"世界 こんにちは", "renpy.string")
+        renpy_agent._queue_capture(u"世界 안녕", "renpy.string")
+        renpy_agent._queue_capture(u"世界 Привет", "renpy.string")
+        caps = [it["original"] for it in renpy_agent._TRANS["captured"]]
+        assert len(caps) == 4, "expected 4 non-Chinese captures, got %r" % (caps,)
+
+        # JP-source dictionary does NOT suppress kanji-only capture
+        call_rpc("translation.setEntries", {
+            "replace": True,
+            "silent": True,
+            "entries": {
+                u"こんにちは": u"你好",
+                u"ありがとう": u"谢谢",
+                u"さようなら": u"再见",
+            },
+        })
+        assert renpy_agent._TRANS["dict_targets_zh"] is True
+        assert renpy_agent._TRANS["dict_src_is_jp"] is True
+        renpy_agent._TRANS["captured"] = []
+        renpy_agent._TRANS["captured_set"] = set()
+        renpy_agent._queue_capture(u"冒険者", "renpy.text")
+        assert len(renpy_agent._TRANS["captured"]) == 1
+    finally:
+        renpy_agent._TRANS.clear()
+        renpy_agent._TRANS.update(saved_trans)
+        renpy_agent._get_renpy = saved_get_renpy
+        if saved_sys_tr is not None:
+            sys.modules["renpy.translation"] = saved_sys_tr
+        else:
+            sys.modules.pop("renpy.translation", None)
+        if saved_sys_pred is not None:
+            sys.modules["renpy.display.predict"] = saved_sys_pred
+        else:
+            sys.modules.pop("renpy.display.predict", None)
+        if saved_sys_scr is not None:
+            sys.modules["renpy.display.screen"] = saved_sys_scr
+        else:
+            sys.modules.pop("renpy.display.screen", None)
+        if saved_sys_text is not None:
+            sys.modules["renpy.text.text"] = saved_sys_text
+        else:
+            sys.modules.pop("renpy.text.text", None)
+
+
+_test_string_translator_and_pure_interp()
+
 print("renpy_agent.test.py: ALL TESTS PASSED")

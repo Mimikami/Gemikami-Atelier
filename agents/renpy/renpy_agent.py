@@ -96,11 +96,14 @@ _TRANS = {
     "active_say_what": None,
     "input_editable_state": {},
     "orig_input": None,
+    "dict_targets_zh": False,
+    "dict_src_is_jp": False,
 }
 _NUM_RE = re.compile(r"\d+")
 _HAS_LETTER_OR_CJK_RE = re.compile(u"[A-Za-z\u00C0-\u024F\u0400-\u04FF\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]")
 _STRFTIME_SPEC_RE = re.compile(r"%[-#_0^]?([aAbBcdHIjmMpSwWxXyYZ])")
 _RENPY_TAG_ONLY_RE = re.compile(r"\{[^{}]*\}")
+_URL_PREFIXES = ("http://", "https://", "file://", "mailto:")
 
 try:
     _TEXT_TYPE = unicode  # Python 2
@@ -758,7 +761,277 @@ def _strip_balanced_outer_renpy_tag(txt):
     return ("".join(prefix_parts), s[start:end], "".join(suffix_parts))
 
 
+def _strip_renpy_tags_keep_escaped(txt):
+    if not txt:
+        return ""
+    s = _safe_text(txt)
+    if "{" not in s:
+        return s
+    n = len(s)
+    i = 0
+    out = []
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n and s[i + 1] in ("{", "}", "\\"):
+            out.append(s[i:i + 2])
+            i += 2
+            continue
+        if ch == "{" and i + 1 < n and s[i + 1] == "{":
+            out.append("{{")
+            i += 2
+            continue
+        if ch == "{":
+            depth = 1
+            j = i + 1
+            while j < n and depth > 0:
+                c2 = s[j]
+                if c2 == "{":
+                    depth += 1
+                elif c2 == "}":
+                    depth -= 1
+                j += 1
+            if depth == 0:
+                i = j
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _is_url_text(raw):
+    low = _strip_renpy_tags_keep_escaped(raw).strip().lower()
+    if not low:
+        return False
+    for pref in _URL_PREFIXES:
+        if low.startswith(pref):
+            return True
+    return False
+
+
+def _is_known_standalone_name(raw):
+    low = _safe_text(raw).strip().lower()
+    if not low:
+        return False
+    custom = _TRANS["custom_names_lower"]
+    cast = _TRANS["cast_names_lower"]
+    if not custom and not cast:
+        return False
+    if low in custom or low in cast:
+        return True
+    if "&" in low:
+        parts = [p.strip() for p in low.split("&")]
+        if len(parts) >= 2 and all(p and (p in custom or p in cast) for p in parts):
+            return True
+    return False
+
+
+def _is_known_post_sub_literal(raw):
+    ps = _TRANS["post_sub_dict"]
+    if not ps:
+        return False
+    s = _safe_text(raw)
+    if s in ps:
+        return True
+    if "[" in s:
+        peeled = _strip_balanced_outer_renpy_tag(s)
+        if peeled and peeled[1] in ps:
+            return True
+    return False
+
+
+def _has_braces_in_bracket_span(s):
+    n = len(s)
+    i = 0
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n and s[i + 1] in ("[", "]", "\\"):
+            i += 2
+            continue
+        if ch == "[" and i + 1 < n and s[i + 1] == "[":
+            i += 2
+            continue
+        if ch == "[":
+            depth = 1
+            j = i + 1
+            saw_brace = False
+            while j < n and depth > 0:
+                c2 = s[j]
+                if c2 == "[":
+                    depth += 1
+                elif c2 == "]":
+                    depth -= 1
+                elif c2 in ("{", "}"):
+                    saw_brace = True
+                j += 1
+            if depth == 0 and saw_brace:
+                return True
+            i = j if depth == 0 else i + 1
+            continue
+        i += 1
+    return False
+
+
+def _is_pure_interp_text_arg(raw_text):
+    s = None
+    if isinstance(raw_text, (_TEXT_TYPE, bytes)):
+        s = _safe_text(raw_text)
+    elif isinstance(raw_text, (list, tuple)) and len(raw_text) == 1 and isinstance(raw_text[0], (_TEXT_TYPE, bytes)):
+        s = _safe_text(raw_text[0])
+    if s is None:
+        return False
+    if _is_known_post_sub_literal(s) or _has_braces_in_bracket_span(s):
+        return False
+    return _has_renpy_interp(s) and _is_pure_renpy_interp_or_tags(s)
+
+
+def _should_skip_pure_interp_text(raw):
+    txt = _safe_text(raw)
+    stripped = txt.strip()
+    if not stripped or stripped.isdigit():
+        return True
+    if _is_renpy_file_time_text(txt):
+        return True
+    if len(stripped) == 1 and ord(stripped) < 128:
+        return True
+    if "{a=edit:" in stripped or ('File "' in stripped and ("Exception:" in stripped or "line " in stripped)):
+        return True
+    tag_stripped = _strip_renpy_tags_keep_escaped(txt).strip()
+    if not tag_stripped or tag_stripped.isdigit():
+        return True
+    if len(tag_stripped) == 1 and ord(tag_stripped) < 128:
+        return True
+    low = tag_stripped.lower()
+    for pref in _URL_PREFIXES:
+        if low.startswith(pref):
+            return True
+    if not _is_known_post_sub_literal(txt) and _is_pure_renpy_interp_or_tags(txt):
+        return True
+    if _is_known_standalone_name(tag_stripped):
+        return True
+    if not _HAS_LETTER_OR_CJK_RE.search(tag_stripped):
+        return True
+    return False
+
+
+def _extract_single_text_str(val):
+    if isinstance(val, (_TEXT_TYPE, bytes)):
+        return (_safe_text(val), "str")
+    if isinstance(val, list) and len(val) == 1 and isinstance(val[0], (_TEXT_TYPE, bytes)):
+        return (_safe_text(val[0]), "list")
+    if isinstance(val, tuple) and len(val) == 1 and isinstance(val[0], (_TEXT_TYPE, bytes)):
+        return (_safe_text(val[0]), "tuple")
+    return (None, None)
+
+
+def _wrap_single_text_str(s, kind):
+    if kind == "list":
+        return [s]
+    if kind == "tuple":
+        return (s,)
+    return s
+
+
+def _has_hanzi(s):
+    if not s:
+        return False
+    for ch in _safe_text(s):
+        cp = ord(ch)
+        if (0x4E00 <= cp <= 0x9FFF) or (0x3400 <= cp <= 0x4DBF):
+            return True
+    return False
+
+
+def _has_kana(s):
+    if not s:
+        return False
+    for ch in _safe_text(s):
+        cp = ord(ch)
+        if 0x3040 <= cp <= 0x30FF:
+            return True
+    return False
+
+
+def _has_kana_hangul_cyrillic(s):
+    if not s:
+        return False
+    for ch in _safe_text(s):
+        cp = ord(ch)
+        if (0x3040 <= cp <= 0x30FF) or (0xAC00 <= cp <= 0xD7AF) or (0x0400 <= cp <= 0x04FF):
+            return True
+    return False
+
+
+def _recompute_dict_lang_hints(dict_obj=None):
+    d = dict_obj if dict_obj is not None else _TRANS["dict"]
+    zh_tr = 0
+    kana_src = 0
+    total = len(d)
+    for k, v in d.items():
+        if zh_tr < 3 and v != k and _has_hanzi(v) and not _has_kana(v):
+            zh_tr += 1
+        if kana_src < 3 and _has_kana(k):
+            kana_src += 1
+        if zh_tr >= 3 and kana_src >= 3:
+            break
+    _TRANS["dict_targets_zh"] = (zh_tr >= 3 or (total < 20 and zh_tr >= 1))
+    _TRANS["dict_src_is_jp"] = (kana_src >= 3 or (total < 20 and kana_src >= 1))
+
+
+def _is_pure_target_chinese(raw):
+    if not _TRANS.get("dict_targets_zh", False) or _TRANS.get("dict_src_is_jp", False):
+        return False
+    txt = _safe_text(raw)
+    stripped = _strip_renpy_real_tags_and_interps(txt, keep_escaped=True).strip()
+    if not stripped or not _has_hanzi(stripped):
+        return False
+    if _has_kana_hangul_cyrillic(stripped):
+        return False
+    if len(_LATIN_WORD_RE.findall(stripped)) >= 2:
+        return False
+    return True
+
+
+def _apply_pure_interp_post_sub(t_obj, r, capture=True):
+    cur_val = getattr(t_obj, "text", None)
+    cur_str, kind = _extract_single_text_str(cur_val)
+    if cur_str is None:
+        return False
+    if _should_skip_pure_interp_text(cur_str):
+        try:
+            t_obj._okm_post_sub_orig = cur_val
+            t_obj._okm_post_sub_tr = None
+            t_obj._okm_applied_tr = None
+        except Exception:
+            pass
+        return False
+    tr_str = (
+        _translate_renpy_text_arg(cur_str, "renpy.text", True, True)
+        if capture
+        else _lookup_renpy_text_arg(cur_str, allow_post_sub=True)
+    )
+    if tr_str != cur_str:
+        tr_val = _wrap_single_text_str(tr_str, kind)
+        try:
+            t_obj._okm_post_sub_orig = cur_val
+            t_obj._okm_post_sub_tr = tr_val
+            t_obj._okm_applied_tr = tr_val
+            t_obj.text = tr_val
+        except Exception:
+            return False
+        _apply_cjk_font_to_text(t_obj, tr_val, r)
+        return True
+    try:
+        t_obj._okm_post_sub_orig = cur_val
+        t_obj._okm_post_sub_tr = None
+        t_obj._okm_applied_tr = None
+    except Exception:
+        pass
+    return False
+
+
 def _queue_capture(txt, ctx):
+    if _is_pure_target_chinese(txt):
+        return
     if _TRANS["capture"] and len(_TRANS["captured"]) < _TRANS["max_captured"] and txt not in _TRANS["captured_set"]:
         _TRANS["captured_set"].add(txt)
         _TRANS["captured"].append({"original": txt, "context": ctx})
@@ -1296,6 +1569,7 @@ def _screen_text_needs_capture(raw):
         or txt in _TRANS["captured_set"]
         or _is_pure_renpy_interp_or_tags(stripped)
         or _is_renpy_file_time_text(txt)
+        or _is_url_text(txt)
     ):
         return False
     if len(stripped) == 1 and ord(stripped) < 128:
@@ -3538,6 +3812,94 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
             ):
                 continue
             cur_t = getattr(t_obj, "text", None)
+            if getattr(t_obj, "_okm_is_pure_interp", False):
+                if (
+                    getattr(t_obj, "tokenized", False)
+                    or getattr(t_obj, "substitute", True) is False
+                    or getattr(t_obj, "_okm_is_what", False)
+                ):
+                    continue
+                ps_orig = getattr(t_obj, "_okm_post_sub_orig", None)
+                ps_tr = getattr(t_obj, "_okm_post_sub_tr", None)
+                if _TRANS["enabled"]:
+                    if ps_orig is None:
+                        base_val = cur_t
+                    elif ps_tr is None and cur_t is not None and not _text_equals(cur_t, ps_orig):
+                        base_val = cur_t
+                    else:
+                        base_val = ps_orig
+                    base_str, base_kind = _extract_single_text_str(base_val)
+                    if base_str is None:
+                        continue
+                    if _should_skip_pure_interp_text(base_str):
+                        continue
+                    desired_str = _lookup_renpy_text_arg(base_str, allow_post_sub=True)
+                    if desired_str != base_str:
+                        desired_val = _wrap_single_text_str(desired_str, base_kind)
+                        if not _text_equals(cur_t, desired_val):
+                            try:
+                                t_obj._okm_post_sub_orig = base_val
+                                t_obj._okm_post_sub_tr = desired_val
+                                t_obj._okm_applied_tr = desired_val
+                                t_obj.text = desired_val
+                            except Exception:
+                                continue
+                            _apply_cjk_font_to_text(t_obj, desired_val, r)
+                            try:
+                                t_obj.dirty = True
+                            except Exception:
+                                pass
+                            prev_hook = _TRANS["in_hook"]
+                            _TRANS["in_hook"] = True
+                            try:
+                                if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
+                                    t_obj.kill_layout()
+                                if hasattr(t_obj, "update") and callable(t_obj.update):
+                                    t_obj.update()
+                            finally:
+                                _TRANS["in_hook"] = prev_hook
+                            if callable(invalidate_fn):
+                                invalidate_fn(t_obj)
+                            if callable(redraw_fn):
+                                redraw_fn(t_obj, 0)
+                            any_changed = True
+                            widgets_hit += 1
+                            invalidated_ids.add(id(t_obj))
+                    elif allow_capture and from_tree:
+                        if _screen_text_needs_capture(base_str) and not _is_pure_target_chinese(base_str):
+                            if len(_TRANS["captured"]) < _TRANS["max_captured"]:
+                                _TRANS["captured_set"].add(base_str)
+                                _TRANS["captured"].append({"original": base_str, "context": "renpy.screen"})
+                else:
+                    if ps_tr is None or ps_orig is None:
+                        continue
+                    try:
+                        t_obj.text = ps_orig
+                        t_obj._okm_post_sub_tr = None
+                        t_obj._okm_applied_tr = None
+                    except Exception:
+                        continue
+                    try:
+                        t_obj.dirty = True
+                    except Exception:
+                        pass
+                    prev_hook = _TRANS["in_hook"]
+                    _TRANS["in_hook"] = True
+                    try:
+                        if hasattr(t_obj, "kill_layout") and callable(t_obj.kill_layout):
+                            t_obj.kill_layout()
+                        if hasattr(t_obj, "update") and callable(t_obj.update):
+                            t_obj.update()
+                    finally:
+                        _TRANS["in_hook"] = prev_hook
+                    if callable(invalidate_fn):
+                        invalidate_fn(t_obj)
+                    if callable(redraw_fn):
+                        redraw_fn(t_obj, 0)
+                    any_changed = True
+                    widgets_hit += 1
+                    invalidated_ids.add(id(t_obj))
+                continue
             orig_t = getattr(t_obj, "_okm_orig_text", None)
             if orig_t is None and cur_t is not None:
                 if isinstance(cur_t, (_TEXT_TYPE, bytes)):
@@ -3616,7 +3978,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
                         invalidated_ids.add(id(t_obj))
                 elif allow_capture and from_tree:
                     for s in _extract_strings_from_text_val(cur_t):
-                        if _screen_text_needs_capture(s) and len(_TRANS["captured"]) < _TRANS["max_captured"]:
+                        if _screen_text_needs_capture(s) and not _is_pure_target_chinese(s) and len(_TRANS["captured"]) < _TRANS["max_captured"]:
                             _TRANS["captured_set"].add(s)
                             _TRANS["captured"].append({"original": s, "context": "renpy.screen"})
             else:
@@ -3903,6 +4265,8 @@ def _resolve_renpy_active_lang(text_arg):
                 return text_arg
         if not s or _is_known_translated_output(s):
             return text_arg
+        prev_hook = _TRANS["in_hook"]
+        _TRANS["in_hook"] = True
         try:
             resolved = orig_ts(s, lang)
             if isinstance(resolved, _TEXT_TYPE) and resolved:
@@ -3914,6 +4278,8 @@ def _resolve_renpy_active_lang(text_arg):
                     return resolved
             except Exception:
                 pass
+        finally:
+            _TRANS["in_hook"] = prev_hook
     return text_arg
 
 
@@ -3930,25 +4296,26 @@ def _install_translation_hooks():
     tr_mod = _safe_getattr(r, "translation", None) or sys.modules.get("renpy.translation")
     def _make_hooked_translate_string(orig_fn):
         def hooked_translate_string(s, *args, **kwargs):
-            res = orig_fn(s, *args, **kwargs)
             explicit_none_lang = (
                 ("language" in kwargs and kwargs.get("language") is None)
                 or (len(args) >= 1 and args[0] is None)
             )
-            if (
-                _TRANS["enabled"]
-                and not _TRANS["in_hook"]
-                and not explicit_none_lang
-                and not _is_renpy_predicting(r)
-                and not _is_in_console_screen(r)
-            ):
-                _TRANS["in_hook"] = True
-                try:
+            if _TRANS["in_hook"]:
+                return orig_fn(s, *args, **kwargs)
+            _TRANS["in_hook"] = True
+            try:
+                res = orig_fn(s, *args, **kwargs)
+                if (
+                    _TRANS["enabled"]
+                    and not explicit_none_lang
+                    and not _is_renpy_predicting(r)
+                    and not _is_in_console_screen(r)
+                ):
                     _record_recent_escaped_pre_sub(res)
                     return _translate_renpy_text_arg(res, "renpy.string", True, False)
-                finally:
-                    _TRANS["in_hook"] = False
-            return res
+                return res
+            finally:
+                _TRANS["in_hook"] = False
         try:
             hooked_translate_string._okm_ts_hooked = True
         except Exception:
@@ -3969,6 +4336,56 @@ def _install_translation_hooks():
             wrapped_ts = _make_hooked_translate_string(cur_ts)
             ts_wrappers[ts_key] = wrapped_ts
         ts_host.translate_string = wrapped_ts
+    # Hook StringTranslator.translate so pre-bound __() (from minstore.py / stores) is intercepted.
+    stl_cls = _safe_getattr(tr_mod, "StringTranslator", None) if tr_mod is not None else None
+    if stl_cls is None:
+        _g_init = _safe_getattr(r, "game", None)
+        _sc_init = _safe_getattr(_g_init, "script", None) if _g_init is not None else None
+        _tr_init = _safe_getattr(_sc_init, "translator", None) if _sc_init is not None else None
+        _st_init = _safe_getattr(_tr_init, "strings", None) if _tr_init is not None else None
+        if isinstance(_st_init, dict):
+            _def_init = _st_init.get(None)
+            if _def_init is not None and _safe_hasattr(_def_init, "translate"):
+                stl_cls = type(_def_init)
+    if stl_cls is not None and _safe_hasattr(stl_cls, "translate"):
+        orig_stl_tr = _safe_getattr(stl_cls, "translate", None)
+        if orig_stl_tr is not None and not getattr(orig_stl_tr, "_okm_stl_hooked", False):
+            def hooked_stl_translate(self, old, *args, **kwargs):
+                res = orig_stl_tr(self, old, *args, **kwargs)
+                if (
+                    _TRANS["enabled"]
+                    and not _TRANS["in_hook"]
+                    and isinstance(res, (_TEXT_TYPE, bytes))
+                    and res
+                    and not _is_renpy_predicting(r)
+                    and not _is_in_console_screen(r)
+                ):
+                    game_mod = _safe_getattr(r, "game", None)
+                    prefs = _safe_getattr(game_mod, "preferences", None) if game_mod is not None else None
+                    prefs_lang = _safe_getattr(prefs, "language", None) if prefs is not None else None
+                    if prefs_lang is not None:
+                        script_obj = _safe_getattr(game_mod, "script", None) if game_mod is not None else None
+                        translator = _safe_getattr(script_obj, "translator", None) if script_obj is not None else None
+                        tr_strings = _safe_getattr(translator, "strings", None) if translator is not None else None
+                        if isinstance(tr_strings, dict):
+                            default_stl = tr_strings.get(None)
+                            if default_stl is not None and self is default_stl:
+                                return res
+                    _TRANS["in_hook"] = True
+                    try:
+                        _record_recent_escaped_pre_sub(res)
+                        return _translate_renpy_text_arg(res, "renpy.string", True, False)
+                    finally:
+                        _TRANS["in_hook"] = False
+                return res
+            try:
+                hooked_stl_translate._okm_stl_hooked = True
+            except Exception:
+                pass
+            try:
+                stl_cls.translate = hooked_stl_translate
+            except Exception:
+                pass
     # Hook renpy.input / renpy.exports.input to persist player-entered custom names on commit.
     input_targets = []
     if exp_mod is not None and hasattr(exp_mod, "input"):
@@ -4160,29 +4577,42 @@ def _install_translation_hooks():
                     self._okm_is_what = is_what_widget
                 except Exception:
                     pass
-                if not _TRANS["in_hook"]:
+                entry_in_hook = _TRANS["in_hook"]
+                is_pure_interp = False
+                if not entry_in_hook:
                     sub_arg = kwargs["substitute"] if "substitute" in kwargs else (args[2] if len(args) >= 3 else None)
+                    effective_sub = (sub_arg is True) or (sub_arg is None and getattr(self, "substitute", True) is not False)
                     if _TRANS["enabled"] and not is_what_widget and sub_arg is not False:
                         raw_text = _resolve_renpy_active_lang(raw_text)
                         text = raw_text
                     has_interp = _has_renpy_interp(raw_text)
+                    is_pure_interp = bool(
+                        effective_sub
+                        and not is_what_widget
+                        and not getattr(self, "tokenized", False)
+                        and not kwargs.get("tokenized", False)
+                        and not getattr(self, "locked", False)
+                        and _is_pure_interp_text_arg(raw_text)
+                    )
                     try:
                         self._okm_has_interp = has_interp
+                        self._okm_is_pure_interp = is_pure_interp
                         if not isinstance(raw_text, _TEXT_TYPE) or not _is_known_translated_output(raw_text) or _has_exact_dict_override(raw_text):
                             self._okm_orig_text = raw_text
                     except Exception:
                         pass
-                    if _TRANS["enabled"] and not is_what_widget:
+                    if _TRANS["enabled"] and not is_what_widget and not is_pure_interp:
                         _TRANS["in_hook"] = True
                         try:
                             text_ctx = "renpy.who" if is_who_widget else "renpy.text"
                             text = _translate_renpy_text_arg(text, text_ctx)
                         finally:
                             _TRANS["in_hook"] = False
-                    try:
-                        self._okm_applied_tr = text if text != raw_text else None
-                    except Exception:
-                        pass
+                    if not is_pure_interp:
+                        try:
+                            self._okm_applied_tr = text if text != raw_text else None
+                        except Exception:
+                            pass
                 if _TRANS["enabled"]:
                     cjk_tok = _ensure_cjk_font(r)
                     if cjk_tok and not _TRANS["subsegment_hooked"] and not _is_icon_font_name(kwargs.get("font")) and not _is_emoji_font_name(kwargs.get("font"), r):
@@ -4191,9 +4621,19 @@ def _install_translation_hooks():
                 _TRANS["in_hook"] = True
                 try:
                     res = orig_t_init(self, text, *args, **kwargs)
+                    if is_pure_interp and _TRANS["enabled"] and not getattr(self, "locked", False) and not getattr(self, "tokenized", False):
+                        if _apply_pure_interp_post_sub(self, r, capture=True):
+                            try:
+                                self.dirty = True
+                            except Exception:
+                                pass
+                            if hasattr(self, "kill_layout") and callable(self.kill_layout):
+                                self.kill_layout()
+                            if hasattr(self, "update") and callable(self.update):
+                                self.update()
                 finally:
                     _TRANS["in_hook"] = prev_hook
-                if not has_interp:
+                if not has_interp or is_pure_interp:
                     _track_live_text(self)
                 return res
             text_cls.__init__ = hooked_text_init
@@ -4237,6 +4677,7 @@ def _install_translation_hooks():
                         self._okm_is_what = True
                     except Exception:
                         pass
+                is_pure_interp = False
                 if not _TRANS["in_hook"]:
                     if hasattr(self, "_okm_orig_end"):
                         try:
@@ -4249,16 +4690,157 @@ def _install_translation_hooks():
                         sub_arg = args[1]
                     else:
                         sub_arg = False
+                    if "update" in kwargs:
+                        upd_arg = kwargs["update"]
+                    elif len(args) >= 3:
+                        upd_arg = args[2]
+                    else:
+                        upd_arg = True
+                    effective_sub = (sub_arg is True) or (sub_arg is None and getattr(self, "substitute", True) is not False)
                     if _TRANS["enabled"] and not is_what_widget and sub_arg is not False:
                         raw_text = _resolve_renpy_active_lang(raw_text)
                         text = raw_text
                     has_interp = _has_renpy_interp(raw_text)
+                    is_pure_interp = bool(
+                        effective_sub
+                        and not is_what_widget
+                        and not getattr(self, "tokenized", False)
+                        and not getattr(self, "locked", False)
+                        and _is_pure_interp_text_arg(raw_text)
+                    )
                     try:
                         self._okm_has_interp = has_interp
+                        self._okm_is_pure_interp = is_pure_interp
+                        if not is_pure_interp:
+                            self._okm_post_sub_orig = None
+                            self._okm_post_sub_tr = None
                         if not isinstance(raw_text, _TEXT_TYPE) or not _is_known_translated_output(raw_text) or _has_exact_dict_override(raw_text):
                             self._okm_orig_text = raw_text
                     except Exception:
                         pass
+                    if is_pure_interp:
+                        prev_ps_orig = getattr(self, "_okm_post_sub_orig", None)
+                        prev_ps_tr = getattr(self, "_okm_post_sub_tr", None)
+                        cur_before = getattr(self, "text", None)
+                        restored_for_call = False
+                        if prev_ps_orig is not None and prev_ps_tr is not None and _text_equals(cur_before, prev_ps_tr):
+                            try:
+                                self.text = prev_ps_orig
+                                restored_for_call = True
+                            except Exception:
+                                pass
+                        prev_hook = _TRANS["in_hook"]
+                        _TRANS["in_hook"] = True
+                        try:
+                            res = orig_set_text(self, text, *args, **kwargs)
+                        except Exception:
+                            if restored_for_call:
+                                try:
+                                    self.text = cur_before
+                                except Exception:
+                                    pass
+                            raise
+                        finally:
+                            _TRANS["in_hook"] = prev_hook
+                        cur_after = getattr(self, "text", None)
+                        if getattr(self, "locked", False):
+                            if restored_for_call:
+                                try:
+                                    self.text = cur_before
+                                except Exception:
+                                    pass
+                            return res
+                        baseline_cmp = prev_ps_orig if restored_for_call else cur_before
+                        if res is False:
+                            changed_by_orig = False
+                        elif res is True:
+                            changed_by_orig = True
+                        else:
+                            changed_by_orig = not _text_equals(cur_after, baseline_cmp)
+                        if upd_arg is False:
+                            if not changed_by_orig:
+                                if restored_for_call:
+                                    try:
+                                        self.text = cur_before
+                                    except Exception:
+                                        pass
+                            elif restored_for_call and _text_equals(cur_after, prev_ps_orig):
+                                try:
+                                    self.text = cur_before
+                                except Exception:
+                                    pass
+                            elif _TRANS["enabled"]:
+                                prev_hook = _TRANS["in_hook"]
+                                _TRANS["in_hook"] = True
+                                try:
+                                    _apply_pure_interp_post_sub(self, r, capture=True)
+                                finally:
+                                    _TRANS["in_hook"] = prev_hook
+                            else:
+                                try:
+                                    self._okm_post_sub_orig = cur_after
+                                    self._okm_post_sub_tr = None
+                                    self._okm_applied_tr = None
+                                except Exception:
+                                    pass
+                            _track_live_text(self)
+                            return res
+                        if not changed_by_orig:
+                            if not _TRANS["enabled"]:
+                                if restored_for_call:
+                                    try:
+                                        self._okm_post_sub_tr = None
+                                        self._okm_applied_tr = None
+                                        self.dirty = True
+                                    except Exception:
+                                        pass
+                                    prev_hook = _TRANS["in_hook"]
+                                    _TRANS["in_hook"] = True
+                                    try:
+                                        if hasattr(self, "kill_layout") and callable(self.kill_layout):
+                                            self.kill_layout()
+                                        if hasattr(self, "update") and callable(self.update):
+                                            self.update()
+                                    finally:
+                                        _TRANS["in_hook"] = prev_hook
+                            elif restored_for_call:
+                                try:
+                                    self.text = cur_before
+                                except Exception:
+                                    pass
+                            _track_live_text(self)
+                            return res
+                        if _TRANS["enabled"]:
+                            prev_hook = _TRANS["in_hook"]
+                            _TRANS["in_hook"] = True
+                            try:
+                                if _apply_pure_interp_post_sub(self, r, capture=True):
+                                    try:
+                                        self.dirty = True
+                                    except Exception:
+                                        pass
+                                    if hasattr(self, "kill_layout") and callable(self.kill_layout):
+                                        self.kill_layout()
+                                    if hasattr(self, "update") and callable(self.update):
+                                        self.update()
+                                    render_mod = getattr(getattr(r, "display", None), "render", None)
+                                    redraw_fn = getattr(render_mod, "redraw", None) if render_mod is not None else None
+                                    if callable(redraw_fn):
+                                        try:
+                                            redraw_fn(self, 0)
+                                        except Exception:
+                                            pass
+                            finally:
+                                _TRANS["in_hook"] = prev_hook
+                        else:
+                            try:
+                                self._okm_post_sub_orig = cur_after
+                                self._okm_post_sub_tr = None
+                                self._okm_applied_tr = None
+                            except Exception:
+                                pass
+                        _track_live_text(self)
+                        return res
                     if _TRANS["enabled"] and not is_what_widget:
                         _TRANS["in_hook"] = True
                         try:
@@ -5213,6 +5795,7 @@ def __okm_renpy_dispatch(method, params_json):
                     _TRANS["outputs"] = st_buf["outputs"]
                     _TRANS["interp_output_res"] = st_buf["interp_output_res"]
                     _TRANS["interp_output_seen"] = st_buf["interp_output_seen"]
+                    _recompute_dict_lang_hints(_TRANS["dict"])
                     if st_buf.get("is_replace"):
                         _TRANS["recent_escaped_pre_sub"].clear()
                         _TRANS["recent_escaped_order"][:] = []
@@ -5276,6 +5859,7 @@ def __okm_renpy_dispatch(method, params_json):
                         _register_num_template(tk, tv)
                         _register_translated_output(tv, orig=tk)
                         added += 1
+                _recompute_dict_lang_hints(_TRANS["dict"])
                 if added > 0 and _TRANS["enabled"] and not silent:
                     _install_periodic_pump(_get_renpy())
                     _sync_window_title()
