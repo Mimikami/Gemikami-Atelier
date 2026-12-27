@@ -2790,7 +2790,8 @@ impl TranslationRuntime {
                                     {
                                         let _io = runtime.project_io_lock.lock().await;
                                         caught_up_live = queues.finish_dispatched(&batch_items_queued);
-                                        if runtime.current_project_generation(&project_id) != rt_gen {
+                                        let cur_gen = runtime.current_project_generation(&project_id);
+                                        if cur_gen != rt_gen {
                                             continue;
                                         }
                                         let (cur_def_src, cur_def_tgt) = runtime.get_default_langs();
@@ -2804,7 +2805,7 @@ impl TranslationRuntime {
                                                 )
                                             })
                                             .collect();
-                                        match apply_realtime_batch_and_bump_revisions_in(
+                                        match apply_realtime_batch_and_bump_revisions_with_report_in(
                                             &runtime,
                                             &okm_core::storage::default_data_dir(),
                                             &project_id,
@@ -2815,7 +2816,11 @@ impl TranslationRuntime {
                                             Some((&batch_expected_revs, &cur_revs)),
                                             Some(&deleted_set),
                                         ) {
-                                            Ok((saved_added, saved_updated, saved_delta, total_entries)) => {
+                                            Ok(report) => {
+                                                let saved_added = report.added;
+                                                let saved_updated = report.updated;
+                                                let saved_delta = report.delta;
+                                                let total_entries = report.total_entries;
                                                 let saved_done = saved_added + saved_updated;
                                                 if saved_done > 0 {
                                                     if matches!(
@@ -2861,6 +2866,68 @@ impl TranslationRuntime {
                                                         total_entries,
                                                     );
                                                 }
+                                                let outcome_events = queues.record_batch_outcome(
+                                                    batch_kind,
+                                                    &batch_items_queued,
+                                                    &batch_expected_revs,
+                                                    rt_gen,
+                                                    cur_gen,
+                                                    &delta,
+                                                    &report.quality_dropped,
+                                                    &caught_up_live,
+                                                    mode,
+                                                    ai_paused,
+                                                    |orig| cur_revs.get(orig).copied().unwrap_or(0),
+                                                    std::time::Instant::now(),
+                                                );
+                                                #[cfg(not(test))]
+                                                for ev in outcome_events {
+                                                    match ev {
+                                                        QualityRetryEvent::BgDroppedNoLiveRetry { orig } => {
+                                                            okm_core::logging::append_default_log(
+                                                                "warn",
+                                                                "ai-trans",
+                                                                &format!(
+                                                                    "Realtime {:?} quality drop suppressed for background retries (live budget untouched) project={project_id} orig={:?}",
+                                                                    batch_kind, orig
+                                                                ),
+                                                            );
+                                                        }
+                                                        QualityRetryEvent::LiveCatchupRequeued { orig } => {
+                                                            okm_core::logging::append_default_log(
+                                                                "warn",
+                                                                "ai-trans",
+                                                                &format!(
+                                                                    "Realtime {:?} quality drop caught up by live gameplay; requeued for live attempt (budget untouched) project={project_id} orig={:?}",
+                                                                    batch_kind, orig
+                                                                ),
+                                                            );
+                                                        }
+                                                        QualityRetryEvent::LiveCooldown { orig, failures, cooldown } => {
+                                                            okm_core::logging::append_default_log(
+                                                                "warn",
+                                                                "ai-trans",
+                                                                &format!(
+                                                                    "Realtime live quality drop #{failures} for project={project_id}; cooling down {}s before auto-rescue orig={:?}",
+                                                                    cooldown.as_secs(),
+                                                                    orig
+                                                                ),
+                                                            );
+                                                        }
+                                                        QualityRetryEvent::LivePaused { orig, failures } => {
+                                                            okm_core::logging::append_default_log(
+                                                                "warn",
+                                                                "ai-trans",
+                                                                &format!(
+                                                                    "Realtime live quality drop #{failures} for project={project_id}; auto-retry paused until manual edit/re-translate or revision change orig={:?}",
+                                                                    orig
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                #[cfg(test)]
+                                                let _ = outcome_events;
                                             }
                                             Err(msg) => {
                                                 okm_core::logging::append_default_log(
@@ -2928,7 +2995,7 @@ impl TranslationRuntime {
                                     }
                                 }
                                 Err(e) => {
-                                    queues.finish_dispatched(&batch_items_queued);
+                                    let caught_up_live = queues.finish_dispatched(&batch_items_queued);
                                     if matches!(e, okm_core::CoreError::AiFatal(_)) {
                                         if !ai_paused {
                                             newly_ai_paused = true;
@@ -2937,6 +3004,19 @@ impl TranslationRuntime {
                                         join_set.abort_all();
                                         active_bg_batches = 0;
                                         queues.clear_all();
+                                    } else if !caught_up_live.is_empty() {
+                                        let cur_gen = runtime.current_project_generation(&project_id);
+                                        queues.requeue_caught_up_on_error(
+                                            &batch_items_queued,
+                                            &batch_expected_revs,
+                                            rt_gen,
+                                            cur_gen,
+                                            &caught_up_live,
+                                            mode,
+                                            ai_paused,
+                                            |orig| runtime.current_entry_revision(&project_id, orig),
+                                            std::time::Instant::now(),
+                                        );
                                     }
                                     let err_str = e.to_string();
                                     okm_core::logging::append_default_log(
@@ -3600,6 +3680,39 @@ fn push_recent_dialogue_context(
     });
 }
 
+const LIVE_QUALITY_RETRY_COOLDOWNS: [Duration; 2] = [
+    Duration::from_secs(3),
+    Duration::from_secs(8),
+];
+
+#[derive(Debug, Clone, Copy)]
+struct QualityFailureState {
+    rev_key: (u64, u64),
+    bg_failed: bool,
+    live_failures: u8,
+    next_live_retry_at: Option<std::time::Instant>,
+    live_paused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum QualityRetryEvent {
+    BgDroppedNoLiveRetry {
+        orig: String,
+    },
+    LiveCatchupRequeued {
+        orig: String,
+    },
+    LiveCooldown {
+        orig: String,
+        failures: u8,
+        cooldown: Duration,
+    },
+    LivePaused {
+        orig: String,
+        failures: u8,
+    },
+}
+
 #[derive(Debug, Default)]
 struct RealtimeTranslationQueues {
     dispatched_in_flight: HashSet<String>,
@@ -3607,6 +3720,7 @@ struct RealtimeTranslationQueues {
     live_waiting_inflight: HashSet<String>,
     pending_requeue_after_inflight: HashMap<String, (String, u64, u64)>,
     queued_revs: HashMap<String, (u64, u64)>,
+    quality_failures: HashMap<String, QualityFailureState>,
     pending_dialogue: Vec<QueuedRealtimeItem>,
     pending_ui: Vec<QueuedRealtimeItem>,
     pending_lookahead_near: Vec<QueuedRealtimeItem>,
@@ -3625,11 +3739,242 @@ impl RealtimeTranslationQueues {
         self.live_waiting_inflight.clear();
         self.pending_requeue_after_inflight.clear();
         self.queued_revs.clear();
+        self.quality_failures.clear();
         self.pending_dialogue.clear();
         self.pending_ui.clear();
         self.pending_lookahead_near.clear();
         self.pending_lookahead_far.clear();
         self.pending_preload.clear();
+    }
+
+    fn clear_quality_failure(&mut self, original: &str) {
+        self.quality_failures.remove(original);
+    }
+
+    fn is_live_retry_suppressed(
+        &mut self,
+        original: &str,
+        rev_key: (u64, u64),
+        now: std::time::Instant,
+    ) -> bool {
+        let Some(state) = self.quality_failures.get(original).copied() else {
+            return false;
+        };
+        if state.rev_key != rev_key {
+            self.quality_failures.remove(original);
+            return false;
+        }
+        state.live_paused || state.next_live_retry_at.is_some_and(|until| now < until)
+    }
+
+    fn is_bg_retry_suppressed(&mut self, original: &str, rev_key: (u64, u64)) -> bool {
+        let Some(state) = self.quality_failures.get(original).copied() else {
+            return false;
+        };
+        if state.rev_key != rev_key {
+            self.quality_failures.remove(original);
+            return false;
+        }
+        state.bg_failed
+    }
+
+    fn record_bg_quality_failure(&mut self, original: &str, rev_key: (u64, u64)) {
+        let entry = self
+            .quality_failures
+            .entry(original.to_string())
+            .or_insert(QualityFailureState {
+                rev_key,
+                bg_failed: false,
+                live_failures: 0,
+                next_live_retry_at: None,
+                live_paused: false,
+            });
+        if entry.rev_key != rev_key {
+            *entry = QualityFailureState {
+                rev_key,
+                bg_failed: true,
+                live_failures: 0,
+                next_live_retry_at: None,
+                live_paused: false,
+            };
+        } else {
+            entry.bg_failed = true;
+        }
+    }
+
+    fn record_live_quality_failure(
+        &mut self,
+        original: &str,
+        rev_key: (u64, u64),
+        now: std::time::Instant,
+    ) -> (u8, Option<Duration>, bool) {
+        let entry = self
+            .quality_failures
+            .entry(original.to_string())
+            .or_insert(QualityFailureState {
+                rev_key,
+                bg_failed: false,
+                live_failures: 0,
+                next_live_retry_at: None,
+                live_paused: false,
+            });
+        if entry.rev_key != rev_key {
+            *entry = QualityFailureState {
+                rev_key,
+                bg_failed: false,
+                live_failures: 0,
+                next_live_retry_at: None,
+                live_paused: false,
+            };
+        }
+        entry.live_failures = entry.live_failures.saturating_add(1);
+        let idx = entry.live_failures.saturating_sub(1) as usize;
+        if let Some(&cooldown) = LIVE_QUALITY_RETRY_COOLDOWNS.get(idx) {
+            entry.next_live_retry_at = Some(now + cooldown);
+            entry.live_paused = false;
+            (entry.live_failures, Some(cooldown), false)
+        } else {
+            entry.next_live_retry_at = None;
+            entry.live_paused = true;
+            (entry.live_failures, None, true)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_batch_outcome(
+        &mut self,
+        batch_kind: RealtimeBatchKind,
+        batch: &[QueuedRealtimeItem],
+        expected_revs: &HashMap<String, u64>,
+        batch_gen: u64,
+        current_gen: u64,
+        saved_delta: &Map<String, Value>,
+        quality_dropped: &HashSet<String>,
+        caught_up_live: &HashSet<String>,
+        mode: RealtimeMode,
+        ai_paused: bool,
+        mut get_current_rev: impl FnMut(&str) -> u64,
+        now: std::time::Instant,
+    ) -> Vec<QualityRetryEvent> {
+        let mut events = Vec::new();
+        for item in batch {
+            let orig = &item.original;
+            if saved_delta.contains_key(orig) {
+                self.clear_quality_failure(orig);
+                continue;
+            }
+            if !quality_dropped.contains(orig) {
+                continue;
+            }
+            let exp_rev = expected_revs.get(orig).copied().unwrap_or(0);
+            if current_gen != batch_gen || get_current_rev(orig) != exp_rev {
+                continue;
+            }
+            let rev_key = (batch_gen, exp_rev);
+            if batch_kind.is_background() {
+                self.record_bg_quality_failure(orig, rev_key);
+                Self::remove_from_vec(&mut self.pending_lookahead_near, orig);
+                Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
+                Self::remove_from_vec(&mut self.pending_preload, orig);
+                if self.queued_revs.get(orig).copied() == Some(rev_key)
+                    && !self.has_in_live(orig)
+                {
+                    self.queued_revs.remove(orig);
+                }
+                if caught_up_live.contains(orig)
+                    && mode == RealtimeMode::LocalPlusAi
+                    && !ai_paused
+                    && !self.dispatched_in_flight.contains(orig)
+                    && !self.has_in_live(orig)
+                    && !self.is_live_retry_suppressed(orig, rev_key, now)
+                {
+                    let requeued = QueuedRealtimeItem {
+                        original: orig.clone(),
+                        context: item.context.clone(),
+                        allow_insert_on_save: false,
+                    };
+                    self.queued_revs.insert(orig.clone(), rev_key);
+                    if is_realtime_dialogue_priority(orig, &item.context) {
+                        self.pending_dialogue.push(requeued);
+                    } else {
+                        self.pending_ui.push(requeued);
+                    }
+                    events.push(QualityRetryEvent::LiveCatchupRequeued { orig: orig.clone() });
+                } else {
+                    events.push(QualityRetryEvent::BgDroppedNoLiveRetry { orig: orig.clone() });
+                }
+            } else {
+                let (failures, cooldown, paused) =
+                    self.record_live_quality_failure(orig, rev_key, now);
+                if self.queued_revs.get(orig).copied() == Some(rev_key) {
+                    Self::remove_from_vec(&mut self.pending_dialogue, orig);
+                    Self::remove_from_vec(&mut self.pending_ui, orig);
+                    self.queued_revs.remove(orig);
+                }
+                if paused {
+                    events.push(QualityRetryEvent::LivePaused {
+                        orig: orig.clone(),
+                        failures,
+                    });
+                } else if let Some(cd) = cooldown {
+                    events.push(QualityRetryEvent::LiveCooldown {
+                        orig: orig.clone(),
+                        failures,
+                        cooldown: cd,
+                    });
+                }
+            }
+        }
+        events
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn requeue_caught_up_on_error(
+        &mut self,
+        batch: &[QueuedRealtimeItem],
+        expected_revs: &HashMap<String, u64>,
+        batch_gen: u64,
+        current_gen: u64,
+        caught_up_live: &HashSet<String>,
+        mode: RealtimeMode,
+        ai_paused: bool,
+        mut get_current_rev: impl FnMut(&str) -> u64,
+        now: std::time::Instant,
+    ) {
+        if mode != RealtimeMode::LocalPlusAi || ai_paused || current_gen != batch_gen {
+            return;
+        }
+        for item in batch {
+            let orig = &item.original;
+            if !caught_up_live.contains(orig) {
+                continue;
+            }
+            let exp_rev = expected_revs.get(orig).copied().unwrap_or(0);
+            if get_current_rev(orig) != exp_rev {
+                continue;
+            }
+            let rev_key = (batch_gen, exp_rev);
+            if self.dispatched_in_flight.contains(orig)
+                || self.has_in_live(orig)
+                || self.is_live_retry_suppressed(orig, rev_key, now)
+            {
+                continue;
+            }
+            Self::remove_from_vec(&mut self.pending_lookahead_near, orig);
+            Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
+            Self::remove_from_vec(&mut self.pending_preload, orig);
+            let requeued = QueuedRealtimeItem {
+                original: orig.clone(),
+                context: item.context.clone(),
+                allow_insert_on_save: false,
+            };
+            self.queued_revs.insert(orig.clone(), rev_key);
+            if is_realtime_dialogue_priority(orig, &item.context) {
+                self.pending_dialogue.push(requeued);
+            } else {
+                self.pending_ui.push(requeued);
+            }
+        }
     }
 
     fn clear_unsent_lookahead(&mut self) {
@@ -3729,7 +4074,29 @@ impl RealtimeTranslationQueues {
         mode: RealtimeMode,
         ai_paused: bool,
         capture_gen: u64,
+        get_current_rev: impl FnMut(&str) -> u64,
+    ) -> Map<String, Value> {
+        self.enqueue_live_captured_at(
+            proj,
+            newly_captured,
+            mode,
+            ai_paused,
+            capture_gen,
+            get_current_rev,
+            std::time::Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_live_captured_at(
+        &mut self,
+        proj: &TranslationProject,
+        newly_captured: &[(String, String)],
+        mode: RealtimeMode,
+        ai_paused: bool,
+        capture_gen: u64,
         mut get_current_rev: impl FnMut(&str) -> u64,
+        now: std::time::Instant,
     ) -> Map<String, Value> {
         let mut instant_hits = Map::new();
         let locked_set: HashSet<&str> = proj
@@ -3756,9 +4123,11 @@ impl RealtimeTranslationQueues {
             }
             if let Some(&existing_tr) = translated_map.get(orig.as_str()) {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 instant_hits.insert(orig.clone(), Value::String(existing_tr.to_string()));
             } else if locked_set.contains(orig.as_str()) {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 continue;
             } else if okm_core::ai_client::is_standalone_speaker_context(ctx)
                 && proj
@@ -3767,6 +4136,7 @@ impl RealtimeTranslationQueues {
                     .is_some_and(|g| !g.trim().is_empty())
             {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 if let Some(gloss_tr) = proj.term_glossary.get(orig) {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
@@ -3779,6 +4149,7 @@ impl RealtimeTranslationQueues {
                 self.preserve_names,
             ) {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 instant_hits.insert(orig.clone(), Value::String(orig.clone()));
                 self.pending_hard_preserve_writes
                     .push((orig.clone(), ctx.clone()));
@@ -3818,11 +4189,14 @@ impl RealtimeTranslationQueues {
                     if !orig.contains('\n') && multiline_sublines.contains(orig.as_str()) {
                         continue;
                     }
+                    let cur_key = (capture_gen, get_current_rev(orig));
+                    if self.is_live_retry_suppressed(orig, cur_key, now) {
+                        continue;
+                    }
                     // Promote out of any lower-priority lookahead/preload queue immediately.
                     Self::remove_from_vec(&mut self.pending_lookahead_near, orig);
                     Self::remove_from_vec(&mut self.pending_lookahead_far, orig);
                     Self::remove_from_vec(&mut self.pending_preload, orig);
-                    let cur_key = (capture_gen, get_current_rev(orig));
                     let want_dialogue = is_realtime_dialogue_priority(orig, ctx);
                     if self.has_in_live(orig) {
                         let in_dialogue =
@@ -3888,11 +4262,13 @@ impl RealtimeTranslationQueues {
             }
             if let Some(&existing_tr) = translated_map.get(orig.as_str()) {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 instant_hits.insert(orig.clone(), Value::String(existing_tr.to_string()));
                 continue;
             }
             if locked_set.contains(orig.as_str()) || deleted_originals.contains(orig) {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 continue;
             }
             if okm_core::ai_client::is_standalone_speaker_context(ctx)
@@ -3902,6 +4278,7 @@ impl RealtimeTranslationQueues {
                     .is_some_and(|g| !g.trim().is_empty())
             {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 if let Some(gloss_tr) = proj.term_glossary.get(orig) {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
@@ -3916,6 +4293,7 @@ impl RealtimeTranslationQueues {
                 self.preserve_names,
             ) {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 instant_hits.insert(orig.clone(), Value::String(orig.clone()));
                 self.pending_hard_preserve_writes
                     .push((orig.clone(), ctx.clone()));
@@ -3928,6 +4306,9 @@ impl RealtimeTranslationQueues {
                 continue;
             }
             let cur_key = (capture_gen, get_current_rev(orig));
+            if self.is_bg_retry_suppressed(orig, cur_key) {
+                continue;
+            }
             if self.has_in_live(orig) {
                 if self.queued_revs.get(orig).copied() == Some(cur_key) {
                     continue;
@@ -4021,11 +4402,13 @@ impl RealtimeTranslationQueues {
             }
             if let Some(&existing_tr) = translated_map.get(orig.as_str()) {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 instant_hits.insert(orig.clone(), Value::String(existing_tr.to_string()));
                 continue;
             }
             if locked_set.contains(orig.as_str()) || deleted_originals.contains(orig) {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 continue;
             }
             if okm_core::ai_client::is_standalone_speaker_context(ctx)
@@ -4035,6 +4418,7 @@ impl RealtimeTranslationQueues {
                     .is_some_and(|g| !g.trim().is_empty())
             {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 if let Some(gloss_tr) = proj.term_glossary.get(orig) {
                     instant_hits.insert(orig.clone(), Value::String(gloss_tr.clone()));
                 }
@@ -4049,6 +4433,7 @@ impl RealtimeTranslationQueues {
                 self.preserve_names,
             ) {
                 self.purge_unsent(orig);
+                self.clear_quality_failure(orig);
                 instant_hits.insert(orig.clone(), Value::String(orig.clone()));
                 self.pending_hard_preserve_writes
                     .push((orig.clone(), ctx.clone()));
@@ -4061,6 +4446,9 @@ impl RealtimeTranslationQueues {
                 continue;
             }
             let cur_key = (capture_gen, get_current_rev(orig));
+            if self.is_bg_retry_suppressed(orig, cur_key) {
+                continue;
+            }
             if self.has_in_live(orig) {
                 if self.queued_revs.get(orig).copied() == Some(cur_key) {
                     continue;
@@ -4592,6 +4980,51 @@ fn apply_realtime_batch_guarded_with_revs_in(
     Ok((added + updated, delta, total))
 }
 
+#[derive(Debug, Default)]
+struct RealtimeWritebackReport {
+    added: usize,
+    updated: usize,
+    delta: Map<String, Value>,
+    persisted_keys: HashSet<String>,
+    quality_dropped: HashSet<String>,
+    total_entries: usize,
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn apply_realtime_batch_and_bump_revisions_with_report_in(
+    runtime: &TranslationRuntime,
+    base_dir: &std::path::Path,
+    project_id: &str,
+    title: &str,
+    batch_items: &[QueuedRealtimeItem],
+    out: &BatchTranslateOutput,
+    expected_target_lang: Option<(&str, &str, &str)>,
+    entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
+    deleted_originals: Option<&HashSet<String>>,
+) -> Result<RealtimeWritebackReport, String> {
+    let custom_names = runtime.snapshot_custom_names(project_id);
+    let preserve_names = runtime.get_preserve_character_names();
+    let report = apply_realtime_batch_items_guarded_with_report_in(
+        base_dir,
+        project_id,
+        title,
+        batch_items,
+        out,
+        expected_target_lang,
+        entry_revs,
+        deleted_originals,
+        Some((&custom_names, preserve_names)),
+    )?;
+    if report.added + report.updated > 0 {
+        runtime.bump_entry_revisions(
+            project_id,
+            report.persisted_keys.iter().map(String::as_str),
+        );
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_realtime_batch_and_bump_revisions_in(
     runtime: &TranslationRuntime,
@@ -4604,24 +5037,18 @@ fn apply_realtime_batch_and_bump_revisions_in(
     entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
     deleted_originals: Option<&HashSet<String>>,
 ) -> Result<(usize, usize, Map<String, Value>, usize), String> {
-    let custom_names = runtime.snapshot_custom_names(project_id);
-    let preserve_names = runtime.get_preserve_character_names();
-    let (added, updated, delta, persisted_keys, total) =
-        apply_realtime_batch_items_guarded_with_persisted_in(
-            base_dir,
-            project_id,
-            title,
-            batch_items,
-            out,
-            expected_target_lang,
-            entry_revs,
-            deleted_originals,
-            Some((&custom_names, preserve_names)),
-        )?;
-    if added + updated > 0 {
-        runtime.bump_entry_revisions(project_id, persisted_keys.iter().map(String::as_str));
-    }
-    Ok((added, updated, delta, total))
+    let report = apply_realtime_batch_and_bump_revisions_with_report_in(
+        runtime,
+        base_dir,
+        project_id,
+        title,
+        batch_items,
+        out,
+        expected_target_lang,
+        entry_revs,
+        deleted_originals,
+    )?;
+    Ok((report.added, report.updated, report.delta, report.total_entries))
 }
 
 #[cfg(test)]
@@ -4636,23 +5063,22 @@ fn apply_realtime_batch_items_guarded_in(
     entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
     deleted_originals: Option<&HashSet<String>>,
 ) -> Result<(usize, usize, Map<String, Value>, usize), String> {
-    let (added, updated, delta, _persisted, total) =
-        apply_realtime_batch_items_guarded_with_persisted_in(
-            base_dir,
-            project_id,
-            title,
-            batch_items,
-            out,
-            expected_target_lang,
-            entry_revs,
-            deleted_originals,
-            None,
-        )?;
-    Ok((added, updated, delta, total))
+    let report = apply_realtime_batch_items_guarded_with_report_in(
+        base_dir,
+        project_id,
+        title,
+        batch_items,
+        out,
+        expected_target_lang,
+        entry_revs,
+        deleted_originals,
+        None,
+    )?;
+    Ok((report.added, report.updated, report.delta, report.total_entries))
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn apply_realtime_batch_items_guarded_with_persisted_in(
+fn apply_realtime_batch_items_guarded_with_report_in(
     base_dir: &std::path::Path,
     project_id: &str,
     title: &str,
@@ -4662,13 +5088,25 @@ fn apply_realtime_batch_items_guarded_with_persisted_in(
     entry_revs: Option<(&HashMap<String, u64>, &HashMap<String, u64>)>,
     deleted_originals: Option<&HashSet<String>>,
     name_guard: Option<(&HashSet<String>, bool)>,
-) -> Result<(usize, usize, Map<String, Value>, HashSet<String>, usize), String> {
+) -> Result<RealtimeWritebackReport, String> {
     let mut proj = load_or_create_project_in(base_dir, project_id, title)
         .map_err(|e| format!("读取翻译项目失败: {e}"))?;
     if let Some((exp_tgt, def_src, def_tgt)) = expected_target_lang {
         let (_, cur_tgt) = resolve_project_langs(&proj, def_src, def_tgt);
         if cur_tgt != exp_tgt {
-            return Ok((0, 0, Map::new(), HashSet::new(), proj.entries.len()));
+            #[cfg(not(test))]
+            okm_core::logging::append_default_log(
+                "warn",
+                "ai-trans",
+                &format!(
+                    "Realtime writeback skipped: target_lang changed expected={exp_tgt} actual={cur_tgt} project={project_id} items={}",
+                    batch_items.len()
+                ),
+            );
+            return Ok(RealtimeWritebackReport {
+                total_entries: proj.entries.len(),
+                ..RealtimeWritebackReport::default()
+            });
         }
     }
     let now = now_unix_secs();
@@ -4693,24 +5131,28 @@ fn apply_realtime_batch_items_guarded_with_persisted_in(
 
     let mut staged_delta = Map::new();
     let mut explicit_delta_keys: HashSet<String> = HashSet::new();
+    let mut quality_dropped: HashSet<String> = HashSet::new();
     let mut accepted_multiline: Vec<(&str, &str, &str)> = Vec::new();
     let mut staged_added = 0usize;
     let mut staged_updated = 0usize;
+    #[cfg(not(test))]
+    let log_reject = |idx: usize, ctx: &str, reason: &str, orig: &str, tr: Option<&str>| {
+        let orig_s: String = orig.chars().take(100).collect();
+        let tr_s: String = tr.unwrap_or("").chars().take(100).collect();
+        okm_core::logging::append_default_log(
+            "warn",
+            "ai-trans",
+            &format!(
+                "Realtime writeback rejected project={project_id} idx={idx} ctx={ctx} reason={reason} orig={orig_s:?} tr={tr_s:?}"
+            ),
+        );
+    };
     // Pass 1: apply all accepted explicit batch items before deriving multiline sublines.
     for (idx, item) in batch_items.iter().enumerate() {
         let orig = &item.original;
-        let Some(tr) = out.translations.get(&idx) else {
-            continue;
-        };
-        if tr.trim().is_empty() {
-            continue;
-        }
-        if check_critical_control_code_corruption(orig, tr).is_some()
-            || check_renpy_markup_safety(orig, tr, is_renpy_context(&item.context)).is_some()
-        {
-            continue;
-        }
         if deleted_originals.is_some_and(|ds| ds.contains(orig)) {
+            #[cfg(not(test))]
+            log_reject(idx, &item.context, "deleted", orig, out.translations.get(&idx).map(String::as_str));
             continue;
         }
         let rev_ok = match entry_revs {
@@ -4721,23 +5163,77 @@ fn apply_realtime_batch_items_guarded_with_persisted_in(
             None => true,
         };
         if !rev_ok {
+            #[cfg(not(test))]
+            log_reject(idx, &item.context, "stale_revision", orig, out.translations.get(&idx).map(String::as_str));
             continue;
         }
-        let accepted = if let Some(&ei) = index_map.get(orig) {
+        if let Some(&ei) = index_map.get(orig) {
             if proj.entries[ei].locked
                 || !proj.entries[ei].translated.trim().is_empty()
                 || proj.entries[ei].status != TranslationStatus::Untranslated
             {
-                false
-            } else {
-                proj.entries[ei].translated = tr.clone();
-                proj.entries[ei].status = TranslationStatus::Machine;
-                proj.entries[ei].warning = out.warnings.get(&idx).cloned();
-                proj.entries[ei].updated_at = now;
-                staged_updated += 1;
-                true
+                #[cfg(not(test))]
+                log_reject(
+                    idx,
+                    &item.context,
+                    if proj.entries[ei].locked { "locked" } else { "already_translated" },
+                    orig,
+                    out.translations.get(&idx).map(String::as_str),
+                );
+                continue;
             }
-        } else if item.allow_insert_on_save {
+        } else if !item.allow_insert_on_save {
+            #[cfg(not(test))]
+            log_reject(idx, &item.context, "missing_entry_no_insert", orig, out.translations.get(&idx).map(String::as_str));
+            continue;
+        }
+        let Some(tr) = out.translations.get(&idx) else {
+            quality_dropped.insert(orig.clone());
+            #[cfg(not(test))]
+            log_reject(idx, &item.context, "missing_or_quality_dropped", orig, None);
+            continue;
+        };
+        if tr.trim().is_empty() {
+            quality_dropped.insert(orig.clone());
+            #[cfg(not(test))]
+            log_reject(idx, &item.context, "empty_translation", orig, Some(tr.as_str()));
+            continue;
+        }
+        if let Some(reason) = check_critical_control_code_corruption(orig, tr) {
+            quality_dropped.insert(orig.clone());
+            #[cfg(not(test))]
+            log_reject(
+                idx,
+                &item.context,
+                &format!("critical_control_code_corruption: {reason}"),
+                orig,
+                Some(tr.as_str()),
+            );
+            #[cfg(test)]
+            let _ = reason;
+            continue;
+        }
+        if let Some(reason) = check_renpy_markup_safety(orig, tr, is_renpy_context(&item.context)) {
+            quality_dropped.insert(orig.clone());
+            #[cfg(not(test))]
+            log_reject(
+                idx,
+                &item.context,
+                &format!("renpy_markup_safety: {reason}"),
+                orig,
+                Some(tr.as_str()),
+            );
+            #[cfg(test)]
+            let _ = reason;
+            continue;
+        }
+        if let Some(&ei) = index_map.get(orig) {
+            proj.entries[ei].translated = tr.clone();
+            proj.entries[ei].status = TranslationStatus::Machine;
+            proj.entries[ei].warning = out.warnings.get(&idx).cloned();
+            proj.entries[ei].updated_at = now;
+            staged_updated += 1;
+        } else {
             // Successfully translated lookahead/preload entry that did not exist in the project
             // at queue time: persist directly as Machine without ever writing Untranslated noise.
             let new_idx = proj.entries.len();
@@ -4752,13 +5248,6 @@ fn apply_realtime_batch_items_guarded_with_persisted_in(
             });
             index_map.insert(orig.clone(), new_idx);
             staged_added += 1;
-            true
-        } else {
-            // Entry was deleted while the queued realtime AI request was in flight; never resurrect.
-            false
-        };
-        if !accepted {
-            continue;
         }
         explicit_delta_keys.insert(orig.clone());
         staged_delta.insert(orig.clone(), Value::String(tr.clone()));
@@ -4807,7 +5296,14 @@ fn apply_realtime_batch_items_guarded_with_persisted_in(
         save_project_atomic_in(base_dir, &proj)
             .map_err(|e| format!("保存实时翻译失败: {e}"))?;
     }
-    Ok((staged_added, staged_updated, staged_delta, explicit_delta_keys, proj.entries.len()))
+    Ok(RealtimeWritebackReport {
+        added: staged_added,
+        updated: staged_updated,
+        delta: staged_delta,
+        persisted_keys: explicit_delta_keys,
+        quality_dropped,
+        total_entries: proj.entries.len(),
+    })
 }
 
 fn is_realtime_dialogue_priority(orig: &str, ctx: &str) -> bool {
@@ -8911,6 +9407,479 @@ mod tests {
                 .map(|fp| fp.validator_version),
             Some(6)
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn live_catchup_after_background_quality_drop_requeues_without_burning_live_budget() {
+        let proj = TranslationProject::new("proj-bg-drop", "BgDrop");
+        let deleted = HashSet::new();
+        let mut queues = RealtimeTranslationQueues::default();
+        let t0 = std::time::Instant::now();
+
+        queues.enqueue_lookahead_items(
+            &proj,
+            &[
+                ("LineA".into(), "renpy.say".into(), 1),
+                ("LineB".into(), "renpy.say".into(), 2),
+            ],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+        );
+        let (kind, raw_batch) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        assert_eq!(kind, RealtimeBatchKind::LookaheadNear);
+        let (valid_batch, expected_revs) = queues.validate_for_dispatch(raw_batch, 0, &deleted, |_| 0);
+
+        // Player catches up to LineA while background batch is in-flight
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[("LineA".into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t0,
+        );
+        assert!(queues.live_waiting_inflight.contains("LineA"));
+
+        // Background batch returns with both items dropped by quality checks
+        let caught_up = queues.finish_dispatched(&valid_batch);
+        let mut dropped = HashSet::new();
+        dropped.insert("LineA".to_string());
+        dropped.insert("LineB".to_string());
+        let events = queues.record_batch_outcome(
+            kind,
+            &valid_batch,
+            &expected_revs,
+            0,
+            0,
+            &Map::new(),
+            &dropped,
+            &caught_up,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t0,
+        );
+        assert!(events.contains(&QualityRetryEvent::LiveCatchupRequeued {
+            orig: "LineA".to_string(),
+        }));
+        assert!(events.contains(&QualityRetryEvent::BgDroppedNoLiveRetry {
+            orig: "LineB".to_string(),
+        }));
+
+        // LineA MUST be immediately re-queued into pending_dialogue without allow_insert_on_save
+        assert_eq!(queues.pending_dialogue.len(), 1);
+        assert_eq!(queues.pending_dialogue[0].original, "LineA");
+        assert!(!queues.pending_dialogue[0].allow_insert_on_save);
+        assert!(queues.quality_failures.get("LineA").unwrap().live_failures == 0);
+        assert!(queues.quality_failures.get("LineB").unwrap().live_failures == 0);
+
+        // Neither LineA nor LineB may be retried by lookahead or preload
+        queues.enqueue_lookahead_items(
+            &proj,
+            &[
+                ("LineA".into(), "renpy.say".into(), 1),
+                ("LineB".into(), "renpy.say".into(), 2),
+            ],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+        );
+        queues.enqueue_preload_items(
+            &proj,
+            &[("LineB".into(), "renpy.say".into())],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+        );
+        assert!(queues.pending_lookahead_near.is_empty());
+        assert!(queues.pending_preload.is_empty());
+
+        // Later live capture of LineB still gets its full live attempt (bg drop didn't burn budget)
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[("LineB".into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t0,
+        );
+        assert!(queues.pending_dialogue.iter().any(|it| it.original == "LineB"));
+
+        // Transient error on in-flight background batch also requeues caught-up live item
+        let mut q2 = RealtimeTranslationQueues::default();
+        q2.enqueue_lookahead_items(
+            &proj,
+            &[("LineErr".into(), "renpy.say".into(), 1)],
+            true,
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            &deleted,
+            |_| 0,
+        );
+        let (_, r2) = q2.pop_next_batch(false, true, 10, 12).unwrap();
+        let (v2, revs2) = q2.validate_for_dispatch(r2, 0, &deleted, |_| 0);
+        let _ = q2.enqueue_live_captured_at(
+            &proj,
+            &[("LineErr".into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t0,
+        );
+        let cu2 = q2.finish_dispatched(&v2);
+        q2.requeue_caught_up_on_error(
+            &v2,
+            &revs2,
+            0,
+            0,
+            &cu2,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t0,
+        );
+        assert_eq!(q2.pending_dialogue.len(), 1);
+        assert_eq!(q2.pending_dialogue[0].original, "LineErr");
+        assert!(q2.quality_failures.is_empty());
+    }
+
+    #[test]
+    fn live_quality_retry_cap_escalates_cooldowns_then_pauses_until_rev_or_gen_change() {
+        let proj = TranslationProject::new("proj-retry-cap", "RetryCap");
+        let mut queues = RealtimeTranslationQueues::default();
+        let t0 = std::time::Instant::now();
+        let orig = "Stubborn {i}one{/i} {i}two{/i} {i}three{/i}";
+        let dropped: HashSet<String> = [orig.to_string()].into_iter().collect();
+
+        // Initial live attempt
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[(orig.into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t0,
+        );
+        let (k1, r1) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        assert_eq!(k1, RealtimeBatchKind::LiveDialogue);
+        let (b1, revs1) = queues.validate_for_dispatch(r1, 0, &HashSet::new(), |_| 0);
+        let cu1 = queues.finish_dispatched(&b1);
+        let ev1 = queues.record_batch_outcome(
+            k1,
+            &b1,
+            &revs1,
+            0,
+            0,
+            &Map::new(),
+            &dropped,
+            &cu1,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t0,
+        );
+        assert_eq!(
+            ev1,
+            vec![QualityRetryEvent::LiveCooldown {
+                orig: orig.to_string(),
+                failures: 1,
+                cooldown: Duration::from_secs(3),
+            }]
+        );
+
+        // Suppressed during 3s cooldown
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[(orig.into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t0 + Duration::from_secs(2),
+        );
+        assert!(queues.pending_dialogue.is_empty());
+
+        // Allowed at +3s (rescue #1)
+        let t1 = t0 + Duration::from_secs(3);
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[(orig.into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t1,
+        );
+        assert_eq!(queues.pending_dialogue.len(), 1);
+        let (k2, r2) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        let (b2, revs2) = queues.validate_for_dispatch(r2, 0, &HashSet::new(), |_| 0);
+        let cu2 = queues.finish_dispatched(&b2);
+        let ev2 = queues.record_batch_outcome(
+            k2,
+            &b2,
+            &revs2,
+            0,
+            0,
+            &Map::new(),
+            &dropped,
+            &cu2,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t1,
+        );
+        assert_eq!(
+            ev2,
+            vec![QualityRetryEvent::LiveCooldown {
+                orig: orig.to_string(),
+                failures: 2,
+                cooldown: Duration::from_secs(8),
+            }]
+        );
+
+        // Suppressed during 8s cooldown
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[(orig.into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t1 + Duration::from_secs(7),
+        );
+        assert!(queues.pending_dialogue.is_empty());
+
+        // Allowed at +8s (rescue #2)
+        let t2 = t1 + Duration::from_secs(8);
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[(orig.into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t2,
+        );
+        assert_eq!(queues.pending_dialogue.len(), 1);
+        let (k3, r3) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        let (b3, revs3) = queues.validate_for_dispatch(r3, 0, &HashSet::new(), |_| 0);
+        let cu3 = queues.finish_dispatched(&b3);
+        let ev3 = queues.record_batch_outcome(
+            k3,
+            &b3,
+            &revs3,
+            0,
+            0,
+            &Map::new(),
+            &dropped,
+            &cu3,
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 0,
+            t2,
+        );
+        assert_eq!(
+            ev3,
+            vec![QualityRetryEvent::LivePaused {
+                orig: orig.to_string(),
+                failures: 3,
+            }]
+        );
+
+        // Still paused long after cooldown
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[(orig.into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 0,
+            t2 + Duration::from_secs(120),
+        );
+        assert!(queues.pending_dialogue.is_empty());
+
+        // Manual edit / re-translate bumps entry revision -> retry unlocks immediately
+        let _ = queues.enqueue_live_captured_at(
+            &proj,
+            &[(orig.into(), "renpy.say".into())],
+            RealtimeMode::LocalPlusAi,
+            false,
+            0,
+            |_| 1,
+            t2 + Duration::from_secs(120),
+        );
+        assert_eq!(queues.pending_dialogue.len(), 1);
+
+        // Re-pause at (gen=0, rev=1), then verify project generation change also resets it
+        let (k4, r4) = queues.pop_next_batch(false, true, 10, 12).unwrap();
+        let (b4, revs4) = queues.validate_for_dispatch(r4, 0, &HashSet::new(), |_| 1);
+        let _ = queues.finish_dispatched(&b4);
+        let _ = queues.record_batch_outcome(k4, &b4, &revs4, 0, 0, &Map::new(), &dropped, &HashSet::new(), RealtimeMode::LocalPlusAi, false, |_| 1, t2);
+        let _ = queues.record_live_quality_failure(orig, (0, 1), t2);
+        let _ = queues.record_live_quality_failure(orig, (0, 1), t2);
+        assert!(queues.is_live_retry_suppressed(orig, (0, 1), t2 + Duration::from_secs(300)));
+        assert!(!queues.is_live_retry_suppressed(orig, (1, 1), t2));
+
+        // Successful save clears failure state
+        let mut saved = Map::new();
+        saved.insert(orig.to_string(), Value::String("{i}一{/i} {i}二{/i} {i}三{/i}".into()));
+        let _ = queues.record_batch_outcome(
+            RealtimeBatchKind::LiveDialogue,
+            &b4,
+            &revs4,
+            1,
+            1,
+            &saved,
+            &HashSet::new(),
+            &HashSet::new(),
+            RealtimeMode::LocalPlusAi,
+            false,
+            |_| 1,
+            t2,
+        );
+        assert!(!queues.quality_failures.contains_key(orig));
+    }
+
+    #[test]
+    fn apply_realtime_writeback_distinguishes_quality_drops_from_guard_rejections() {
+        let base = std::env::temp_dir().join(format!(
+            "okm_wb_report_distinguish_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&base);
+        let pid = "proj-wb-report";
+        let mut proj = TranslationProject::new(pid, "WbReport");
+        proj.entries = vec![
+            TranslationEntry {
+                original: "LockedLine".into(),
+                translated: String::new(),
+                context: "renpy.say".into(),
+                status: TranslationStatus::Untranslated,
+                locked: true,
+                warning: None,
+                updated_at: 0,
+            },
+            TranslationEntry {
+                original: "DeletedLine".into(),
+                translated: String::new(),
+                context: "renpy.say".into(),
+                status: TranslationStatus::Untranslated,
+                locked: false,
+                warning: None,
+                updated_at: 0,
+            },
+            TranslationEntry {
+                original: "StaleLine".into(),
+                translated: String::new(),
+                context: "renpy.say".into(),
+                status: TranslationStatus::Untranslated,
+                locked: false,
+                warning: None,
+                updated_at: 0,
+            },
+            TranslationEntry {
+                original: "BadMarkup {i}a{/i}".into(),
+                translated: String::new(),
+                context: "renpy.say".into(),
+                status: TranslationStatus::Untranslated,
+                locked: false,
+                warning: None,
+                updated_at: 0,
+            },
+            TranslationEntry {
+                original: "MissingKey".into(),
+                translated: String::new(),
+                context: "renpy.say".into(),
+                status: TranslationStatus::Untranslated,
+                locked: false,
+                warning: None,
+                updated_at: 0,
+            },
+        ];
+        save_project_atomic_in(&base, &proj).unwrap();
+
+        let batch = vec![
+            QueuedRealtimeItem {
+                original: "LockedLine".into(),
+                context: "renpy.say".into(),
+                allow_insert_on_save: false,
+            },
+            QueuedRealtimeItem {
+                original: "DeletedLine".into(),
+                context: "renpy.say".into(),
+                allow_insert_on_save: false,
+            },
+            QueuedRealtimeItem {
+                original: "StaleLine".into(),
+                context: "renpy.say".into(),
+                allow_insert_on_save: false,
+            },
+            QueuedRealtimeItem {
+                original: "BadMarkup {i}a{/i}".into(),
+                context: "renpy.say".into(),
+                allow_insert_on_save: false,
+            },
+            QueuedRealtimeItem {
+                original: "MissingKey".into(),
+                context: "renpy.say".into(),
+                allow_insert_on_save: false,
+            },
+        ];
+        let mut translations = HashMap::new();
+        translations.insert(0, "锁定译文".to_string());
+        translations.insert(1, "已删译文".to_string());
+        translations.insert(2, "过期译文".to_string());
+        translations.insert(3, "坏标签".to_string()); // missing {i}...{/i}
+        // index 4 omitted
+        let out = BatchTranslateOutput {
+            translations,
+            warnings: HashMap::new(),
+        };
+        let exp_revs: HashMap<String, u64> = [("StaleLine".into(), 0)].into_iter().collect();
+        let cur_revs: HashMap<String, u64> = [("StaleLine".into(), 1)].into_iter().collect();
+        let deleted: HashSet<String> = ["DeletedLine".into()].into_iter().collect();
+
+        let report = apply_realtime_batch_items_guarded_with_report_in(
+            &base,
+            pid,
+            "WbReport",
+            &batch,
+            &out,
+            None,
+            Some((&exp_revs, &cur_revs)),
+            Some(&deleted),
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(report.added + report.updated, 0);
+        assert!(report.quality_dropped.contains("BadMarkup {i}a{/i}"));
+        assert!(report.quality_dropped.contains("MissingKey"));
+        assert!(!report.quality_dropped.contains("LockedLine"));
+        assert!(!report.quality_dropped.contains("DeletedLine"));
+        assert!(!report.quality_dropped.contains("StaleLine"));
+        assert_eq!(report.quality_dropped.len(), 2);
 
         let _ = std::fs::remove_dir_all(&base);
     }
