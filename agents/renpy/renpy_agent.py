@@ -554,10 +554,12 @@ def _register_interp_output_parts(parts, st):
         st["interp_output_res"].append((anchor, rx))
 
 
-def _register_translated_output(tv, state=None):
+def _register_translated_output(tv, state=None, orig=None):
     st = state if state is not None else _TRANS
     txt = _safe_text(tv)
     if not txt:
+        return
+    if orig is not None and _safe_text(orig) == txt:
         return
     exact_variants = [txt]
     if "[[" in txt:
@@ -604,6 +606,16 @@ def _is_known_translated_output(val):
         if plain != txt and anchor in plain and rx.match(plain):
             return True
     return False
+
+
+def _has_exact_dict_override(val):
+    if not isinstance(val, (_TEXT_TYPE, bytes)) or not val:
+        return False
+    txt = _safe_text(val)
+    if not txt or txt in _TRANS["outputs"]:
+        return False
+    hit = _TRANS["dict"].get(txt)
+    return bool(hit and hit != txt and _is_safe_renpy_translation(txt, hit))
 
 
 def _record_custom_name(val):
@@ -737,7 +749,7 @@ def _lookup_text_only(raw, allow_post_sub=False):
         return raw
     txt = _safe_text(raw)
     stripped = txt.strip()
-    if not stripped or stripped.isdigit() or _is_known_translated_output(txt):
+    if not stripped or stripped.isdigit() or txt in _TRANS["outputs"]:
         return raw
     if stripped.lower() in _TRANS["custom_names_lower"]:
         return raw
@@ -754,6 +766,10 @@ def _lookup_text_only(raw, allow_post_sub=False):
     if _is_pure_renpy_interp_or_tags(stripped):
         return raw
     hit = _TRANS["dict"].get(txt)
+    if hit and hit != txt and _is_safe_renpy_translation(txt, hit):
+        return hit
+    if _is_known_translated_output(txt):
+        return raw
     if hit and _is_safe_renpy_translation(txt, hit):
         return hit
     if _NUM_RE.search(txt):
@@ -766,7 +782,7 @@ def _lookup_text_only(raw, allow_post_sub=False):
             while "\x00N\x00" in out:
                 out = out.replace("\x00N\x00", next(it, ""), 1)
             if _is_safe_renpy_translation(txt, out):
-                _register_translated_output(out)
+                _register_translated_output(out, orig=txt)
                 return out
     return raw
 
@@ -776,7 +792,7 @@ def _translate_text(raw, ctx="renpy", allow_post_sub=False):
         return raw
     txt = _safe_text(raw)
     stripped = txt.strip()
-    if not stripped or stripped.isdigit() or _is_known_translated_output(txt):
+    if not stripped or stripped.isdigit() or txt in _TRANS["outputs"]:
         return raw
     if stripped.lower() in _TRANS["custom_names_lower"]:
         return raw
@@ -797,6 +813,13 @@ def _translate_text(raw, ctx="renpy", allow_post_sub=False):
     if _is_pure_renpy_interp_or_tags(stripped):
         return raw
     hit = _TRANS["dict"].get(txt)
+    if hit and hit != txt and _is_safe_renpy_translation(txt, hit):
+        _TRANS["hits"] += 1
+        if ctx == "renpy.say":
+            _record_recent_shown(txt, hit)
+        return hit
+    if _is_known_translated_output(txt):
+        return raw
     if hit and _is_safe_renpy_translation(txt, hit):
         _TRANS["hits"] += 1
         if ctx == "renpy.say":
@@ -812,7 +835,7 @@ def _translate_text(raw, ctx="renpy", allow_post_sub=False):
             while "\x00N\x00" in out:
                 out = out.replace("\x00N\x00", next(it, ""), 1)
             if _is_safe_renpy_translation(txt, out):
-                _register_translated_output(out)
+                _register_translated_output(out, orig=txt)
                 _TRANS["hits"] += 1
                 if ctx == "renpy.say":
                     _record_recent_shown(txt, out)
@@ -1475,7 +1498,7 @@ def _translate_renpy_text_arg(text_arg, ctx="renpy.text", capture=True, allow_po
         tr_inner = _translate_text(inner, ctx, allow_post_sub) if capture else _lookup_text_only(inner, allow_post_sub)
         if tr_inner != inner:
             wrapped = prefix + _safe_text(tr_inner) + suffix
-            _register_translated_output(wrapped)
+            _register_translated_output(wrapped, orig=txt)
             return wrapped
     return text_arg
 
@@ -2331,7 +2354,7 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
             cur_what = scope.get("what")
             if not isinstance(cur_what, (_TEXT_TYPE, bytes)):
                 continue
-            if not _is_known_translated_output(cur_what):
+            if not _is_known_translated_output(cur_what) or _has_exact_dict_override(cur_what):
                 if orig_scope.get("what") != cur_what:
                     orig_scope["what"] = cur_what
             base_what = orig_scope.get("what", cur_what)
@@ -2398,14 +2421,14 @@ def _do_live_refresh(r, force_restart=False, allow_capture=False):
             orig_t = getattr(t_obj, "_okm_orig_text", None)
             if orig_t is None and cur_t is not None:
                 if isinstance(cur_t, (_TEXT_TYPE, bytes)):
-                    if not _is_known_translated_output(cur_t):
+                    if not _is_known_translated_output(cur_t) or _has_exact_dict_override(cur_t):
                         orig_t = cur_t
                         try:
                             t_obj._okm_orig_text = orig_t
                         except Exception:
                             pass
                 elif isinstance(cur_t, (list, tuple)) and len(cur_t) == 1 and isinstance(cur_t[0], (_TEXT_TYPE, bytes)):
-                    if not _is_known_translated_output(cur_t[0]):
+                    if not _is_known_translated_output(cur_t[0]) or _has_exact_dict_override(cur_t[0]):
                         orig_t = cur_t[0]
                         try:
                             t_obj._okm_orig_text = orig_t
@@ -2869,7 +2892,7 @@ def _install_translation_hooks():
                     has_interp = _has_renpy_interp(raw_text)
                     try:
                         self._okm_has_interp = has_interp
-                        if not isinstance(raw_text, _TEXT_TYPE) or not _is_known_translated_output(raw_text):
+                        if not isinstance(raw_text, _TEXT_TYPE) or not _is_known_translated_output(raw_text) or _has_exact_dict_override(raw_text):
                             self._okm_orig_text = raw_text
                     except Exception:
                         pass
@@ -2941,7 +2964,7 @@ def _install_translation_hooks():
                     has_interp = _has_renpy_interp(raw_text)
                     try:
                         self._okm_has_interp = has_interp
-                        if not isinstance(raw_text, _TEXT_TYPE) or not _is_known_translated_output(raw_text):
+                        if not isinstance(raw_text, _TEXT_TYPE) or not _is_known_translated_output(raw_text) or _has_exact_dict_override(raw_text):
                             self._okm_orig_text = raw_text
                     except Exception:
                         pass
@@ -3840,7 +3863,7 @@ def __okm_renpy_dispatch(method, params_json):
                                 pv = _unescape_renpy_double_brackets(tv)
                                 st_buf["post_sub_dict"][pk] = pv
                         _register_num_template(tk, tv, st_buf["num_tpl"])
-                        _register_translated_output(tv, st_buf)
+                        _register_translated_output(tv, st_buf, orig=tk)
                         added += 1
                 if params.get("commit"):
                     _TRANS["dict"] = st_buf["dict"]
@@ -3910,7 +3933,7 @@ def __okm_renpy_dispatch(method, params_json):
                                 pv = _unescape_renpy_double_brackets(tv)
                                 _TRANS["post_sub_dict"][pk] = pv
                         _register_num_template(tk, tv)
-                        _register_translated_output(tv)
+                        _register_translated_output(tv, orig=tk)
                         added += 1
                 if added > 0 and _TRANS["enabled"] and not silent:
                     _install_periodic_pump(_get_renpy())

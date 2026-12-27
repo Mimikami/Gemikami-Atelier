@@ -2175,4 +2175,56 @@ try:
 finally:
     renpy_mod.game.context = orig_ctx_10
 
+# 11) Regression: identity entries ("Mod" -> "Mod") must not enter outputs or shadow exact tagged hits
+call_rpc("translation.configure", {"enabled": True, "captureUntranslated": True})
+call_rpc("translation.pollCaptured", {"limit": 500})
+call_rpc("translation.setEntries", {
+    "entries": {
+        "{k=-1.2}Mod{/k}": "{k=-1.2}模组{/k}",
+        "Mod": "Mod",
+    },
+    "replace": True,
+    "silent": True,
+})
+assert "Mod" not in renpy_agent._TRANS["outputs"]
+assert renpy_agent._translate_text("{k=-1.2}Mod{/k}") == "{k=-1.2}模组{/k}"
+assert renpy_agent._lookup_text_only("{k=-1.2}Mod{/k}") == "{k=-1.2}模组{/k}"
+assert renpy_agent._translate_text("Mod") == "Mod"
+assert call_rpc("translation.pollCaptured", {"limit": 50})["items"] == []
+# Even when "Mod" IS legitimately in outputs from a non-identity entry, exact non-identity dict hit still wins
+call_rpc("translation.setEntries", {
+    "entries": {
+        "ModuleShort": "Mod",
+        "{k=-1.2}Mod{/k}": "{k=-1.2}模组{/k}",
+    },
+    "replace": True,
+    "silent": True,
+})
+assert "Mod" in renpy_agent._TRANS["outputs"]
+assert renpy_agent._is_known_translated_output("{k=-1.2}Mod{/k}") is True
+assert renpy_agent._translate_text("{k=-1.2}Mod{/k}") == "{k=-1.2}模组{/k}"
+assert renpy_agent._lookup_text_only("{k=-1.2}Mod{/k}") == "{k=-1.2}模组{/k}"
+mod_t = renpy_text_mod.Text("{k=-1.2}Mod{/k}")
+assert mod_t.text == "{k=-1.2}模组{/k}"
+assert getattr(mod_t, "_okm_orig_text", None) == "{k=-1.2}Mod{/k}"
+# Staged setEntries also skips identity outputs
+call_rpc("translation.setEntries", {
+    "txId": "tx-id-mod",
+    "staged": True,
+    "replace": True,
+    "entries": {"Mod": "Mod", "{k=-1.2}Mod{/k}": "{k=-1.2}模组{/k}"},
+    "commit": True,
+    "silent": True,
+})
+assert "Mod" not in renpy_agent._TRANS["outputs"]
+assert renpy_agent._translate_text("{k=-1.2}Mod{/k}") == "{k=-1.2}模组{/k}"
+# Pure tag-stripped output without exact dict entry is still blocked from capture & translation
+call_rpc("translation.setEntries", {
+    "entries": {"Hello": "你好"},
+    "replace": True,
+    "silent": True,
+})
+assert renpy_agent._translate_text("{b}你好{/b}") == "{b}你好{/b}"
+assert call_rpc("translation.pollCaptured", {"limit": 50})["items"] == []
+
 print("renpy_agent.test.py: ALL TESTS PASSED")
